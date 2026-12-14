@@ -37,7 +37,10 @@ jobs:
         run: just audit
 
       - name: Test suite (nextest)
-        run: cargo nextest run --workspace --profile ci
+        run: cargo nextest run --workspace --all-features --profile ci
+
+      - name: Fuzz targets compile check
+        run: just fuzz-check
 
   linux-portable:
     name: Linux Portable Core
@@ -70,4 +73,7 @@ jobs:
         run: cargo deny check
 
       - name: Test suite (portable core crates)
-        run: cargo nextest run -p opendj-core -p opendj-formats --profile ci
+        run: cargo nextest run -p opendj-core -p opendj-formats --all-features --profile ci
+
+      - name: Fuzz targets compile check
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins

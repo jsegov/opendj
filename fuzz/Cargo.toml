@@ -1,0 +1,42 @@
+[package]
+name = "opendj-formats-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+opendj-formats = { path = "../crates/opendj-formats" }
+
+[[bin]]
+name = "parse_anlz"
+path = "fuzz_targets/parse_anlz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_xml"
+path = "fuzz_targets/parse_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_pdb"
+path = "fuzz_targets/parse_pdb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_settings"
+path = "fuzz_targets/parse_settings.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

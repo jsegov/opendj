@@ -22,7 +22,7 @@ lint:
 
 # Run workspace unit and integration tests via cargo-nextest
 test:
-    cargo nextest run --workspace
+    cargo nextest run --workspace --all-features
 
 # Run supply-chain, advisory, and license checks via cargo-deny
 audit:
@@ -36,5 +36,9 @@ cov:
 bench-check:
     cargo check --workspace --benches --all-features
 
+# Compile-check fuzz targets
+fuzz-check:
+    cargo check --manifest-path fuzz/Cargo.toml --bins
+
 # Full local CI parity gate
-ci: fmt-check lint test audit
+ci: fmt-check lint test audit fuzz-check

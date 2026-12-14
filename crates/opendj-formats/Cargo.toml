@@ -17,5 +17,9 @@ unicode-normalization.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 
+[[bench]]
+name = "pdb_bench"
+harness = false
+
 [lints]
 workspace = true
