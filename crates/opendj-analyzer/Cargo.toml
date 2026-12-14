@@ -1,0 +1,25 @@
+[package]
+name = "opendj-analyzer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Single-pass L1-resident SIMD DSP waveforms, loudness, 24-key detection, and persistent CoreML/ONNX beat/phrase/vocal analysis."
+
+[dependencies]
+crossbeam-channel.workspace = true
+opendj-core.workspace = true
+opendj-decode.workspace = true
+opendj-formats.workspace = true
+ort.workspace = true
+rayon.workspace = true
+rustfft.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wide.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { workspace = true, features = ["coreml"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "opendj-decode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Audio-only FFmpeg decoder behind the AudioDecoder trait with single-pass inline xxHash64 and PVBR/PVB2 seek indexing."
+
+[features]
+default = ["ffmpeg"]
+ffmpeg = []
+
+[dependencies]
+opendj-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xxhash-rust.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true
+
+[lints]
+workspace = true

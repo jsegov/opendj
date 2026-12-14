@@ -1,0 +1,26 @@
+[package]
+name = "opendj-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless CLI for scanning, analyzing, importing rekordbox.xml, and exporting Pioneer USB drives."
+
+[[bin]]
+name = "opendj"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+indicatif.workspace = true
+opendj-analyzer.workspace = true
+opendj-core.workspace = true
+opendj-db.workspace = true
+opendj-decode.workspace = true
+opendj-formats.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
