@@ -20,5 +20,8 @@ xxhash-rust.workspace = true
 cc.workspace = true
 pkg-config.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

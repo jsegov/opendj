@@ -24,8 +24,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install CLI dev tools
-        run: brew install just taplo cargo-nextest cargo-deny
+      - name: Install CLI dev tools & audio-only FFmpeg libraries
+        run: brew install ffmpeg pkg-config just taplo cargo-nextest cargo-deny
 
       - name: Format check (Rust & TOML)
         run: just fmt-check
@@ -67,13 +67,17 @@ jobs:
           taplo fmt --check
 
       - name: Clippy lints (portable core crates)
-        run: cargo clippy -p opendj-core -p opendj-formats --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy -p opendj-core -p opendj-formats -p opendj-db --all-targets --all-features -- -D warnings
+          cargo clippy -p opendj-decode --no-default-features --all-targets -- -D warnings
 
       - name: Supply-chain & license audit
         run: cargo deny check
 
       - name: Test suite (portable core crates)
-        run: cargo nextest run -p opendj-core -p opendj-formats --all-features --profile ci
+        run: |
+          cargo nextest run -p opendj-core -p opendj-formats -p opendj-db --all-features --profile ci
+          cargo nextest run -p opendj-decode --no-default-features --profile ci
 
       - name: Fuzz targets compile check
         run: cargo check --manifest-path fuzz/Cargo.toml --bins

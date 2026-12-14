@@ -17,9 +17,18 @@ rustfft.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wide.workspace = true
+xxhash-rust.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { workspace = true, features = ["coreml"] }
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "analyzer_bench"
+harness = false
 
 [lints]
 workspace = true

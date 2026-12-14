@@ -1,24 +1,44 @@
 //! Single-pass L1-resident SIMD DSP analysis (`PWAV`–`PWV7` + `PWVC`, ITU-R BS.1770-4 loudness,
-//! 24-key chromagram detection) and persistent `CoreML`/ONNX Runtime beat/downbeat/phrase/vocal
-//! analysis (ADR 0004).
-//!
-//! Scaffold crate pre-wired for Phase 2 `analyzer-dev`.
+//! 24-key chromagram detection) and persistent `CoreML`/ONNX Runtime beat/downbeat analysis
+//! (ADR 0004).
 
 #![allow(unused_crate_dependencies)]
 
+pub mod beat;
+pub mod key;
+pub mod loudness;
+pub mod pipeline;
+pub mod stft;
+pub mod waveforms;
+
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use opendj_core::{BeatAnalysisMode, CoreError};
+use opendj_core::{BeatAnalysisMode, CoreError, TrackId};
 use opendj_decode::DecodeError;
 use opendj_formats::FormatError;
 use rustfft::{Fft, FftPlanner};
 use thiserror::Error;
 use wide::f32x4;
 
+pub use beat::{
+    BatchBeatModel, BeatActivations, BeatTracker, BpmRange, DspBeatTracker, OnnxBeatBatcher,
+    OnnxBeatConfig, OnnxBeatEngine, postprocess_activations, postprocess_dynamic,
+    postprocess_normal,
+};
+pub use key::{KeyDetector, KeyEstimate, classify_chroma};
+pub use loudness::{DEFAULT_TARGET_LUFS, LoudnessAnalyzer, measure_loudness_stereo};
+pub use pipeline::{
+    AnlzCachePaths, BatchAnalyzer, BatchJob, BatchProgress, analyze_decoder,
+    analyze_decoder_with_tracker, write_anlz_cache,
+};
+pub use stft::{DEFAULT_FFT_SIZE, DEFAULT_N_MELS, DEFAULT_STFT_FPS, MelSpectrogram, StreamingStft};
+pub use waveforms::{WaveformEngine, calc_zoom_wave_colour, compute_waveforms_stereo};
+
 /// Convenience result alias for analysis pipeline operations.
 pub type Result<T> = std::result::Result<T, AnalyzerError>;
 
-/// Errors returned during track audio analysis, DSP, or ML inference.
+/// Errors returned during track audio analysis, DSP, ML inference, or ANLZ cache writing.
 #[derive(Debug, Error)]
 pub enum AnalyzerError {
     /// Audio decoding failed.
@@ -33,6 +53,10 @@ pub enum AnalyzerError {
     #[error("format error: {0}")]
     Format(#[from] FormatError),
 
+    /// Filesystem I/O error while persisting ANLZ cache files.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
     /// ONNX Runtime / `CoreML` execution provider error.
     #[error("ML runtime error: {0}")]
     MlRuntime(String),
@@ -43,17 +67,31 @@ pub enum AnalyzerError {
 }
 
 /// Configuration for single-pass offline track analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnalysisConfig {
     /// Beatgrid analysis mode (`Normal` constant BPM vs `Dynamic` variable BPM).
     pub beat_mode: BeatAnalysisMode,
-    /// Number of single-threaded CPU DSP worker threads (`0` = auto-detect P-cores).
+    /// Number of single-threaded CPU DSP worker threads (`0` = auto-detect `available_parallelism`).
     pub dsp_workers: usize,
     /// Minimum BPM bound for beat tracking (`58`–`98`).
     pub min_bpm: u16,
     /// Maximum BPM bound for beat tracking (`115`–`195`).
     pub max_bpm: u16,
+    /// Target playback reference loudness in LUFS for DJ `AutoGain` (default `-14.0 LUFS`).
+    pub target_lufs: f32,
+    /// Shared STFT frame rate in frames/second (`50` or `100`, default `100`).
+    pub stft_fps: u16,
+    /// Optional explicit track identifier for single-track [`analyze_decoder`] calls.
+    pub track_id: Option<TrackId>,
+    /// Optional ANLZ `PPTH` audio path for single-track [`analyze_decoder`] calls.
+    pub audio_path: Option<String>,
+    /// Optional persistent `CoreML`/ONNX beat/downbeat model configuration.
+    /// When `None`, `opendj-analyzer` uses its 100% offline [`DspBeatTracker`].
+    pub onnx_beat: Option<OnnxBeatConfig>,
 }
+
+/// Alias for [`AnalysisConfig`].
+pub type AnalyzeConfig = AnalysisConfig;
 
 impl Default for AnalysisConfig {
     fn default() -> Self {
@@ -62,19 +100,25 @@ impl Default for AnalysisConfig {
             dsp_workers: 0,
             min_bpm: 68,
             max_bpm: 135,
+            target_lufs: DEFAULT_TARGET_LUFS,
+            stft_fps: DEFAULT_STFT_FPS,
+            track_id: None,
+            audio_path: None,
+            onnx_beat: None,
         }
     }
 }
 
 impl AnalysisConfig {
-    /// Resolves the effective worker thread count (`dsp_workers` when non-zero, otherwise
-    /// `rayon::current_num_threads()`).
+    /// Resolves the effective bounded CPU worker count (`dsp_workers` when non-zero, otherwise
+    /// `std::thread::available_parallelism()`, falling back to `rayon::current_num_threads()`).
     #[must_use]
     pub fn effective_workers(&self) -> usize {
         if self.dsp_workers > 0 {
             self.dsp_workers
         } else {
-            rayon::current_num_threads().max(1)
+            std::thread::available_parallelism()
+                .map_or_else(|_| rayon::current_num_threads().max(1), NonZeroUsize::get)
         }
     }
 }

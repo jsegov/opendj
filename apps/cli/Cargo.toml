@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Headless CLI for scanning, analyzing, importing rekordbox.xml, and exporting Pioneer USB drives."
+description = "Headless CLI for inspecting formats, importing rekordbox.xml, single-pass audio analysis, and benchmarking."
 
 [[bin]]
 name = "opendj"
@@ -18,6 +18,9 @@ opendj-core.workspace = true
 opendj-db.workspace = true
 opendj-decode.workspace = true
 opendj-formats.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
