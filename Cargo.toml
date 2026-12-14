@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/opendj-core", "crates/opendj-formats"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+opendj-core = { path = "crates/opendj-core", version = "0.1.0" }
+bytes = "1.12"
+criterion = "0.8"
+proptest = "1.12"
+quick-xml = "0.42"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_crate_dependencies = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+undocumented_unsafe_blocks = "deny"

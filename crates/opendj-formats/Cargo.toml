@@ -1,0 +1,21 @@
+[package]
+name = "opendj-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-copy binary codecs for rekordbox ANLZ, DeviceSQL PDB/ExtPDB, SETTING.DAT, and rekordbox.xml."
+
+[dependencies]
+bytes.workspace = true
+opendj-core.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

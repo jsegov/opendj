@@ -1,0 +1,17 @@
+pre-commit:
+  parallel: true
+  commands:
+    rust-fmt:
+      glob: "*.rs"
+      run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" cargo fmt --all -- --check
+    toml-fmt:
+      glob: "*.toml"
+      run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" taplo fmt --check
+
+pre-push:
+  parallel: false
+  commands:
+    rust-clippy:
+      run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" cargo clippy --workspace --all-targets --all-features -- -D warnings
+    rust-test:
+      run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" cargo nextest run --workspace

@@ -1,0 +1,50 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+lcov.info
+coverage/
+junit.xml
+
+# Node / Frontend (apps/desktop)
+node_modules/
+dist/
+dist-ssr/
+.pnpm-store/
+*.tsbuildinfo
+playwright-report/
+test-results/
+
+# Tauri
+apps/desktop/src-tauri/gen/schemas/
+
+# macOS / OS artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+
+# Local test & export artifacts
+*.dmg
+*.img
+*.sparseimage
+*.sqlite-shm
+*.sqlite-wal
+/tmp/
+/scratch/
+
+# Local downloaded ML models (fetched via models/ scripts)
+models/*.onnx
+models/*.mlmodelc/
+models/*.bin
+
+# Editor / IDE
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo

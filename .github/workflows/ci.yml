@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  macos-apple-silicon:
+    name: macOS Apple Silicon (Full Workspace)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install CLI dev tools
+        run: brew install just taplo cargo-nextest cargo-deny
+
+      - name: Format check (Rust & TOML)
+        run: just fmt-check
+
+      - name: Clippy lints
+        run: just lint
+
+      - name: Supply-chain & license audit
+        run: just audit
+
+      - name: Test suite (nextest)
+        run: cargo nextest run --workspace --profile ci
+
+  linux-portable:
+    name: Linux Portable Core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install prebuilt CLI tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just,taplo,nextest,cargo-deny
+
+      - name: Format check (Rust & TOML)
+        run: |
+          cargo fmt --all -- --check
+          taplo fmt --check
+
+      - name: Clippy lints (portable core crates)
+        run: cargo clippy -p opendj-core -p opendj-formats --all-targets --all-features -- -D warnings
+
+      - name: Supply-chain & license audit
+        run: cargo deny check
+
+      - name: Test suite (portable core crates)
+        run: cargo nextest run -p opendj-core -p opendj-formats --profile ci
