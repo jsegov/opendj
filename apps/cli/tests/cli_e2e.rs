@@ -4,9 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use opendj_core::{PVBR_ENTRY_COUNT, PWAV_COLUMNS, PWV2_COLUMNS, PWV4_COLUMNS, PWV6_COLUMNS};
+use opendj_core::{
+    Cue, CueColor, CueSlot, LoopFraction, MemoryCueColor, PVBR_ENTRY_COUNT, PWAV_COLUMNS,
+    PWV2_COLUMNS, PWV4_COLUMNS, PWV6_COLUMNS,
+};
 use opendj_db::LibraryDb;
-use opendj_formats::anlz::AnlzFile;
+use opendj_formats::anlz::{AnlzFile, extract_triplet};
 use opendj_formats::pdb::{ExportExtPdb, ExportPdb, TrackRow};
 use opendj_formats::settings::{DevSetting, MySetting};
 use serde_json::Value;
@@ -485,5 +488,151 @@ fn cli_analyze_single_file_and_human_summary() -> TestResult {
 
     let db = LibraryDb::open(&db_path)?;
     assert_eq!(db.count_tracks()?, 1);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn cli_export_e2e_real_analyzed_mp3_flac_cues_artwork_and_incremental_noop() -> TestResult {
+    if !ffmpeg_available() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let audio_dir = tmp.path().join("music");
+    let db_path = tmp.path().join("opendj.db");
+    let cache_dir = tmp.path().join("anlz_cache");
+    let usb_target = tmp.path().join("usb_drive");
+
+    let (mp3_path, flac_path) = generate_test_audio_folder(&audio_dir)?;
+
+    // 1. Analyze real MP3 (with embedded JPEG cover) + FLAC via `opendj analyze`.
+    let _ = run_opendj(&[
+        "analyze",
+        "--db",
+        &db_path.to_string_lossy(),
+        "--cache-dir",
+        &cache_dir.to_string_lossy(),
+        "--workers",
+        "2",
+        "--json",
+        &audio_dir.to_string_lossy(),
+    ])?;
+
+    // 2. Attach Hot Cue A, Active Loop (`Kind == 4`), and a Playlist in SQLite WAL DB.
+    let db = LibraryDb::open(&db_path)?;
+    let mp3_rec = db
+        .get_track_by_path(&mp3_path.to_string_lossy())?
+        .ok_or("MP3 track missing")?;
+    let flac_rec = db
+        .get_track_by_path(&flac_path.to_string_lossy())?
+        .ok_or("FLAC track missing")?;
+
+    db.replace_track_cues(
+        mp3_rec.id,
+        vec![
+            Cue {
+                slot: CueSlot::Hot(0),
+                is_active_loop: false,
+                in_time_ms: 1_000,
+                in_time_us: 250,
+                out_time_ms: None,
+                out_time_us: 0,
+                color: CueColor::from_hot_cue(22, 0x28, 0xE2, 0x14).ok(),
+                comment: "CLI Hot A".to_owned(),
+                loop_fraction: None,
+                in_seek_info: None,
+                out_seek_info: None,
+                mpeg_info: None,
+            },
+            Cue {
+                slot: CueSlot::Memory,
+                is_active_loop: true,
+                in_time_ms: 2_000,
+                in_time_us: 0,
+                out_time_ms: Some(3_500),
+                out_time_us: 0,
+                color: Some(CueColor::from_memory(MemoryCueColor::Red)),
+                comment: "CLI Active Loop".to_owned(),
+                loop_fraction: Some(LoopFraction::FOUR),
+                in_seek_info: None,
+                out_seek_info: None,
+                mpeg_info: None,
+            },
+        ],
+    )?;
+
+    let pl_id = db.create_playlist(None, "Club Ready", false, Some(0))?;
+    db.add_tracks_to_playlist(pl_id, vec![mp3_rec.id, flac_rec.id])?;
+
+    // 3. Cold export via `opendj export --json`.
+    let export_out1 = run_opendj(&[
+        "export",
+        "--db",
+        &db_path.to_string_lossy(),
+        "--cache-dir",
+        &cache_dir.to_string_lossy(),
+        "--target",
+        &usb_target.to_string_lossy(),
+        "--playlist",
+        "Club Ready",
+        "--split-large-playlists",
+        "--json",
+    ])?;
+    let report1: Value = serde_json::from_slice(&export_out1.stdout)?;
+    assert_eq!(report1["total_tracks"].as_u64(), Some(2));
+    assert_eq!(report1["exported_playlists"].as_u64(), Some(1));
+    assert_eq!(report1["audio_copied"].as_u64(), Some(2));
+    assert_eq!(report1["anlz_written"].as_u64(), Some(2));
+    assert_eq!(report1["artwork_written"].as_u64(), Some(1));
+    assert_eq!(report1["databases_written"].as_bool(), Some(true));
+
+    // 4. Inspect exported `export.pdb` via `opendj inspect` and verify cues on exported USB ANLZ.
+    let pdb_path = usb_target.join("PIONEER/rekordbox/export.pdb");
+    let inspect_pdb = run_opendj(&["inspect", "--json", &pdb_path.to_string_lossy()])?;
+    let pdb_json: Value = serde_json::from_slice(&inspect_pdb.stdout)?;
+    assert_eq!(pdb_json["kind"].as_str(), Some("export_pdb"));
+    assert_eq!(pdb_json["tracks"].as_u64(), Some(2));
+    assert_eq!(pdb_json["artwork"].as_u64(), Some(1));
+
+    let pdb = ExportPdb::from_bytes(&fs::read(&pdb_path)?)?;
+    let mp3_pdb_row = pdb
+        .tracks
+        .iter()
+        .find(|t| t.title == "Midnight Pulse")
+        .ok_or("Midnight Pulse missing from export.pdb")?;
+    let usb_dat = AnlzFile::parse(&fs::read(
+        usb_target.join(mp3_pdb_row.analyze_path.trim_start_matches('/')),
+    )?)?;
+    let usb_ext = AnlzFile::parse(&fs::read(
+        usb_target
+            .join(mp3_pdb_row.analyze_path.trim_start_matches('/'))
+            .with_extension("EXT"),
+    )?)?;
+    let merged = extract_triplet(&usb_dat, Some(&usb_ext), None)?.cues;
+    assert_eq!(merged.len(), 2);
+    assert!(merged.iter().any(|c| c.comment == "CLI Hot A"));
+    assert!(
+        merged
+            .iter()
+            .any(|c| c.is_active_loop && c.comment == "CLI Active Loop")
+    );
+
+    // 5. Incremental 2nd export (human output) -> 0 files rewritten!
+    let export_out2 = run_opendj(&[
+        "export",
+        "--db",
+        &db_path.to_string_lossy(),
+        "--cache-dir",
+        &cache_dir.to_string_lossy(),
+        "--target",
+        &usb_target.to_string_lossy(),
+        "--playlist",
+        "Club Ready",
+        "--quiet",
+    ])?;
+    let human = String::from_utf8_lossy(&export_out2.stdout);
+    assert!(human.contains("0 audio copied, 0 ANLZ written, 0 artwork pairs written"));
+    assert!(human.contains("2 unchanged"));
+
     Ok(())
 }

@@ -17,6 +17,7 @@ opendj-analyzer.workspace = true
 opendj-core.workspace = true
 opendj-db.workspace = true
 opendj-decode.workspace = true
+opendj-export.workspace = true
 opendj-formats.workspace = true
 serde.workspace = true
 serde_json.workspace = true

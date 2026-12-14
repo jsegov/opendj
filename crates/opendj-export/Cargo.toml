@@ -1,0 +1,34 @@
+[package]
+name = "opendj-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "10x hardware-grounded external drive / USB export & incremental sync engine for Pioneer DeviceSQL."
+
+[dependencies]
+crossbeam-channel.workspace = true
+image.workspace = true
+opendj-core.workspace = true
+opendj-db.workspace = true
+opendj-formats.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+xxhash-rust.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "export_bench"
+harness = false
+
+[lints]
+workspace = true

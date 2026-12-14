@@ -4,6 +4,7 @@
 
 mod analyze;
 mod bench;
+mod export;
 mod inspect;
 
 use std::io::Write;
@@ -16,6 +17,7 @@ use opendj_analyzer::AnalyzerError;
 use opendj_core::BeatAnalysisMode;
 use opendj_db::{DbError, ImportSummary, LibraryDb};
 use opendj_decode::DecodeError;
+use opendj_export::{ExportError, PlaylistLimitPolicy};
 use opendj_formats::FormatError;
 use serde::Serialize;
 use thiserror::Error;
@@ -23,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::analyze::{AnalyzeArgs, run_analyze};
 use crate::bench::{BenchArgs, run_bench};
+use crate::export::{ExportArgs, format_export_human, run_export};
 use crate::inspect::{format_human, inspect_file};
 
 /// Unified error type returned by `opendj` CLI subcommands.
@@ -42,6 +45,9 @@ pub enum CliError {
 
     #[error("database error: {0}")]
     Db(#[from] DbError),
+
+    #[error("export error: {0}")]
+    Export(#[from] ExportError),
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -145,6 +151,57 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliBeatMode::Normal)]
         mode: CliBeatMode,
     },
+
+    /// Export tracks, cues, waveforms, artwork, and playlists to a Pioneer CDJ/XDJ USB drive or directory.
+    Export {
+        /// Local ANLZ cache root directory (`<cache-dir>/<uuid[0..3]>/<uuid[3..]>/ANLZ0000.*`).
+        #[arg(long, default_value = "anlz_cache")]
+        cache_dir: PathBuf,
+
+        /// Target USB mount point or output directory.
+        #[arg(long)]
+        target: PathBuf,
+
+        /// Playlist or folder name to export (repeatable; omit to export the entire library).
+        #[arg(long = "playlist")]
+        playlists: Vec<String>,
+
+        /// Automatically split playlists exceeding 1,000 tracks into "(Part N)" chunks (default).
+        #[arg(long, default_value_t = false)]
+        split_large_playlists: bool,
+
+        /// Abort export instead of auto-splitting playlists exceeding 1,000 tracks.
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "split_large_playlists"
+        )]
+        block_large_playlists: bool,
+
+        /// Replace an existing rekordbox `export.pdb` (clean sync) instead of safely merging.
+        #[arg(long, default_value_t = false)]
+        clean: bool,
+
+        /// USB device name stored in `DJDBPROPERTY`.
+        #[arg(long, default_value = "OPENDJ")]
+        device_name: String,
+
+        /// DJ profile username written to `PIONEER/djprofile.nxs`.
+        #[arg(long, default_value = "OpenDJ")]
+        dj_username: String,
+
+        /// Parallel CPU prep worker count (`0` = auto, capped at `<= 8`).
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+
+        /// Use high-speed USB 3.2 Gen 2 / SSD writer queue depth (`Q = 4`) instead of FAT32 `Q = 1`.
+        #[arg(long, default_value_t = false)]
+        ssd: bool,
+
+        /// Suppress interactive progress bars (automatically enabled with `--json`).
+        #[arg(short, long, default_value_t = false)]
+        quiet: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +258,7 @@ fn run_import_xml(db_path: &Path, xml: &Path, json: bool) -> Result<(), CliError
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Inspect { file } => {
@@ -286,8 +344,49 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 write_stdout(&text)?;
             }
         }
+        Commands::Export {
+            cache_dir,
+            target,
+            playlists,
+            split_large_playlists: _,
+            block_large_playlists,
+            clean,
+            device_name,
+            dj_username,
+            workers,
+            ssd,
+            quiet,
+        } => {
+            let args = ExportArgs {
+                db_path: cli.db,
+                cache_dir,
+                target,
+                playlists,
+                limit_policy: if block_large_playlists {
+                    PlaylistLimitPolicy::Block
+                } else {
+                    PlaylistLimitPolicy::AutoSplit
+                },
+                clean,
+                device_name,
+                dj_username,
+                workers,
+                ssd,
+                quiet: quiet || cli.json,
+            };
+            handle_export_command(&args, cli.json)?;
+        }
     }
     Ok(())
+}
+
+fn handle_export_command(args: &ExportArgs, json: bool) -> Result<(), CliError> {
+    let report = run_export(args)?;
+    if json {
+        write_json(&report)
+    } else {
+        write_stdout(&format_export_human(&report))
+    }
 }
 
 fn main() -> ExitCode {
