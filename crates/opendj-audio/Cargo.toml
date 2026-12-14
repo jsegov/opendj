@@ -1,0 +1,28 @@
+[package]
+name = "opendj-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lock-free real-time dual-deck DJ audio engine with Key Lock, 3-band EQ, 44.1 kHz Quantize, 1/150s Auto Cue, and edge-triggered Active Loop."
+
+[features]
+default = ["audio-output", "ffmpeg"]
+audio-output = ["dep:cpal"]
+ffmpeg = ["opendj-decode/ffmpeg"]
+
+[dependencies]
+cpal = { workspace = true, optional = true }
+opendj-core.workspace = true
+opendj-decode = { workspace = true, default-features = false }
+ringbuf.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

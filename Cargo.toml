@@ -6,6 +6,7 @@ members = [
   "crates/opendj-decode",
   "crates/opendj-analyzer",
   "crates/opendj-db",
+  "crates/opendj-audio",
   "crates/opendj-export",
   "apps/cli",
 ]
@@ -24,9 +25,11 @@ opendj-decode = { path = "crates/opendj-decode", version = "0.1.0" }
 opendj-analyzer = { path = "crates/opendj-analyzer", version = "0.1.0" }
 opendj-db = { path = "crates/opendj-db", version = "0.1.0" }
 opendj-export = { path = "crates/opendj-export", version = "0.1.0" }
+assert_no_alloc = { version = "1.1", default-features = false }
 bytes = "1.12"
 cc = "1.14"
 clap = { version = "4.6", features = ["derive"] }
+cpal = "0.18"
 criterion = "0.8"
 crossbeam-channel = "0.5"
 image = { version = "0.25", default-features = false, features = [
@@ -46,6 +49,7 @@ pkg-config = "0.3"
 proptest = "1.12"
 quick-xml = "0.42"
 rayon = "1.12"
+ringbuf = "0.6"
 rusqlite = { version = "0.44", default-features = false, features = [
   "bundled",
   "modern_sqlite",

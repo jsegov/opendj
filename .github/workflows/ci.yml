@@ -69,7 +69,7 @@ jobs:
       - name: Clippy lints (portable core crates)
         run: |
           cargo clippy -p opendj-core -p opendj-formats -p opendj-db -p opendj-export --all-targets --all-features -- -D warnings
-          cargo clippy -p opendj-decode --no-default-features --all-targets -- -D warnings
+          cargo clippy -p opendj-decode -p opendj-audio --no-default-features --all-targets -- -D warnings
 
       - name: Supply-chain & license audit
         run: cargo deny check
@@ -77,7 +77,7 @@ jobs:
       - name: Test suite (portable core crates)
         run: |
           cargo nextest run -p opendj-core -p opendj-formats -p opendj-db -p opendj-export --all-features --profile ci
-          cargo nextest run -p opendj-decode --no-default-features --profile ci
+          cargo nextest run -p opendj-decode -p opendj-audio --no-default-features --profile ci
 
       - name: Fuzz targets compile check
         run: cargo check --manifest-path fuzz/Cargo.toml --bins
