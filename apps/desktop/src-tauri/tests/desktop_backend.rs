@@ -1,0 +1,824 @@
+//! End-to-end integration tests for `opendj-desktop` backend services:
+//! - Library FTS5 search, multi-column sorting, playlists, and `rekordbox.xml` import
+//! - Raw binary `ODJW` waveform frame encoding/decoding from real analyzed ANLZ files
+//! - Headless dual-deck audio engine transport, pitch, Key Lock, sync, hot cues, beat loops,
+//!   quantize, 3-band EQ, mixer faders/crossfader, and 152-byte binary telemetry
+//! - Cue & beatgrid editing persisted to `opendj.db` and hot-swapped live into playing decks
+//! - USB Sync Manager volume inspection, manifest diff preview (+ >1,000-track split warning),
+//!   full export, and 0-byte incremental re-sync
+//! - Path traversal security rejection and `tauri-specta` `bindings.ts` determinism
+
+use std::error::Error;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use opendj_analyzer::{AnalysisConfig, analyze_decoder, write_anlz_cache};
+use opendj_audio::{DeckId, TELEMETRY_BINARY_FRAME_BYTES};
+use opendj_core::{
+    BeatAnalysisMode, BeatEntry, BeatGrid, MusicalKey, TrackFileFormat, TrackId, TrackMetadata,
+};
+use opendj_db::{TrackUpsert, f32_to_x100};
+use opendj_decode::{MemoryPcmDecoder, decode_all_from_decoder};
+use opendj_desktop::binary::{
+    ODJW_FLAG_PWAV, ODJW_FLAG_PWV3, ODJW_FLAG_PWV4, ODJW_FLAG_PWV5, ODJW_FLAG_PWV6, ODJW_FLAG_PWV7,
+    ODJW_HEADER_BYTES, ODJW_VERSION, decode_odjw_frame,
+};
+use opendj_desktop::bindings::export_typescript_bindings;
+use opendj_desktop::commands::audio::{
+    deck_beat_jump_service, deck_cue_service, deck_delete_hot_cue_service, deck_exit_loop_service,
+    deck_play_pause_service, deck_seek_service, deck_set_beat_loop_service,
+    deck_set_hot_cue_service, deck_set_key_lock_service, deck_set_pitch_service,
+    deck_set_quantize_service, deck_sync_service, deck_trigger_hot_cue_service,
+    get_telemetry_snapshot_service, load_deck_service, mixer_set_crossfader_service,
+    mixer_set_eq_service, mixer_set_fader_service, mixer_set_master_service,
+};
+use opendj_desktop::commands::cues::{
+    delete_cue_service, update_beat_grid_service, upsert_cue_service,
+};
+use opendj_desktop::commands::export::{
+    inspect_volume_dir, preview_usb_export_service, run_usb_export_service,
+};
+use opendj_desktop::commands::library::{
+    add_tracks_to_playlist_service, create_playlist_service, delete_playlist_service,
+    get_playlist_tracks_service, get_track_detail_service, import_folder_service,
+    import_rekordbox_xml_service, list_playlists_service, list_tracks_service,
+    remove_track_from_playlist_service,
+};
+use opendj_desktop::commands::waveforms::get_track_waveforms_bytes;
+use opendj_desktop::dto::{
+    AnalysisProgressEvent, BeatAnalysisModeDto, BeatGridEditOp, CueColorDto, CueInputDto,
+    CueSlotDto, DeckIdDto, ExportPhaseDto, ExportRequestDto, ExportWarningDto, FlashProfileDto,
+    LoopFractionDto, PlaylistLimitPolicyDto, QuantizeResolutionDto, ReconcilePolicyDto,
+    SortDirectionDto, SortSpecDto, TrackQueryDto, TrackSortColumnDto,
+};
+use opendj_desktop::state::{AppState, validate_existing_path, validate_export_target_path};
+use tempfile::tempdir;
+
+type TestResult = std::result::Result<(), Box<dyn Error>>;
+
+fn synthetic_sine_pcm(
+    sample_rate_hz: u32,
+    duration_secs: f32,
+    freq_hz: f32,
+) -> Result<opendj_decode::DecodedTrackPcm, Box<dyn Error>> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let frames = ((sample_rate_hz as f32) * duration_secs) as usize;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for i in 0..frames {
+        #[allow(clippy::cast_precision_loss)]
+        let t = (i as f32) / (sample_rate_hz as f32);
+        let beat_env = if (t * 2.0).fract() < 0.15 { 0.9 } else { 0.25 };
+        let s = (TAU * freq_hz * t).sin() * beat_env;
+        left.push(s);
+        right.push(s * 0.9);
+    }
+    let mut decoder = MemoryPcmDecoder::new(sample_rate_hz, left, right)?;
+    Ok(decode_all_from_decoder(&mut decoder)?)
+}
+
+fn make_regular_grid(bpm_x100: u16, beats: usize) -> Result<BeatGrid, Box<dyn Error>> {
+    let step_us = (60_000_000.0 / (f64::from(bpm_x100) / 100.0)).round();
+    let mut entries = Vec::with_capacity(beats);
+    for i in 0..beats {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let ts_us = ((i as f64) * step_us) as u64;
+        let beat_num = u16::try_from((i % 4) + 1)?;
+        entries.push(BeatEntry::from_timestamp_us(beat_num, bpm_x100, ts_us)?);
+    }
+    Ok(BeatGrid::new(BeatAnalysisMode::Normal, entries)?)
+}
+
+fn make_track_metadata(
+    file_path: &Path,
+    title: &str,
+    artist: &str,
+    bpm_x100: u16,
+    duration_ms: u32,
+) -> TrackMetadata {
+    TrackMetadata {
+        id: TrackId::new(),
+        numeric_id: None,
+        audio_hash: None,
+        file_path: file_path.display().to_string(),
+        file_format: TrackFileFormat::Wav,
+        file_size_bytes: fs::metadata(file_path).map_or(1_024, |m| m.len()),
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        album: Some("OpenDJ Test Album".to_owned()),
+        album_artist: None,
+        remixer: None,
+        composer: None,
+        genre: Some("Techno".to_owned()),
+        label: Some("OpenDJ Records".to_owned()),
+        comment: Some("Club Ready".to_owned()),
+        isrc: None,
+        track_number: Some(1),
+        disc_number: Some(1),
+        year: Some(2026),
+        duration_ms,
+        sample_rate_hz: 44_100,
+        channels: 2,
+        bitrate_kbps: Some(1_411),
+        bpm_x100: Some(bpm_x100),
+        key: Some(MusicalKey::Am),
+        rating: 5,
+        color_id: Some(2),
+        play_count: 0,
+        date_added: Some("2026-12-14".to_owned()),
+        artwork_id: None,
+        disable_quantize: false,
+        hot_cue_auto_load: true,
+        analysis_data_path: None,
+    }
+}
+
+#[test]
+fn library_queries_fts5_playlists_and_rekordbox_xml_import() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let a_path = tmp.path().join("track_a.wav");
+    let b_path = tmp.path().join("track_b.wav");
+    fs::write(&a_path, b"RIFF0000WAVE")?;
+    fs::write(&b_path, b"RIFF1111WAVE")?;
+
+    let id_a = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &a_path,
+            "Midnight Pulse",
+            "Victor Ruiz",
+            12_800,
+            180_000,
+        )))?;
+    let mut meta_b = make_track_metadata(&b_path, "Solar Drift", "Dax J", 13_400, 210_000);
+    meta_b.genre = Some("Hard Techno".to_owned());
+    meta_b.key = Some(MusicalKey::Cm);
+    let id_b = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(meta_b))?;
+
+    // Paginated sorted list
+    let page = list_tracks_service(
+        &state,
+        &TrackQueryDto {
+            offset: 0,
+            limit: 50,
+            sort: vec![SortSpecDto {
+                column: TrackSortColumnDto::Bpm,
+                direction: SortDirectionDto::Desc,
+            }],
+            ..TrackQueryDto::default()
+        },
+    )?;
+    assert_eq!(page.total_count, 2);
+    assert_eq!(page.tracks[0].title, "Solar Drift");
+    assert_eq!(page.tracks[1].title, "Midnight Pulse");
+
+    // FTS5 search
+    let fts = list_tracks_service(
+        &state,
+        &TrackQueryDto {
+            offset: 0,
+            limit: 20,
+            search: Some("Victor".to_owned()),
+            ..TrackQueryDto::default()
+        },
+    )?;
+    assert_eq!(fts.total_count, 1);
+    assert_eq!(fts.tracks[0].id, id_a);
+    assert_eq!(fts.tracks[0].key_camelot.as_deref(), Some("8A"));
+
+    // Track detail
+    let detail = get_track_detail_service(&state, id_a)?;
+    assert_eq!(detail.track.id, id_a);
+    assert_eq!(detail.cues.len(), 0);
+
+    // Playlists hierarchy + tracks
+    let folder_id = create_playlist_service(&state, None, "Peak Time", true)?;
+    let pl_id = create_playlist_service(&state, Some(folder_id), "Berlin Set", false)?;
+    assert_eq!(
+        add_tracks_to_playlist_service(&state, pl_id, vec![id_a, id_b])?,
+        2
+    );
+
+    let pl_tracks = get_playlist_tracks_service(&state, pl_id)?;
+    assert_eq!(pl_tracks.len(), 2);
+    assert_eq!(pl_tracks[0].track.id, id_a);
+    assert_eq!(pl_tracks[1].track.id, id_b);
+
+    let tree = list_playlists_service(&state)?;
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].name, "Peak Time");
+    assert_eq!(tree[0].track_count, 2);
+    assert_eq!(tree[0].children[0].name, "Berlin Set");
+    assert_eq!(tree[0].children[0].track_count, 2);
+
+    assert_eq!(remove_track_from_playlist_service(&state, pl_id, id_a)?, 1);
+    assert_eq!(get_playlist_tracks_service(&state, pl_id)?.len(), 1);
+    assert!(delete_playlist_service(&state, folder_id)?);
+    assert_eq!(list_playlists_service(&state)?.len(), 0);
+
+    // rekordbox.xml import
+    let xml_path = tmp.path().join("rekordbox.xml");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<DJ_PLAYLISTS Version="1.0.0">
+  <COLLECTION Entries="1">
+    <TRACK TrackID="77" Name="Warehouse Acid" Artist="Rebekah" Album="Vault" Genre="Techno"
+           Kind="WAV File" Size="4096" TotalTime="240" AverageBpm="136.00" Tonality="6A"
+           SampleRate="44100" Location="file://localhost{}" >
+      <TEMPO Inizio="0.025" Bpm="136.00" Metro="4/4" Battito="1" />
+      <POSITION_MARK Name="Drop" Type="0" Start="32.000" Num="0" Red="40" Green="226" Blue="20" />
+    </TRACK>
+  </COLLECTION>
+  <PLAYLISTS>
+    <NODE Type="0" Name="ROOT" Count="1">
+      <NODE Name="XML Import Set" Type="1" KeyType="0" Entries="1">
+        <TRACK Key="77" />
+      </NODE>
+    </NODE>
+  </PLAYLISTS>
+</DJ_PLAYLISTS>"#,
+        tmp.path().join("warehouse.wav").display()
+    );
+    fs::write(&xml_path, xml)?;
+    let xml_summary = import_rekordbox_xml_service(&state, &xml_path.display().to_string())?;
+    assert_eq!(xml_summary.tracks_imported, 1);
+    assert_eq!(xml_summary.beat_grids_imported, 1);
+    assert_eq!(xml_summary.cues_imported, 1);
+    assert_eq!(xml_summary.playlists_created, 1);
+
+    Ok(())
+}
+
+#[test]
+fn binary_waveform_odjw_round_trip_and_anlz_loading() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let pcm = synthetic_sine_pcm(44_100, 4.0, 110.0)?;
+    let mut decoder = MemoryPcmDecoder::new(44_100, pcm.left.clone(), pcm.right.clone())?;
+    let track_uuid = TrackId::new();
+    let cfg = AnalysisConfig {
+        track_id: Some(track_uuid),
+        audio_path: Some("?/synth.wav".to_owned()),
+        ..AnalysisConfig::default()
+    };
+    let bundle = analyze_decoder(&mut decoder, &cfg)?;
+    let paths = write_anlz_cache(state.anlz_cache_dir(), track_uuid, &bundle)?;
+
+    let audio_file = tmp.path().join("synth.wav");
+    fs::write(&audio_file, b"synthetic")?;
+    let mut meta = make_track_metadata(&audio_file, "Synth Wave", "Tester", 12_000, 4_000);
+    meta.id = track_uuid;
+    let mut upsert = TrackUpsert::from_metadata(meta);
+    upsert.anlz_dir = Some(paths.dir.display().to_string());
+    upsert.analyzed_at = Some(1_700_000_000);
+    let track_id = state.db().upsert_track(upsert)?;
+
+    let frame = get_track_waveforms_bytes(&state, track_id)?;
+    assert!(frame.len() > ODJW_HEADER_BYTES);
+    let parsed_frame = decode_odjw_frame(&frame)?;
+    assert_eq!(parsed_frame.version, ODJW_VERSION);
+    assert_eq!(
+        parsed_frame.flags,
+        ODJW_FLAG_PWV3
+            | ODJW_FLAG_PWV5
+            | ODJW_FLAG_PWV6
+            | ODJW_FLAG_PWV7
+            | ODJW_FLAG_PWV4
+            | ODJW_FLAG_PWAV
+    );
+    assert_eq!(parsed_frame.sample_rate_hz, 44_100);
+    assert_eq!(parsed_frame.duration_ms, 4_000);
+    assert_eq!(parsed_frame.detailed_fps, 150);
+    assert_eq!(parsed_frame.pwvc, bundle.waveforms.pwvc);
+    assert_eq!(parsed_frame.pwv3, bundle.waveforms.pwv3);
+    assert_eq!(parsed_frame.pwv5.len(), bundle.waveforms.pwv5.len() * 2);
+    assert_eq!(parsed_frame.pwv6.len(), bundle.waveforms.pwv6.len() * 3);
+    assert_eq!(parsed_frame.pwv7.len(), bundle.waveforms.pwv7.len() * 3);
+    assert_eq!(parsed_frame.pwv4.len(), bundle.waveforms.pwv4.len() * 6);
+    assert_eq!(parsed_frame.pwav, bundle.waveforms.pwav);
+
+    // Unanalyzed track returns valid 48-byte empty-payload ODJW header.
+    let raw_file = tmp.path().join("unanalyzed.wav");
+    fs::write(&raw_file, b"raw")?;
+    let raw_id = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &raw_file,
+            "Raw Track",
+            "Artist",
+            12_800,
+            10_000,
+        )))?;
+    let empty_frame = get_track_waveforms_bytes(&state, raw_id)?;
+    assert_eq!(empty_frame.len(), ODJW_HEADER_BYTES);
+    let decoded_empty = decode_odjw_frame(&empty_frame)?;
+    assert_eq!(decoded_empty.flags, 0);
+    assert_eq!(decoded_empty.pwv7.len(), 0);
+
+    Ok(())
+}
+
+#[test]
+fn dual_deck_audio_playback_pitch_sync_cues_loops_mixer_and_152b_telemetry() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let a_file = tmp.path().join("deck_a.wav");
+    let b_file = tmp.path().join("deck_b.wav");
+    fs::write(&a_file, b"a")?;
+    fs::write(&b_file, b"b")?;
+
+    let id_a = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &a_file,
+            "Deck A Track",
+            "Artist A",
+            12_800,
+            8_000,
+        )))?;
+    let id_b = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &b_file,
+            "Deck B Track",
+            "Artist B",
+            12_400,
+            8_000,
+        )))?;
+    state
+        .db()
+        .replace_beat_grid(id_a, Some(make_regular_grid(12_800, 16)?))?;
+    state
+        .db()
+        .replace_beat_grid(id_b, Some(make_regular_grid(12_400, 16)?))?;
+
+    let pcm_a = Arc::new(synthetic_sine_pcm(44_100, 8.0, 220.0)?);
+    let pcm_b = Arc::new(synthetic_sine_pcm(44_100, 8.0, 330.0)?);
+    state.load_deck_with_pcm(DeckId::A, id_a, pcm_a)?;
+    state.load_deck_with_pcm(DeckId::B, id_b, pcm_b)?;
+
+    // Start Deck A, configure pitch/keylock/quantize/EQ/mixer, and pump headless audio blocks.
+    deck_set_quantize_service(&state, DeckIdDto::A, true, QuantizeResolutionDto::Quarter)?;
+    deck_set_key_lock_service(&state, DeckIdDto::A, true)?;
+    deck_set_pitch_service(&state, DeckIdDto::A, 1.05)?;
+    mixer_set_eq_service(&state, DeckIdDto::A, 0.0, -3.0, 2.0)?;
+    mixer_set_fader_service(&state, DeckIdDto::A, 1.0)?;
+    mixer_set_crossfader_service(&state, 0.0)?;
+    mixer_set_master_service(&state, 0.0)?;
+    deck_play_pause_service(&state, DeckIdDto::A)?;
+
+    let rendered = state.render_headless_block(1_024)?;
+    assert_eq!(rendered.len(), 2_048);
+    assert!(rendered.iter().any(|&s| s.abs() > 1e-4));
+
+    let snap = get_telemetry_snapshot_service(&state);
+    assert!(snap.deck_a.track_loaded);
+    assert!(snap.deck_a.playing);
+    assert!(snap.deck_a.flags.key_lock);
+    assert!(snap.deck_a.flags.quantize_enabled);
+    assert!((snap.deck_a.playback_rate - 1.05).abs() < 1e-3);
+    assert!(snap.deck_a.sample_pos > 0);
+    assert!(snap.deck_a.vu_left > 0.0);
+
+    // Sync Deck B to Deck A's effective BPM (~134.40 BPM).
+    deck_sync_service(&state, DeckIdDto::B)?;
+    let _ = state.render_headless_block(256)?;
+    let synced = get_telemetry_snapshot_service(&state);
+    assert!(
+        synced
+            .deck_b
+            .effective_bpm_x100
+            .abs_diff(synced.deck_a.effective_bpm_x100)
+            <= 2
+    );
+
+    // Seek, Beat Jump, Hot Cue set/trigger/delete, Beat Loop + Exit, Cue button.
+    deck_seek_service(&state, DeckIdDto::A, 44_100)?;
+    let _ = state.render_headless_block(128)?;
+    deck_set_hot_cue_service(&state, DeckIdDto::A, 0)?;
+    assert_eq!(state.db().get_track_cues(id_a)?.len(), 1);
+
+    deck_beat_jump_service(&state, DeckIdDto::A, 4.0)?;
+    deck_set_beat_loop_service(&state, DeckIdDto::A, 4, 1)?;
+    let _ = state.render_headless_block(256)?;
+    assert!(get_telemetry_snapshot_service(&state).deck_a.loop_active);
+
+    deck_exit_loop_service(&state, DeckIdDto::A)?;
+    deck_trigger_hot_cue_service(&state, DeckIdDto::A, 0)?;
+    deck_delete_hot_cue_service(&state, DeckIdDto::A, 0)?;
+    assert_eq!(state.db().get_track_cues(id_a)?.len(), 0);
+
+    deck_cue_service(&state, DeckIdDto::A, true)?;
+    deck_cue_service(&state, DeckIdDto::A, false)?;
+    let _ = state.render_headless_block(128)?;
+
+    // Verify 152-byte binary telemetry frame layout matches snapshot.
+    let bin = state.telemetry_reader().binary_frame();
+    assert_eq!(bin.len(), TELEMETRY_BINARY_FRAME_BYTES);
+    let latest = get_telemetry_snapshot_service(&state);
+    let ts_ns = u64::from_le_bytes([
+        bin[0], bin[1], bin[2], bin[3], bin[4], bin[5], bin[6], bin[7],
+    ]);
+    assert_eq!(ts_ns, latest.host_timestamp_ns);
+    let sr = u32::from_le_bytes([bin[8], bin[9], bin[10], bin[11]]);
+    assert_eq!(sr, latest.output_sample_rate_hz);
+    let deck_a_pos = u64::from_le_bytes([
+        bin[24], bin[25], bin[26], bin[27], bin[28], bin[29], bin[30], bin[31],
+    ]);
+    assert_eq!(deck_a_pos, latest.deck_a.sample_pos);
+
+    Ok(())
+}
+
+#[test]
+fn cue_and_beatgrid_edits_persist_and_sync_to_live_deck() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let audio_file = tmp.path().join("live_edit.wav");
+    fs::write(&audio_file, b"live")?;
+    let track_id = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &audio_file,
+            "Live Sync",
+            "DJ",
+            12_800,
+            10_000,
+        )))?;
+    state
+        .db()
+        .replace_beat_grid(track_id, Some(make_regular_grid(12_800, 20)?))?;
+
+    let pcm = Arc::new(synthetic_sine_pcm(44_100, 10.0, 180.0)?);
+    state.load_deck_with_pcm(DeckId::A, track_id, pcm)?;
+    let _ = state.render_headless_block(256)?;
+
+    // 1. Upsert Active Loop memory cue & verify live deck receives it without re-decoding PCM.
+    let saved_cue = upsert_cue_service(
+        &state,
+        track_id,
+        CueInputDto {
+            slot: CueSlotDto::Memory,
+            is_active_loop: true,
+            in_time_ms: 2_000,
+            in_time_us: 250,
+            out_time_ms: Some(4_000),
+            out_time_us: 250,
+            color: Some(CueColorDto {
+                color_id: 2,
+                color_table_index: None,
+                r: 0xE6,
+                g: 0x28,
+                b: 0x28,
+            }),
+            comment: "Outro Loop".to_owned(),
+            loop_fraction: Some(LoopFractionDto {
+                numerator: 4,
+                denominator: 1,
+            }),
+        },
+    )?;
+    assert!(saved_cue.is_active_loop);
+    let loaded = state.get_loaded_deck(DeckId::A)?;
+    assert_eq!(loaded.as_ref().map(|d| d.track_data.cues.len()), Some(1));
+
+    // 2. Nudge beatgrid +12.5 ms and verify sub-ms persistence + live deck sync.
+    let nudged =
+        update_beat_grid_service(&state, track_id, BeatGridEditOp::NudgeMs { delta_ms: 12.5 })?;
+    assert_eq!(nudged.entries[0].time_ms, 12);
+    assert_eq!(nudged.entries[0].time_us, 500);
+
+    // 3. Double BPM (128 -> 256), then Half BPM (256 -> 128), then SetBpm(132.5), then SetFirstBeat.
+    let doubled = update_beat_grid_service(&state, track_id, BeatGridEditOp::DoubleBpm)?;
+    assert_eq!(doubled.entries[0].bpm_x100, 25_600);
+
+    let halved = update_beat_grid_service(&state, track_id, BeatGridEditOp::HalfBpm)?;
+    assert_eq!(halved.entries[0].bpm_x100, 12_800);
+
+    let set_bpm =
+        update_beat_grid_service(&state, track_id, BeatGridEditOp::SetBpm { bpm: 132.5 })?;
+    assert_eq!(set_bpm.entries[0].bpm_x100, 13_250);
+    let detail_after = get_track_detail_service(&state, track_id)?;
+    assert_eq!(detail_after.track.bpm_x100, Some(13_250));
+
+    let set_first = update_beat_grid_service(
+        &state,
+        track_id,
+        BeatGridEditOp::SetFirstBeat {
+            time_ms: 1_000,
+            time_us: 125,
+        },
+    )?;
+    assert!(
+        set_first
+            .entries
+            .iter()
+            .any(|e| e.beat_num == 1 && e.time_ms == 1_000 && e.time_us == 125)
+    );
+
+    // Pump audio engine and verify updated BPM propagated to live telemetry.
+    let _ = state.render_headless_block(256)?;
+    let snap = get_telemetry_snapshot_service(&state);
+    assert_eq!(snap.deck_a.original_bpm_x100, 13_250);
+
+    // 4. Delete cue and verify removal from DB + live deck.
+    assert!(delete_cue_service(&state, track_id, saved_cue.id)?);
+    assert_eq!(state.db().get_track_cues(track_id)?.len(), 0);
+    let loaded_after = state.get_loaded_deck(DeckId::A)?;
+    assert_eq!(
+        loaded_after.as_ref().map(|d| d.track_data.cues.len()),
+        Some(0)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn usb_export_preview_playlist_split_warning_and_incremental_sync() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+    let usb_root = tmp.path().join("usb_drive");
+    fs::create_dir_all(&usb_root)?;
+
+    // Create 2 real analyzed tracks with ANLZ cache files and valid audio files.
+    let mut track_ids = Vec::new();
+    for idx in 0..2_u8 {
+        let audio_path = tmp.path().join(format!("club_track_{idx}.wav"));
+        fs::write(&audio_path, vec![0x55_u8; 8_192])?;
+
+        let pcm = synthetic_sine_pcm(44_100, 2.0, 140.0 + f32::from(idx) * 40.0)?;
+        let mut dec = MemoryPcmDecoder::new(44_100, pcm.left, pcm.right)?;
+        let uuid = TrackId::new();
+        let bundle = analyze_decoder(
+            &mut dec,
+            &AnalysisConfig {
+                track_id: Some(uuid),
+                audio_path: Some(format!("?/club_track_{idx}.wav")),
+                ..AnalysisConfig::default()
+            },
+        )?;
+        let anlz_paths = write_anlz_cache(state.anlz_cache_dir(), uuid, &bundle)?;
+
+        let mut meta = make_track_metadata(
+            &audio_path,
+            &format!("Club Track {idx}"),
+            "OpenDJ Artist",
+            12_800,
+            2_000,
+        );
+        meta.id = uuid;
+        let mut upsert = TrackUpsert::from_metadata(meta);
+        upsert.anlz_dir = Some(anlz_paths.dir.display().to_string());
+        upsert.analyzed_at = Some(1_700_000_000);
+        upsert.lufs_x100 = f32_to_x100(-8.5);
+        let id = state.db().upsert_track(upsert)?;
+        track_ids.push(id);
+    }
+
+    // Create a playlist exceeding 1,000 tracks (1,005 entries repeating our 2 tracks) to verify
+    // >1,000-track auto-split warning in `preview_usb_export_service`.
+    let mega_pl = create_playlist_service(&state, None, "Mega Club Crate", false)?;
+    let repeated: Vec<i64> = (0..1_005).map(|i| track_ids[i % track_ids.len()]).collect();
+    add_tracks_to_playlist_service(&state, mega_pl, repeated)?;
+
+    let req = ExportRequestDto {
+        target_root: usb_root.display().to_string(),
+        playlist_names: vec!["Mega Club Crate".to_owned()],
+        playlist_limit_policy: PlaylistLimitPolicyDto::AutoSplit,
+        reconcile_policy: ReconcilePolicyDto::MergeExisting,
+        flash_profile: FlashProfileDto::Usb3Fat32,
+        device_name: Some("TESTUSB".to_owned()),
+        dj_username: Some("Tester".to_owned()),
+    };
+
+    // 1. Preview (non-destructive) detects Fresh drive + >1,000-track split warning!
+    let preview = preview_usb_export_service(&state, &req)?;
+    assert_eq!(preview.target_state, "fresh");
+    assert_eq!(preview.total_tracks, 2);
+    assert_eq!(preview.audio_to_copy, 2);
+    assert_eq!(preview.exported_playlists, 2);
+    assert!(preview.available_bytes.is_some());
+    assert!(preview.warnings.iter().any(|w| matches!(
+        w,
+        ExportWarningDto::PlaylistSplit {
+            original_name,
+            track_count: 1_005,
+            parts,
+        } if original_name == "Mega Club Crate" && parts.len() == 2
+    )));
+    // Verify preview did not write anything to the USB directory.
+    assert!(!usb_root.join("PIONEER").exists());
+
+    // 2. Run actual USB export and verify progress events + volume metadata.
+    let mut phases = Vec::new();
+    let summary = run_usb_export_service(&state, &req, |ev| {
+        phases.push(ev.phase);
+    })?;
+    assert_eq!(summary.total_tracks, 2);
+    assert_eq!(summary.audio_copied, 2);
+    assert_eq!(summary.anlz_written, 2);
+    assert_eq!(summary.exported_playlists, 2);
+    assert!(summary.databases_written);
+    assert!(phases.contains(&ExportPhaseDto::Completed));
+
+    let vol = inspect_volume_dir(&usb_root);
+    assert!(vol.is_some());
+    if let Some(v) = vol {
+        assert!(v.has_export_pdb);
+        assert!(v.has_opendsync_manifest);
+        assert_eq!(v.manifest_track_count, Some(2));
+        assert!(v.total_bytes > 0);
+    }
+
+    // 3. Second preview is a fast 0-byte incremental no-op on managed drive!
+    let preview2 = preview_usb_export_service(&state, &req)?;
+    assert_eq!(preview2.target_state, "managed");
+    assert_eq!(preview2.unchanged_tracks, 2);
+    assert_eq!(preview2.audio_to_copy, 0);
+    assert_eq!(preview2.anlz_to_write, 0);
+
+    Ok(())
+}
+
+#[test]
+fn path_validation_rejects_traversal_and_system_roots() {
+    assert!(validate_existing_path("").is_err());
+    assert!(validate_existing_path("../etc/passwd").is_err());
+    assert!(validate_existing_path("foo\0bar").is_err());
+
+    assert!(validate_export_target_path("").is_err());
+    assert!(validate_export_target_path("/").is_err());
+    assert!(validate_export_target_path("/System").is_err());
+    assert!(validate_export_target_path("/tmp/../etc").is_err());
+}
+
+#[test]
+fn specta_bindings_export_is_deterministic_and_complete() -> TestResult {
+    let tmp = tempdir()?;
+    let p1 = tmp.path().join("bindings_1.ts");
+    let p2 = tmp.path().join("bindings_2.ts");
+    export_typescript_bindings(&p1)?;
+    export_typescript_bindings(&p2)?;
+
+    let s1 = fs::read_to_string(&p1)?;
+    let s2 = fs::read_to_string(&p2)?;
+    assert_eq!(
+        s1, s2,
+        "bindings.ts export must be byte-for-byte deterministic"
+    );
+
+    let repo_bindings = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("src")
+        .join("bindings.ts");
+    let committed = fs::read_to_string(&repo_bindings)?;
+    assert_eq!(
+        s1, committed,
+        "apps/desktop/src/bindings.ts is out of sync — run `just bindings`"
+    );
+
+    for required_symbol in [
+        "listTracks(",
+        "getTrackDetail(",
+        "listPlaylists(",
+        "importFolder(",
+        "importRekordboxXml(",
+        "getTrackWaveforms(",
+        "Promise<Result<ArrayBuffer, string>>",
+        "loadDeck(",
+        "subscribePlayhead(",
+        "TAURI_CHANNEL<ArrayBuffer>",
+        "upsertCue(",
+        "updateBeatGrid(",
+        "listMountedVolumes(",
+        "previewUsbExport(",
+        "runUsbExport(",
+        "ODJW_HEADER_BYTES",
+        "ODJW_FLAG_PWV7",
+        "TELEMETRY_FRAME_BYTES",
+        "analysisProgressEvent",
+    ] {
+        assert!(
+            s1.contains(required_symbol),
+            "generated bindings.ts missing expected symbol `{required_symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+fn write_valid_stereo_wav(path: &Path, sample_rate_hz: u32, duration_secs: f32) -> TestResult {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let frames = ((sample_rate_hz as f32) * duration_secs) as usize;
+    let data_bytes = u32::try_from(frames * 4)?;
+    let riff_size = 36_u32.saturating_add(data_bytes);
+
+    let mut out = Vec::with_capacity(44 + frames * 4);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&(sample_rate_hz * 4).to_le_bytes()); // byte rate
+    out.extend_from_slice(&4_u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..frames {
+        #[allow(clippy::cast_precision_loss)]
+        let t = (i as f32) / (sample_rate_hz as f32);
+        let env = if (t * 2.0).fract() < 0.12 { 0.85 } else { 0.2 };
+        let sample = (TAU * 120.0 * t).sin() * env;
+        #[allow(clippy::cast_possible_truncation)]
+        let pcm = (sample * 30_000.0).clamp(-32_767.0, 32_767.0) as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+    fs::write(path, out)?;
+    Ok(())
+}
+
+#[test]
+fn folder_import_ffmpeg_analysis_and_live_load_deck_end_to_end() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+    let music_dir = tmp.path().join("music");
+    fs::create_dir_all(&music_dir)?;
+
+    let wav_path = music_dir.join("kick_loop.wav");
+    write_valid_stereo_wav(&wav_path, 44_100, 3.0)?;
+
+    let events: Arc<Mutex<Vec<AnalysisProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&events);
+    let started = import_folder_service(
+        &state,
+        &music_dir.display().to_string(),
+        BeatAnalysisModeDto::Normal,
+        move |ev| {
+            if let Ok(mut guard) = ev_sink.lock() {
+                guard.push(ev);
+            }
+        },
+    )?;
+    assert_eq!(started.queued_new, 1);
+    assert_eq!(started.queued_modified, 0);
+
+    // Wait cleanly for background BatchAnalyzer thread to complete.
+    state.analysis().join_worker();
+
+    let recorded = events.lock().map_err(|_| "events mutex poisoned")?.clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e.status == "completed" && e.succeeded == 1)
+    );
+
+    // Verify analyzed track is persisted, waveforms are packed cleanly into ODJW, and FFmpeg load_deck works!
+    let listed = list_tracks_service(&state, &TrackQueryDto::default())?;
+    assert_eq!(listed.total_count, 1);
+    let track = &listed.tracks[0];
+    assert!(track.analyzed);
+
+    let wf_bytes = get_track_waveforms_bytes(&state, track.id)?;
+    let decoded_wf = decode_odjw_frame(&wf_bytes)?;
+    assert_ne!(decoded_wf.flags & ODJW_FLAG_PWV7, 0);
+    assert_ne!(decoded_wf.pwv7.len(), 0);
+
+    let loaded_info = load_deck_service(&state, DeckIdDto::A, track.id)?;
+    assert_eq!(loaded_info.track_id, track.id);
+    assert_eq!(loaded_info.sample_rate_hz, 44_100);
+    assert!(loaded_info.duration_frames >= 44_100 * 2);
+
+    // Pump headless block and confirm live deck telemetry reflects the loaded WAV track.
+    let _ = state.render_headless_block(512)?;
+    let snap = get_telemetry_snapshot_service(&state);
+    assert!(snap.deck_a.track_loaded);
+    assert_eq!(snap.deck_a.sample_rate_hz, 44_100);
+
+    Ok(())
+}

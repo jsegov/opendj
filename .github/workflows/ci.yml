@@ -39,6 +39,14 @@ jobs:
       - name: Test suite (nextest)
         run: cargo nextest run --workspace --all-features --profile ci
 
+      - name: Verify zero-drift TypeScript IPC bindings
+        run: just bindings-check
+
+      - name: Rustdoc warning check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features
+
       - name: Fuzz targets compile check
         run: just fuzz-check
 
@@ -66,18 +74,20 @@ jobs:
           cargo fmt --all -- --check
           taplo fmt --check
 
-      - name: Clippy lints (portable core crates)
+      - name: Clippy lints (portable core crates + GLSL shader validation)
         run: |
           cargo clippy -p opendj-core -p opendj-formats -p opendj-db -p opendj-export --all-targets --all-features -- -D warnings
           cargo clippy -p opendj-decode -p opendj-audio --no-default-features --all-targets -- -D warnings
+          cargo clippy -p opendj-desktop --no-default-features --test shader_validation -- -D warnings
 
       - name: Supply-chain & license audit
         run: cargo deny check
 
-      - name: Test suite (portable core crates)
+      - name: Test suite (portable core crates + naga GLSL shader gate)
         run: |
           cargo nextest run -p opendj-core -p opendj-formats -p opendj-db -p opendj-export --all-features --profile ci
           cargo nextest run -p opendj-decode -p opendj-audio --no-default-features --profile ci
+          cargo nextest run -p opendj-desktop --no-default-features --test shader_validation --profile ci
 
       - name: Fuzz targets compile check
         run: cargo check --manifest-path fuzz/Cargo.toml --bins

@@ -40,5 +40,14 @@ bench-check:
 fuzz-check:
     cargo check --manifest-path fuzz/Cargo.toml --bins
 
+# Export deterministic TypeScript IPC bindings (`apps/desktop/src/bindings.ts`)
+bindings:
+    cargo run -p opendj-desktop --bin export_bindings
+
+# Verify `apps/desktop/src/bindings.ts` has zero drift from Rust `tauri-specta` definitions
+bindings-check:
+    cargo run -p opendj-desktop --bin export_bindings
+    git diff --exit-code -- apps/desktop/src/bindings.ts
+
 # Full local CI parity gate
-ci: fmt-check lint test audit fuzz-check
+ci: fmt-check lint test audit fuzz-check bindings-check

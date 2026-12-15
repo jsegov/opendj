@@ -9,6 +9,7 @@ members = [
   "crates/opendj-audio",
   "crates/opendj-export",
   "apps/cli",
+  "apps/desktop/src-tauri",
 ]
 exclude = ["fuzz"]
 
@@ -24,6 +25,7 @@ opendj-formats = { path = "crates/opendj-formats", version = "0.1.0" }
 opendj-decode = { path = "crates/opendj-decode", version = "0.1.0" }
 opendj-analyzer = { path = "crates/opendj-analyzer", version = "0.1.0" }
 opendj-db = { path = "crates/opendj-db", version = "0.1.0" }
+opendj-audio = { path = "crates/opendj-audio", version = "0.1.0" }
 opendj-export = { path = "crates/opendj-export", version = "0.1.0" }
 assert_no_alloc = { version = "1.1", default-features = false }
 bytes = "1.12"
@@ -38,6 +40,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 indicatif = "0.18"
 libc = "0.2"
+naga = { version = "31", default-features = false, features = ["glsl-in"] }
 ort = { version = "2.0.0-rc.13", default-features = false, features = [
   "std",
   "load-dynamic",
@@ -57,6 +60,12 @@ rusqlite = { version = "0.44", default-features = false, features = [
 rustfft = "6.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+specta = { version = "=2.0.0-rc.22", features = ["derive", "serde"] }
+specta-typescript = "0.0.9"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-specta = { version = "=2.0.0-rc.21", features = ["derive", "typescript"] }
 tempfile = "3.27"
 thiserror = "2.0"
 tracing = "0.1"
