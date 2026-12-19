@@ -16,6 +16,7 @@ use opendj_audio::{
 use opendj_core::TrackId;
 use opendj_db::LibraryDb;
 use opendj_decode::DecodedTrackPcm;
+use opendj_export::{ARTWORK_CACHE_DIR_NAME, cache_artwork_thumbnail};
 
 use crate::error::{BackendError, Result};
 
@@ -169,6 +170,7 @@ pub struct AppState {
     db: Arc<LibraryDb>,
     data_dir: PathBuf,
     anlz_cache_dir: PathBuf,
+    artwork_cache_dir: PathBuf,
     audio_handle: Arc<Mutex<AudioEngineHandle>>,
     telemetry_reader: TelemetryReader,
     deck_loader: Mutex<DeckLoader>,
@@ -186,6 +188,7 @@ impl fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("data_dir", &self.data_dir)
             .field("anlz_cache_dir", &self.anlz_cache_dir)
+            .field("artwork_cache_dir", &self.artwork_cache_dir)
             .field("live_audio", &self.audio_output.is_some())
             .finish_non_exhaustive()
     }
@@ -227,13 +230,21 @@ impl AppState {
         fs::create_dir_all(&data_dir)?;
         let anlz_cache_dir = data_dir.join("anlz_cache");
         fs::create_dir_all(&anlz_cache_dir)?;
+        let artwork_cache_dir = data_dir.join(ARTWORK_CACHE_DIR_NAME);
+        fs::create_dir_all(&artwork_cache_dir)?;
 
         let db_path = data_dir.join("opendj.db");
         let db = Arc::new(LibraryDb::open(&db_path)?);
+        migrate_inline_artwork_if_needed(&db, &db_path, &artwork_cache_dir);
         let deck_loader = Mutex::new(DeckLoader::spawn()?);
 
         let (handle, audio_output, headless_renderer) = if try_live_audio {
             if let Some((h, owner)) = AudioOutputOwner::try_start() {
+                tracing::info!(
+                    device = %owner.device_name,
+                    sample_rate_hz = owner.sample_rate_hz,
+                    "audio output stream started"
+                );
                 (h, Some(owner), None)
             } else {
                 let (h, renderer) = create_engine(EngineConfig::default())?;
@@ -250,6 +261,7 @@ impl AppState {
             db,
             data_dir,
             anlz_cache_dir,
+            artwork_cache_dir,
             audio_handle: Arc::new(Mutex::new(handle)),
             telemetry_reader,
             deck_loader,
@@ -285,6 +297,12 @@ impl AppState {
     #[must_use]
     pub fn anlz_cache_dir(&self) -> &Path {
         &self.anlz_cache_dir
+    }
+
+    /// Returns the local external artwork thumbnail cache directory (`<data_dir>/artwork_cache`).
+    #[must_use]
+    pub fn artwork_cache_dir(&self) -> &Path {
+        &self.artwork_cache_dir
     }
 
     /// Returns the wait-free-writer / lock-free-reader [`TelemetryReader`].
@@ -601,4 +619,82 @@ pub fn validate_export_target_path(raw: &str) -> Result<PathBuf> {
         )));
     }
     Ok(resolved)
+}
+
+/// One-time automatic migration that moves any legacy inline `artwork.bytes` BLOBs out of
+/// `opendj.db` into `artwork_cache/` as resized <=480px JPEGs, then runs `VACUUM` + WAL
+/// checkpoint so existing bloated libraries shrink on next launch without re-analyzing tracks.
+fn migrate_inline_artwork_if_needed(db: &LibraryDb, db_path: &Path, artwork_cache_dir: &Path) {
+    let inline_rows = match db.list_inline_artwork() {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(%err, "failed to inspect inline artwork rows during startup");
+            return;
+        }
+    };
+    if inline_rows.is_empty() {
+        return;
+    }
+
+    let db_size_before = fs::metadata(db_path).map_or(0, |m| m.len());
+    let mut migrated = 0_usize;
+    let mut raw_bytes_total = 0_u64;
+    let mut cached_bytes_total = 0_u64;
+
+    for row in inline_rows {
+        let Some(raw_bytes) = row.bytes else {
+            continue;
+        };
+        raw_bytes_total =
+            raw_bytes_total.saturating_add(u64::try_from(raw_bytes.len()).unwrap_or(0));
+
+        match cache_artwork_thumbnail(artwork_cache_dir, &row.hash, &raw_bytes, &row.mime_type) {
+            Ok(cached) => {
+                let local_path = cached.local_path.to_string_lossy().into_owned();
+                match db.externalize_artwork(
+                    row.id,
+                    local_path,
+                    cached.mime_type,
+                    cached.width,
+                    cached.height,
+                ) {
+                    Ok(_) => {
+                        migrated = migrated.saturating_add(1);
+                        cached_bytes_total = cached_bytes_total.saturating_add(cached.file_bytes);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            artwork_id = row.id,
+                            hash = %row.hash,
+                            "failed to update artwork row after caching thumbnail"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    artwork_id = row.id,
+                    hash = %row.hash,
+                    "failed to externalize inline artwork blob"
+                );
+            }
+        }
+    }
+
+    if migrated > 0 {
+        if let Err(err) = db.vacuum() {
+            tracing::warn!(%err, "VACUUM failed after externalizing inline artwork");
+        }
+        let db_size_after = fs::metadata(db_path).map_or(0, |m| m.len());
+        tracing::info!(
+            migrated,
+            raw_bytes_total,
+            cached_bytes_total,
+            db_size_before,
+            db_size_after,
+            "externalized legacy inline artwork blobs to artwork_cache and compacted opendj.db"
+        );
+    }
 }

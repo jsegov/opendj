@@ -11,6 +11,7 @@
 use std::error::Error;
 use std::f32::consts::TAU;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +20,7 @@ use opendj_audio::{DeckId, TELEMETRY_BINARY_FRAME_BYTES};
 use opendj_core::{
     BeatAnalysisMode, BeatEntry, BeatGrid, MusicalKey, TrackFileFormat, TrackId, TrackMetadata,
 };
-use opendj_db::{TrackUpsert, f32_to_x100};
+use opendj_db::{ArtworkInput, LibraryDb, TrackUpsert, f32_to_x100};
 use opendj_decode::{MemoryPcmDecoder, decode_all_from_decoder};
 use opendj_desktop::binary::{
     ODJW_FLAG_PWAV, ODJW_FLAG_PWV3, ODJW_FLAG_PWV4, ODJW_FLAG_PWV5, ODJW_FLAG_PWV6, ODJW_FLAG_PWV7,
@@ -53,8 +54,13 @@ use opendj_desktop::dto::{
     LoopFractionDto, PlaylistLimitPolicyDto, QuantizeResolutionDto, ReconcilePolicyDto,
     SortDirectionDto, SortSpecDto, TrackQueryDto, TrackSortColumnDto,
 };
+use opendj_desktop::logging::{
+    LOG_BACKUP_FILE_NAME, LOG_FILE_NAME, TeeMakeWriter, prepare_log_file,
+};
 use opendj_desktop::state::{AppState, validate_existing_path, validate_export_target_path};
+use opendj_export::{ARTWORK_CACHE_MAX_DIM, prepare_artwork};
 use tempfile::tempdir;
+use tracing_subscriber::fmt::MakeWriter;
 
 type TestResult = std::result::Result<(), Box<dyn Error>>;
 
@@ -936,6 +942,177 @@ fn import_paths_handles_multiple_files_folders_and_ignores_non_audio() -> TestRe
         .lock()
         .is_ok_and(|evs| evs.iter().any(|e| e.status == "completed"));
     assert!(saw_completed);
+
+    Ok(())
+}
+
+/// Builds a valid uncompressed RGB PNG of size `width × height` in pure Rust (zero extra crates).
+fn build_uncompressed_rgb_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = 0_u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], payload: &[u8]) {
+        let len = u32::try_from(payload.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(&chunk_type);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let row_bytes = 1 + (width as usize) * 3;
+    let mut raw = Vec::with_capacity(row_bytes * (height as usize));
+    for y in 0..height {
+        raw.push(0); // filter type None
+        for x in 0..width {
+            raw.push((x % 251) as u8);
+            raw.push((y % 251) as u8);
+            raw.push(0x66);
+        }
+    }
+
+    // Minimal valid zlib stream using uncompressed stored deflate blocks (<= 65,535 bytes each).
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78); // CMF: deflate, 32 KiB window
+    zlib.push(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
+
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &b in &raw {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+
+    let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = u8::from(idx + 1 == chunks.len());
+        zlib.push(is_last); // BFINAL | BTYPE=00 (stored)
+        let len = u16::try_from(chunk.len()).unwrap_or(0);
+        let nlen = !len;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    let adler32 = (s2 << 16) | s1;
+    zlib.extend_from_slice(&adler32.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    push_chunk(&mut png, *b"IHDR", &ihdr);
+    push_chunk(&mut png, *b"IDAT", &zlib);
+    push_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+#[test]
+fn rolling_log_file_appends_and_rotates_over_threshold() -> TestResult {
+    let tmp = tempdir()?;
+    let log_dir = tmp.path().join("logs");
+
+    let (log_path, file) = prepare_log_file(&log_dir, 64)?;
+    assert_eq!(log_path, log_dir.join(LOG_FILE_NAME));
+    let tee = TeeMakeWriter::new(file);
+    {
+        let mut w = tee.make_writer();
+        w.write_all(b"first-session-line-0123456789abcdefghijklmnopqrstuvwxyz0123456789\n")?;
+        w.flush()?;
+    }
+    drop(tee);
+
+    let first_contents = fs::read_to_string(&log_path)?;
+    assert!(first_contents.contains("first-session-line"));
+    assert!(fs::metadata(&log_path)?.len() >= 64);
+
+    // Next startup meets threshold -> opendj.log rotates to opendj.log.1 and fresh log starts.
+    let (log_path_2, file_2) = prepare_log_file(&log_dir, 64)?;
+    assert_eq!(log_path_2, log_path);
+    let tee_2 = TeeMakeWriter::new(file_2);
+    {
+        let mut w = tee_2.make_writer();
+        w.write_all(b"second-session-line\n")?;
+        w.flush()?;
+    }
+    drop(tee_2);
+
+    let backup_path = log_dir.join(LOG_BACKUP_FILE_NAME);
+    assert!(backup_path.is_file());
+    assert!(fs::read_to_string(&backup_path)?.contains("first-session-line"));
+    assert_eq!(fs::read_to_string(&log_path)?, "second-session-line\n");
+
+    Ok(())
+}
+
+#[test]
+fn startup_migrates_inline_artwork_blobs_to_cache_and_compacts_db() -> TestResult {
+    let tmp = tempdir()?;
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    let db_path = data_dir.join("opendj.db");
+
+    // Seed a legacy DB with a ~1.08 MiB raw 600×600 PNG stored inline in `artwork.bytes`.
+    let big_png = build_uncompressed_rgb_png(600, 600);
+    assert!(big_png.len() > 1_000_000);
+    let art_id = {
+        let legacy_db = LibraryDb::open(&db_path)?;
+        let id = legacy_db.upsert_artwork(ArtworkInput {
+            hash: "cafebabe01234567".to_owned(),
+            mime_type: "image/png".to_owned(),
+            bytes: Some(big_png),
+            local_path: None,
+            width: 600,
+            height: 600,
+        })?;
+        legacy_db.vacuum()?;
+        id
+    };
+
+    let size_before = fs::metadata(&db_path)?.len();
+    assert!(
+        size_before >= 1_000_000,
+        "expected legacy DB >= 1 MiB, got {size_before}"
+    );
+
+    // Booting AppState automatically externalizes inline artwork blobs and vacuums opendj.db.
+    let state = AppState::new_headless(&data_dir)?;
+    assert_eq!(state.db().list_inline_artwork()?.len(), 0);
+
+    let migrated = state.db().get_artwork(art_id)?;
+    assert!(migrated.is_some());
+    if let Some(rec) = migrated {
+        assert!(rec.bytes.is_none());
+        assert_eq!(rec.mime_type, "image/jpeg");
+        assert_eq!(rec.width, ARTWORK_CACHE_MAX_DIM);
+        assert_eq!(rec.height, ARTWORK_CACHE_MAX_DIM);
+        let local_path = rec.local_path.as_deref().unwrap_or_default();
+        assert!(Path::new(local_path).is_file());
+        assert!(Path::new(local_path).ends_with(Path::new("ca").join("cafebabe01234567.jpg")));
+
+        // USB export still generates both 80×80 and 240×240 JPEGs seamlessly from local_path.
+        let prepared = prepare_artwork(1, &rec)?;
+        assert!(prepared.small_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(prepared.medium_jpeg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    let size_after = fs::metadata(&db_path)?.len();
+    assert!(
+        size_after < 512_000,
+        "expected compacted DB < 512 KiB, got {size_after} (was {size_before})"
+    );
 
     Ok(())
 }

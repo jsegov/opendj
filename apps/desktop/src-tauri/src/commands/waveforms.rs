@@ -54,11 +54,20 @@ pub fn get_track_waveforms_bytes(state: &AppState, track_id: i64) -> Result<Vec<
         extract_waveform_sections(&parsed, &mut waveforms);
     }
 
-    encode_odjw_frame(
+    let encoded = encode_odjw_frame(
         track.metadata.sample_rate_hz,
         track.metadata.duration_ms,
         &waveforms,
-    )
+    )?;
+    tracing::debug!(
+        track_id,
+        anlz_dir = %anlz_dir.display(),
+        frame_bytes = encoded.len(),
+        pwv7_len = waveforms.pwv7.len(),
+        pwv6_len = waveforms.pwv6.len(),
+        "encoded ODJW binary waveform frame"
+    );
+    Ok(encoded)
 }
 
 fn extract_waveform_sections(anlz: &AnlzFile, out: &mut WaveformSet) {

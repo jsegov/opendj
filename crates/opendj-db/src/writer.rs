@@ -172,6 +172,17 @@ enum WriteCommand {
         artwork: Box<ArtworkInput>,
         reply: SyncSender<Result<i64>>,
     },
+    ExternalizeArtwork {
+        artwork_id: i64,
+        local_path: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+        reply: SyncSender<Result<bool>>,
+    },
+    Vacuum {
+        reply: SyncSender<Result<()>>,
+    },
     UpsertCue {
         track_id: i64,
         cue: Box<Cue>,
@@ -414,6 +425,51 @@ impl DbWriterHandle {
             artwork: Box::new(artwork),
             reply,
         })
+    }
+
+    /// Replaces inline `artwork.bytes` with `NULL` and updates `local_path`, `mime_type`, `width`,
+    /// and `height` for `artwork_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidArgument`] if `local_path` or `mime_type` is blank, or [`DbError`]
+    /// on database failure.
+    pub fn externalize_artwork(
+        &self,
+        artwork_id: i64,
+        local_path: impl Into<String>,
+        mime_type: impl Into<String>,
+        width: u32,
+        height: u32,
+    ) -> Result<bool> {
+        let local_path = local_path.into();
+        let mime_type = mime_type.into();
+        if local_path.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "externalized artwork local_path must not be empty".to_owned(),
+            ));
+        }
+        if mime_type.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "externalized artwork mime_type must not be empty".to_owned(),
+            ));
+        }
+        self.call_sync(|reply| WriteCommand::ExternalizeArtwork {
+            artwork_id,
+            local_path,
+            mime_type,
+            width,
+            height,
+            reply,
+        })
+    }
+
+    /// Runs `VACUUM` followed by a truncating WAL checkpoint on the writer connection to reclaim
+    /// freed `SQLite` pages immediately on disk.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if compaction fails or the writer thread is unavailable.
+    pub fn vacuum(&self) -> Result<()> {
+        self.call_sync(|reply| WriteCommand::Vacuum { reply })
     }
 
     /// Inserts or updates a cue/loop on `track_id` and returns `cues.id`.
@@ -757,11 +813,10 @@ fn execute_sync_cmd(
             });
             let _ = reply.send(res);
         }
-        WriteCommand::UpsertArtwork { artwork, reply } => {
-            let res = run_sync_tx(conn, metrics, |tx, now| {
-                upsert_artwork_tx(tx, &artwork, now)
-            });
-            let _ = reply.send(res);
+        cmd @ (WriteCommand::UpsertArtwork { .. }
+        | WriteCommand::ExternalizeArtwork { .. }
+        | WriteCommand::Vacuum { .. }) => {
+            execute_artwork_maintenance_cmd(conn, cmd, metrics);
         }
         WriteCommand::UpsertCue {
             track_id,
@@ -822,6 +877,44 @@ fn execute_sync_cmd(
             let _ = reply.send(res);
         }
         playlist_cmd => execute_playlist_sync_cmd(conn, playlist_cmd, metrics),
+    }
+}
+
+fn execute_artwork_maintenance_cmd(
+    conn: &mut Connection,
+    cmd: WriteCommand,
+    metrics: &WriterMetricsInner,
+) {
+    match cmd {
+        WriteCommand::UpsertArtwork { artwork, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                upsert_artwork_tx(tx, &artwork, now)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::ExternalizeArtwork {
+            artwork_id,
+            local_path,
+            mime_type,
+            width,
+            height,
+            reply,
+        } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| {
+                externalize_artwork_tx(tx, artwork_id, &local_path, &mime_type, width, height)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::Vacuum { reply } => {
+            let res = conn
+                .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(DbError::from);
+            if res.is_ok() {
+                metrics.sync_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = reply.send(res);
+        }
+        _ => {}
     }
 }
 
@@ -1125,6 +1218,29 @@ fn upsert_artwork_tx(tx: &Transaction<'_>, artwork: &ArtworkInput, now: i64) -> 
         |row| row.get(0),
     )?;
     Ok(id)
+}
+
+fn externalize_artwork_tx(
+    tx: &Transaction<'_>,
+    artwork_id: i64,
+    local_path: &str,
+    mime_type: &str,
+    width: u32,
+    height: u32,
+) -> Result<bool> {
+    let rows = tx.execute(
+        "UPDATE artwork \
+         SET bytes = NULL, local_path = ?2, mime_type = ?3, width = ?4, height = ?5 \
+         WHERE id = ?1",
+        params![
+            artwork_id,
+            local_path,
+            mime_type,
+            i64::from(width),
+            i64::from(height),
+        ],
+    )?;
+    Ok(rows > 0)
 }
 
 fn write_beat_grid_tx(

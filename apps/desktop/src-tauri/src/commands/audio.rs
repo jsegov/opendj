@@ -85,6 +85,15 @@ pub fn load_deck_service(
         }),
     )?;
 
+    tracing::info!(
+        deck = ?deck,
+        track_id,
+        title = %detail.track.metadata.title,
+        duration_frames = data.duration_frames(),
+        sample_rate_hz = data.sample_rate_hz(),
+        "loaded track onto deck"
+    );
+
     Ok(LoadedDeckInfoDto {
         deck,
         track_id,

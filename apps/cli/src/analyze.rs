@@ -17,6 +17,7 @@ use opendj_db::{
     TrackSelector, TrackUpsert, detect_audio_format, f32_to_x100,
 };
 use opendj_decode::{AudioDecoder, DecodeOptions, FfmpegDecoder, StreamMetadata, compute_xxhash64};
+use opendj_export::{artwork_cache_dir_for_anlz, cache_artwork_thumbnail};
 use serde::Serialize;
 
 use crate::CliError;
@@ -278,17 +279,30 @@ fn persist_analyzed_track(
     let anlz_dir = anlz_paths.dir.to_string_lossy().into_owned();
     let probed = job.probed_meta.lock().ok().and_then(|mut g| g.take());
 
+    let artwork_cache_dir = artwork_cache_dir_for_anlz(cache_dir);
     let artwork_id = if let Some(art) = probed.as_ref().and_then(|m| m.tags.artwork.as_ref()) {
         let art_hash = compute_xxhash64(&art.data).to_hex();
-        let id = db.upsert_artwork(ArtworkInput {
-            hash: art_hash,
-            mime_type: art.mime_type.clone(),
-            bytes: Some(art.data.clone()),
-            local_path: None,
-            width: 0,
-            height: 0,
-        })?;
-        Some(id)
+        match cache_artwork_thumbnail(&artwork_cache_dir, &art_hash, &art.data, &art.mime_type) {
+            Ok(cached) => {
+                let id = db.upsert_artwork(ArtworkInput {
+                    hash: cached.hash,
+                    mime_type: cached.mime_type,
+                    bytes: None,
+                    local_path: Some(cached.local_path.to_string_lossy().into_owned()),
+                    width: cached.width,
+                    height: cached.height,
+                })?;
+                Some(id)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    file = %job.scanned.file_path,
+                    "failed to cache external artwork thumbnail; skipping cover art"
+                );
+                None
+            }
+        }
     } else {
         None
     };

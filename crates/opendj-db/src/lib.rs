@@ -355,6 +355,14 @@ impl LibraryDb {
             .with_conn(|c| reader::get_artwork_by_hash(c, hash))
     }
 
+    /// Lists all artwork records that still contain inline `BLOB` bytes (`bytes IS NOT NULL`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_inline_artwork(&self) -> Result<Vec<ArtworkRecord>> {
+        self.readers.with_conn(reader::list_inline_artwork)
+    }
+
     /// Fetches a single playlist or folder record by `playlists.id`.
     ///
     /// # Errors
@@ -426,6 +434,32 @@ impl LibraryDb {
     /// Returns [`DbError`] on validation or database error.
     pub fn upsert_artwork(&self, artwork: ArtworkInput) -> Result<i64> {
         self.writer.upsert_artwork(artwork)
+    }
+
+    /// Clears inline `artwork.bytes` (`NULL`) and points `artwork_id` at an externalized file on
+    /// disk.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on invalid arguments or database error.
+    pub fn externalize_artwork(
+        &self,
+        artwork_id: i64,
+        local_path: impl Into<String>,
+        mime_type: impl Into<String>,
+        width: u32,
+        height: u32,
+    ) -> Result<bool> {
+        self.writer
+            .externalize_artwork(artwork_id, local_path, mime_type, width, height)
+    }
+
+    /// Runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection to reclaim freed
+    /// database pages on disk.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if compaction fails.
+    pub fn vacuum(&self) -> Result<()> {
+        self.writer.vacuum()
     }
 
     /// Inserts or updates a cue/loop on `track_id` and returns `cues.id`.
@@ -587,6 +621,66 @@ mod tests {
         assert_eq!(migrations.len(), 1);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[0].name, "initial_schema");
+        Ok(())
+    }
+
+    #[test]
+    fn externalize_inline_artwork_and_vacuum_reclaims_file_size() -> TestResult {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("opendj.db");
+        let db = LibraryDb::open(&db_path)?;
+
+        // Insert a 2 MiB inline blob simulating raw embedded Beatport/AIFF cover artwork.
+        let blob = vec![0xA5_u8; 2 * 1024 * 1024];
+        let art_id = db.upsert_artwork(ArtworkInput {
+            hash: "0123456789abcdef".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            bytes: Some(blob),
+            local_path: None,
+            width: 1400,
+            height: 1400,
+        })?;
+        // Flush WAL into the main DB file so on-disk size reflects the inline blob.
+        db.vacuum()?;
+        let size_before = std::fs::metadata(&db_path)?.len();
+        assert!(
+            size_before >= 1_500_000,
+            "expected bloated DB >= 1.5 MiB, got {size_before}"
+        );
+
+        let inline = db.list_inline_artwork()?;
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].id, art_id);
+        assert!(inline[0].bytes.is_some());
+
+        let updated = db.externalize_artwork(
+            art_id,
+            "/tmp/artwork_cache/01/0123456789abcdef.jpg",
+            "image/jpeg",
+            480,
+            480,
+        )?;
+        assert!(updated);
+        assert_eq!(db.list_inline_artwork()?.len(), 0);
+
+        let fetched = db.get_artwork(art_id)?;
+        assert!(fetched.is_some());
+        if let Some(rec) = fetched {
+            assert!(rec.bytes.is_none());
+            assert_eq!(
+                rec.local_path.as_deref(),
+                Some("/tmp/artwork_cache/01/0123456789abcdef.jpg")
+            );
+            assert_eq!(rec.width, 480);
+            assert_eq!(rec.height, 480);
+        }
+
+        db.vacuum()?;
+        let size_after = std::fs::metadata(&db_path)?.len();
+        assert!(
+            size_after < 512_000,
+            "expected compacted DB < 512 KiB after VACUUM, got {size_after} (was {size_before})"
+        );
         Ok(())
     }
 }

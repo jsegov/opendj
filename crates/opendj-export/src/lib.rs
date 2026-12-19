@@ -27,8 +27,9 @@ pub mod reconcile;
 pub mod writer;
 
 pub use artwork::{
-    ARTWORK_JPEG_QUALITY, ARTWORK_MEDIUM_DIM, ARTWORK_SMALL_DIM, PreparedArtwork,
-    load_artwork_bytes, prepare_artwork, resize_artwork_pair,
+    ARTWORK_CACHE_DIR_NAME, ARTWORK_CACHE_MAX_DIM, ARTWORK_JPEG_QUALITY, ARTWORK_MEDIUM_DIM,
+    ARTWORK_SMALL_DIM, CachedArtwork, PreparedArtwork, artwork_cache_dir_for_anlz,
+    cache_artwork_thumbnail, load_artwork_bytes, prepare_artwork, resize_artwork_pair,
 };
 pub use engine::{export_from_db, export_selection, load_selection_from_db};
 pub use error::{

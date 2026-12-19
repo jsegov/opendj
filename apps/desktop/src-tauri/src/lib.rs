@@ -17,14 +17,14 @@ pub mod dto;
 #[cfg(feature = "desktop")]
 pub mod error;
 #[cfg(feature = "desktop")]
+pub mod logging;
+#[cfg(feature = "desktop")]
 pub mod state;
 
 #[cfg(feature = "desktop")]
 use std::path::PathBuf;
 #[cfg(feature = "desktop")]
 use tauri::Manager;
-#[cfg(feature = "desktop")]
-use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "desktop")]
 pub use crate::binary::{
@@ -45,12 +45,6 @@ pub use crate::state::AppState;
 /// Returns an error if Tauri runtime initialization or application data setup fails.
 #[cfg(feature = "desktop")]
 pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
-
     let builder = build_specta_builder();
 
     tauri::Builder::default()
@@ -63,6 +57,13 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from(".opendj"));
+            let log_path = logging::init_desktop_logging(&data_dir);
+            tracing::info!(
+                data_dir = %data_dir.display(),
+                log_file = ?log_path.as_ref().map(|p| p.display().to_string()),
+                "OpenDJ desktop starting"
+            );
+
             let app_state = AppState::new(data_dir)?;
             app.manage(app_state);
             Ok(())

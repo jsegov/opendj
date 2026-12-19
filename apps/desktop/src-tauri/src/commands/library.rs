@@ -15,6 +15,7 @@ use opendj_db::{
     TrackAnalysisUpdate, TrackSelector, TrackUpsert, detect_audio_format, f32_to_x100,
 };
 use opendj_decode::{AudioDecoder, DecodeOptions, FfmpegDecoder, StreamMetadata, compute_xxhash64};
+use opendj_export::cache_artwork_thumbnail;
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
 
@@ -178,20 +179,7 @@ pub fn import_paths_service<F>(
 where
     F: Fn(AnalysisProgressEvent) + Send + Sync + 'static,
 {
-    if paths.is_empty() {
-        return Err(BackendError::InvalidArgument(
-            "at least one file or folder path is required".to_owned(),
-        ));
-    }
-
-    let mut canonical_targets: Vec<PathBuf> = Vec::with_capacity(paths.len());
-    let mut seen_targets: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
-    for raw in paths {
-        let canonical = validate_existing_path(raw)?;
-        if seen_targets.insert(canonical.clone()) {
-            canonical_targets.push(canonical);
-        }
-    }
+    let canonical_targets = canonicalize_unique_targets(paths)?;
 
     let coordinator = Arc::clone(state.analysis());
     if coordinator
@@ -266,8 +254,18 @@ where
 
     let db = state.db_arc();
     let cache_dir = state.anlz_cache_dir().to_path_buf();
+    let artwork_cache_dir = state.artwork_cache_dir().to_path_buf();
     let beat_mode: BeatAnalysisMode = mode.into();
     let coord_bg = Arc::clone(&coordinator);
+
+    tracing::info!(
+        target = %start_dto.path,
+        queued_new,
+        queued_modified,
+        skipped_unchanged,
+        ignored_files,
+        "starting background music import and analysis"
+    );
 
     let worker = thread::Builder::new()
         .name("opendj-folder-import".to_owned())
@@ -275,6 +273,7 @@ where
             run_background_analysis(
                 &db,
                 &cache_dir,
+                &artwork_cache_dir,
                 &work,
                 &existing_stats,
                 beat_mode,
@@ -589,10 +588,28 @@ fn scan_multiple_targets(
     Ok(combined)
 }
 
+fn canonicalize_unique_targets(paths: &[String]) -> Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Err(BackendError::InvalidArgument(
+            "at least one file or folder path is required".to_owned(),
+        ));
+    }
+    let mut canonical_targets = Vec::with_capacity(paths.len());
+    let mut seen_targets = HashSet::with_capacity(paths.len());
+    for raw in paths {
+        let canonical = validate_existing_path(raw)?;
+        if seen_targets.insert(canonical.clone()) {
+            canonical_targets.push(canonical);
+        }
+    }
+    Ok(canonical_targets)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_background_analysis<F>(
     db: &LibraryDb,
     cache_dir: &Path,
+    artwork_cache_dir: &Path,
     work: &[ScannedFile],
     existing_stats: &HashMap<String, FileStatEntry>,
     beat_mode: BeatAnalysisMode,
@@ -602,15 +619,7 @@ fn run_background_analysis<F>(
     F: Fn(AnalysisProgressEvent) + Send + Sync,
 {
     let total = usize_to_u32(work.len());
-    emit_progress(AnalysisProgressEvent {
-        status: "analyzing".to_owned(),
-        completed: 0,
-        total,
-        succeeded: 0,
-        failed: 0,
-        current_file: None,
-        message: None,
-    });
+    emit_progress(progress_event("analyzing", 0, total, 0, 0, None, None));
 
     let cfg = AnalysisConfig {
         beat_mode,
@@ -619,15 +628,15 @@ fn run_background_analysis<F>(
     let batch_analyzer = match BatchAnalyzer::new(cfg) {
         Ok(b) => b,
         Err(err) => {
-            emit_progress(AnalysisProgressEvent {
-                status: "failed".to_owned(),
-                completed: 0,
+            emit_progress(progress_event(
+                "failed",
+                0,
                 total,
-                succeeded: 0,
-                failed: total,
-                current_file: None,
-                message: Some(err.to_string()),
-            });
+                0,
+                total,
+                None,
+                Some(err.to_string()),
+            ));
             return;
         }
     };
@@ -653,9 +662,14 @@ fn run_background_analysis<F>(
             let current_file = Some(job_info.scanned.file_path.clone());
             match outcome {
                 Ok(bundle) => {
-                    if let Err(err) =
-                        persist_analyzed_track(db, &writer, cache_dir, &job_info, bundle)
-                    {
+                    if let Err(err) = persist_analyzed_track(
+                        db,
+                        &writer,
+                        cache_dir,
+                        artwork_cache_dir,
+                        &job_info,
+                        bundle,
+                    ) {
                         tracing::warn!(%err, file = %job_info.scanned.file_path, "failed to persist analyzed track");
                         failed = failed.saturating_add(1);
                     } else {
@@ -667,15 +681,15 @@ fn run_background_analysis<F>(
                     failed = failed.saturating_add(1);
                 }
             }
-            emit_progress(AnalysisProgressEvent {
-                status: "analyzing".to_owned(),
+            emit_progress(progress_event(
+                "analyzing",
                 completed,
                 total,
                 succeeded,
                 failed,
                 current_file,
-                message: None,
-            });
+                None,
+            ));
         }
     }
 
@@ -688,15 +702,45 @@ fn run_background_analysis<F>(
         "completed"
     };
 
-    emit_progress(AnalysisProgressEvent {
-        status: final_status.to_owned(),
+    tracing::info!(
+        status = final_status,
         completed,
         total,
         succeeded,
         failed,
-        current_file: None,
-        message: flush_msg,
-    });
+        flush_error = ?flush_msg,
+        "background music analysis finished"
+    );
+
+    emit_progress(progress_event(
+        final_status,
+        completed,
+        total,
+        succeeded,
+        failed,
+        None,
+        flush_msg,
+    ));
+}
+
+fn progress_event(
+    status: &str,
+    completed: u32,
+    total: u32,
+    succeeded: u32,
+    failed: u32,
+    current_file: Option<String>,
+    message: Option<String>,
+) -> AnalysisProgressEvent {
+    AnalysisProgressEvent {
+        status: status.to_owned(),
+        completed,
+        total,
+        succeeded,
+        failed,
+        current_file,
+        message,
+    }
 }
 
 fn prepare_batch_jobs(
@@ -752,6 +796,7 @@ fn persist_analyzed_track(
     db: &LibraryDb,
     writer: &DbWriterHandle,
     cache_dir: &Path,
+    artwork_cache_dir: &Path,
     job: &PendingTrackJob,
     bundle: AnalysisBundle,
 ) -> Result<()> {
@@ -761,15 +806,27 @@ fn persist_analyzed_track(
 
     let artwork_id = if let Some(art) = probed.as_ref().and_then(|m| m.tags.artwork.as_ref()) {
         let art_hash = compute_xxhash64(&art.data).to_hex();
-        let id = db.upsert_artwork(ArtworkInput {
-            hash: art_hash,
-            mime_type: art.mime_type.clone(),
-            bytes: Some(art.data.clone()),
-            local_path: None,
-            width: 0,
-            height: 0,
-        })?;
-        Some(id)
+        match cache_artwork_thumbnail(artwork_cache_dir, &art_hash, &art.data, &art.mime_type) {
+            Ok(cached) => {
+                let id = db.upsert_artwork(ArtworkInput {
+                    hash: cached.hash,
+                    mime_type: cached.mime_type,
+                    bytes: None,
+                    local_path: Some(cached.local_path.to_string_lossy().into_owned()),
+                    width: cached.width,
+                    height: cached.height,
+                })?;
+                Some(id)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    file = %job.scanned.file_path,
+                    "failed to cache external artwork thumbnail; skipping cover art"
+                );
+                None
+            }
+        }
     } else {
         None
     };

@@ -983,6 +983,26 @@ pub fn get_artwork_by_hash(conn: &Connection, hash: &str) -> Result<Option<Artwo
     raw.map(convert_raw_artwork_row).transpose()
 }
 
+/// Lists all artwork rows that still store inline `BLOB` payloads (`bytes IS NOT NULL`).
+///
+/// Used on startup to migrate legacy inline blobs into the external `artwork_cache/` directory and
+/// compact `opendj.db`.
+///
+/// # Errors
+/// Returns [`DbError`] if querying or decoding fails.
+pub fn list_inline_artwork(conn: &Connection) -> Result<Vec<ArtworkRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, hash, mime_type, bytes, local_path, width, height, created_at \
+         FROM artwork WHERE bytes IS NOT NULL ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], extract_raw_artwork_row)?;
+    let mut out = Vec::new();
+    for row_res in rows {
+        out.push(convert_raw_artwork_row(row_res?)?);
+    }
+    Ok(out)
+}
+
 struct RawPlaylistRow {
     id: i64,
     parent_id: Option<i64>,
