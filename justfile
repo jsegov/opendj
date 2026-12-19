@@ -63,5 +63,10 @@ frontend-e2e:
     pnpm --dir apps/desktop run build
     pnpm --dir apps/desktop exec playwright test
 
+# Build standalone release native desktop binary with embedded Vite frontend (`custom-protocol`)
+build-desktop:
+    pnpm --dir apps/desktop run build
+    cargo build --release -p opendj-desktop --bin opendj-desktop --features custom-protocol
+
 # Full local CI parity gate
 ci: fmt-check lint test audit fuzz-check bindings-check frontend-check

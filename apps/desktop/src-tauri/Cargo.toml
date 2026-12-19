@@ -34,6 +34,9 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
+# Enables embedded `frontendDist` (`tauri://localhost`) for standalone/release desktop builds
+# (`cargo build --release -p opendj-desktop --features custom-protocol` or `tauri build`).
+custom-protocol = ["desktop", "tauri/custom-protocol"]
 desktop = [
   "dep:libc",
   "dep:opendj-analyzer",
