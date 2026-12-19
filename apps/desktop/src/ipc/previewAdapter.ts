@@ -35,7 +35,7 @@ import {
   parseOdjwFrame,
   parseTelemetryFrame,
 } from "./binary";
-import type { OpenDjClient } from "./client";
+import type { FileDropEvent, OpenDjClient } from "./client";
 
 const ARTISTS = [
   "Amelie Lens",
@@ -340,6 +340,7 @@ export class PreviewBackendAdapter implements OpenDjClient {
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
   private lastTickMs = performance.now();
   private analysisListeners = new Set<(event: AnalysisProgressEvent) => void>();
+  private fileDropListeners = new Set<(event: FileDropEvent) => void>();
   private analysisCancelled = false;
 
   constructor() {
@@ -837,6 +838,12 @@ export class PreviewBackendAdapter implements OpenDjClient {
     const before = playlist.trackIds.length;
     playlist.trackIds = playlist.trackIds.filter((id) => id !== trackId);
     return Promise.resolve(before - playlist.trackIds.length);
+  }
+
+  importPaths(paths: string[]): Promise<FolderImportStartDto> {
+    const label =
+      paths.length === 1 ? (paths[0] ?? "Selected Item") : `${String(paths.length)} items`;
+    return this.importFolder(label);
   }
 
   importFolder(path: string): Promise<FolderImportStartDto> {
@@ -1517,8 +1524,25 @@ export class PreviewBackendAdapter implements OpenDjClient {
     });
   }
 
+  onFileDrop(handler: (event: FileDropEvent) => void): Promise<() => void> {
+    this.fileDropListeners.add(handler);
+    return Promise.resolve(() => {
+      this.fileDropListeners.delete(handler);
+    });
+  }
+
+  simulateFileDrop(event: FileDropEvent): void {
+    for (const listener of this.fileDropListeners) {
+      listener(event);
+    }
+  }
+
   pickDirectory(): Promise<string | null> {
     return Promise.resolve("/Music/OpenDJ/Incoming_Promos");
+  }
+
+  pickAudioFiles(): Promise<string[] | null> {
+    return Promise.resolve(["/Music/OpenDJ/Incoming_Promos/Track_01.flac"]);
   }
 
   pickXmlFile(): Promise<string | null> {

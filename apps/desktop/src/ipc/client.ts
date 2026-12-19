@@ -1,4 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   events,
@@ -35,6 +36,12 @@ import {
 } from "./binary";
 import { PreviewBackendAdapter } from "./previewAdapter";
 
+export type FileDropEvent =
+  | { readonly type: "enter" }
+  | { readonly type: "over" }
+  | { readonly type: "leave" }
+  | { readonly type: "drop"; readonly paths: readonly string[] };
+
 export interface OpenDjClient {
   readonly isNativeTauri: boolean;
   listTracks(query: TrackQueryDto): Promise<TrackPageDto>;
@@ -46,6 +53,7 @@ export interface OpenDjClient {
   addTracksToPlaylist(playlistId: number, trackIds: number[]): Promise<number>;
   removeTrackFromPlaylist(playlistId: number, trackId: number): Promise<number>;
   importFolder(path: string, mode: BeatAnalysisModeDto): Promise<FolderImportStartDto>;
+  importPaths(paths: string[], mode: BeatAnalysisModeDto): Promise<FolderImportStartDto>;
   cancelAnalysis(): Promise<boolean>;
   importRekordboxXml(path: string): Promise<ImportSummaryDto>;
   getTrackWaveforms(trackId: number): Promise<ParsedWaveformFrame>;
@@ -83,7 +91,9 @@ export interface OpenDjClient {
     onProgress: (event: ExportProgressEvent) => void,
   ): Promise<ExportSummaryDto>;
   onAnalysisProgress(handler: (event: AnalysisProgressEvent) => void): Promise<() => void>;
+  onFileDrop(handler: (event: FileDropEvent) => void): Promise<() => void>;
   pickDirectory(title: string): Promise<string | null>;
+  pickAudioFiles(): Promise<string[] | null>;
   pickXmlFile(): Promise<string | null>;
 }
 
@@ -135,6 +145,10 @@ class TauriBackendClient implements OpenDjClient {
 
   async importFolder(path: string, mode: BeatAnalysisModeDto): Promise<FolderImportStartDto> {
     return unwrapResult(await commands.importFolder(path, mode));
+  }
+
+  async importPaths(paths: string[], mode: BeatAnalysisModeDto): Promise<FolderImportStartDto> {
+    return unwrapResult(await commands.importPaths(paths, mode));
   }
 
   async cancelAnalysis(): Promise<boolean> {
@@ -288,6 +302,22 @@ class TauriBackendClient implements OpenDjClient {
     return unlisten;
   }
 
+  async onFileDrop(handler: (event: FileDropEvent) => void): Promise<() => void> {
+    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "enter") {
+        handler({ type: "enter" });
+      } else if (payload.type === "over") {
+        handler({ type: "over" });
+      } else if (payload.type === "leave") {
+        handler({ type: "leave" });
+      } else {
+        handler({ type: "drop", paths: payload.paths });
+      }
+    });
+    return unlisten;
+  }
+
   async pickDirectory(title: string): Promise<string | null> {
     const selected = await openDialog({
       directory: true,
@@ -295,6 +325,27 @@ class TauriBackendClient implements OpenDjClient {
       title,
     });
     return typeof selected === "string" ? selected : null;
+  }
+
+  async pickAudioFiles(): Promise<string[] | null> {
+    const selected = await openDialog({
+      directory: false,
+      multiple: true,
+      title: "Select Audio Files to Import & Analyze",
+      filters: [
+        {
+          name: "Audio Files",
+          extensions: ["mp3", "flac", "wav", "aif", "aiff", "m4a", "aac", "ogg", "opus"],
+        },
+      ],
+    });
+    if (Array.isArray(selected)) {
+      return selected.length > 0 ? selected : null;
+    }
+    if (typeof selected === "string") {
+      return [selected];
+    }
+    return null;
   }
 
   async pickXmlFile(): Promise<string | null> {

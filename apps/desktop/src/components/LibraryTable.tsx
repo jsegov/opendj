@@ -179,7 +179,11 @@ export function LibraryTable({
         data-testid="library-virtual-scroll"
       >
         {tracks.length === 0 && !loading ? (
-          <div className="library-empty">No tracks match the current filter.</div>
+          <div className="library-empty">
+            {searchQuery.trim().length === 0 && !isPlaylistView
+              ? "No tracks yet — drag & drop audio files, folders, or rekordbox.xml anywhere on this window, or click Import."
+              : "No tracks match the current filter."}
+          </div>
         ) : (
           <div
             className="library-virtual-canvas"

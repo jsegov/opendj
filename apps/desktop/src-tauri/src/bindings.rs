@@ -43,6 +43,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             library::add_tracks_to_playlist,
             library::remove_track_from_playlist,
             library::import_folder,
+            library::import_paths,
             library::cancel_analysis,
             library::import_rekordbox_xml,
             // Raw Binary Waveform IPC

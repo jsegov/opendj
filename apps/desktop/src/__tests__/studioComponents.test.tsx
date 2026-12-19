@@ -167,4 +167,47 @@ describe("OpenDJ Pro Desktop Studio UI", () => {
       expect(screen.getByTestId("xml-import-summary")).toHaveTextContent("48");
     });
   });
+
+  it("handles native OS file drag-and-drop overlay, multi-path import, and rekordbox.xml drops", async () => {
+    const client = new PreviewBackendAdapter();
+    const importPathsSpy = vi.spyOn(client, "importPaths");
+    const importXmlSpy = vi.spyOn(client, "importRekordboxXml");
+
+    render(<App client={client} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("library-track-count")).toHaveTextContent("1,250 tracks");
+    });
+
+    // OS drag enter reveals drop-zone overlay
+    client.simulateFileDrop({ type: "enter" });
+    await waitFor(() => {
+      expect(screen.getByTestId("file-drop-overlay")).toBeInTheDocument();
+    });
+
+    // Dropping mixed audio files + folder + rekordbox.xml dismisses overlay and runs both importers
+    client.simulateFileDrop({
+      type: "drop",
+      paths: ["/Music/Track_A.mp3", "/Music/Crate_Folder", "/Music/rekordbox.xml"],
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("file-drop-overlay")).not.toBeInTheDocument();
+    });
+
+    await waitFor(() => {
+      expect(importXmlSpy).toHaveBeenCalledWith("/Music/rekordbox.xml");
+      expect(importPathsSpy).toHaveBeenCalledWith(
+        ["/Music/Track_A.mp3", "/Music/Crate_Folder"],
+        "normal",
+      );
+    });
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("status-toast")).toHaveTextContent(/Analyzed 4\/4 track/);
+      },
+      { timeout: 5000 },
+    );
+  });
 });

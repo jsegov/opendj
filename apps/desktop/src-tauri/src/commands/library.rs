@@ -1,8 +1,8 @@
 //! Library queries, playlist management, `rekordbox.xml` import, and background folder analysis.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -157,22 +157,42 @@ pub fn import_rekordbox_xml_service(state: &AppState, path: &str) -> Result<Impo
     Ok(summary.into())
 }
 
-/// Scans an audio folder or single file, spawns a background `BatchAnalyzer` worker persisting
-/// local ANLZ caches and batched `opendj.db` rows, and invokes `emit_progress` for every update.
+/// Scans one or more audio files and/or folders (e.g., from OS drag-and-drop or multi-file
+/// selection), spawns a single background `BatchAnalyzer` worker persisting local ANLZ caches
+/// and batched `opendj.db` rows, and invokes `emit_progress` for every update.
+///
+/// Mixed drops containing unrelated non-audio files (such as `.DS_Store` or artwork images)
+/// silently tally them in `ignored_files` while analyzing all valid audio files. If no path
+/// contains a supported audio file (and no directory was provided), returns
+/// [`BackendError::InvalidArgument`].
 ///
 /// # Errors
 /// Returns [`BackendError::Conflict`] if an import/analysis job is already running, or
-/// [`BackendError::InvalidArgument`] if `path` is invalid.
-pub fn import_folder_service<F>(
+/// [`BackendError::InvalidArgument`] if `paths` is empty or contains invalid paths.
+pub fn import_paths_service<F>(
     state: &AppState,
-    path: &str,
+    paths: &[String],
     mode: BeatAnalysisModeDto,
     emit_progress: F,
 ) -> Result<FolderImportStartDto>
 where
     F: Fn(AnalysisProgressEvent) + Send + Sync + 'static,
 {
-    let canonical = validate_existing_path(path)?;
+    if paths.is_empty() {
+        return Err(BackendError::InvalidArgument(
+            "at least one file or folder path is required".to_owned(),
+        ));
+    }
+
+    let mut canonical_targets: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    let mut seen_targets: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
+    for raw in paths {
+        let canonical = validate_existing_path(raw)?;
+        if seen_targets.insert(canonical.clone()) {
+            canonical_targets.push(canonical);
+        }
+    }
+
     let coordinator = Arc::clone(state.analysis());
     if coordinator
         .running
@@ -193,7 +213,13 @@ where
         }
     };
 
-    let scan = match scan_target(state.db(), &canonical, &existing_stats) {
+    let allow_ignored_files = canonical_targets.len() > 1;
+    let scan = match scan_multiple_targets(
+        state.db(),
+        &canonical_targets,
+        &existing_stats,
+        allow_ignored_files,
+    ) {
         Ok(s) => s,
         Err(err) => {
             coordinator.running.store(false, Ordering::Release);
@@ -210,8 +236,14 @@ where
     work.extend(scan.new_files);
     work.extend(scan.modified_files);
 
+    let label = if let [only] = canonical_targets.as_slice() {
+        only.display().to_string()
+    } else {
+        format!("{} items", canonical_targets.len())
+    };
+
     let start_dto = FolderImportStartDto {
-        path: canonical.display().to_string(),
+        path: label,
         queued_new,
         queued_modified,
         skipped_unchanged,
@@ -258,6 +290,24 @@ where
 
     coordinator.set_worker(worker);
     Ok(start_dto)
+}
+
+/// Scans an audio folder or single file, spawns a background `BatchAnalyzer` worker persisting
+/// local ANLZ caches and batched `opendj.db` rows, and invokes `emit_progress` for every update.
+///
+/// # Errors
+/// Returns [`BackendError::Conflict`] if an import/analysis job is already running, or
+/// [`BackendError::InvalidArgument`] if `path` is invalid.
+pub fn import_folder_service<F>(
+    state: &AppState,
+    path: &str,
+    mode: BeatAnalysisModeDto,
+    emit_progress: F,
+) -> Result<FolderImportStartDto>
+where
+    F: Fn(AnalysisProgressEvent) + Send + Sync + 'static,
+{
+    import_paths_service(state, &[path.to_owned()], mode, emit_progress)
 }
 
 // ============================================================================
@@ -377,6 +427,28 @@ pub fn remove_track_from_playlist(
     remove_track_from_playlist_service(&state, playlist_id, track_id).map_err(String::from)
 }
 
+/// Scans one or more audio files and/or folders (such as an OS drag-and-drop selection) and runs
+/// background single-pass analysis, emitting typed `AnalysisProgressEvent` updates.
+///
+/// # Errors
+/// Returns an error string if another analysis job is active or the paths are invalid.
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)]
+pub fn import_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    mode: BeatAnalysisModeDto,
+) -> std::result::Result<FolderImportStartDto, String> {
+    import_paths_service(&state, &paths, mode, move |ev| {
+        if let Err(err) = ev.emit(&app) {
+            tracing::debug!(%err, "failed to emit AnalysisProgressEvent");
+        }
+    })
+    .map_err(String::from)
+}
+
 /// Scans an audio folder or single file and runs background single-pass analysis, emitting typed
 /// `AnalysisProgressEvent` updates.
 ///
@@ -434,48 +506,87 @@ struct PendingTrackJob {
     probed_meta: Arc<Mutex<Option<StreamMetadata>>>,
 }
 
-fn scan_target(
+fn scan_multiple_targets(
     db: &LibraryDb,
-    target: &Path,
+    targets: &[PathBuf],
     existing: &HashMap<String, FileStatEntry>,
+    allow_ignored_files: bool,
 ) -> Result<FolderScanResult> {
-    let meta = fs::metadata(target)?;
-    if meta.is_dir() {
-        return Ok(db.scan_audio_folder(target)?);
-    }
+    let mut combined = FolderScanResult::default();
+    let mut seen_audio: HashSet<String> = HashSet::new();
+    let mut saw_directory = false;
+    let mut saw_audio_file = false;
 
-    let Some(format) = detect_audio_format(target) else {
-        return Err(BackendError::InvalidArgument(format!(
-            "'{}' does not have a supported audio file extension",
-            target.display()
-        )));
-    };
-
-    let file_size = meta.len();
-    let mtime_ns = metadata_mtime_ns(&meta);
-    let file_path = target.to_string_lossy().into_owned();
-    let mut scan = FolderScanResult::default();
-
-    match existing.get(&file_path) {
-        None => scan.new_files.push(ScannedFile {
-            path: target.to_path_buf(),
-            file_path,
-            format,
-            file_size,
-            mtime_ns,
-        }),
-        Some(stat) if stat.file_size == file_size && stat.mtime_ns == mtime_ns => {
-            scan.unchanged_count = 1;
+    for target in targets {
+        let meta = fs::metadata(target)?;
+        if meta.is_dir() {
+            saw_directory = true;
+            let partial = db.scan_audio_folder(target)?;
+            for f in partial.new_files {
+                if seen_audio.insert(f.file_path.clone()) {
+                    saw_audio_file = true;
+                    combined.new_files.push(f);
+                }
+            }
+            for f in partial.modified_files {
+                if seen_audio.insert(f.file_path.clone()) {
+                    saw_audio_file = true;
+                    combined.modified_files.push(f);
+                }
+            }
+            combined.unchanged_count = combined
+                .unchanged_count
+                .saturating_add(partial.unchanged_count);
+            combined.ignored_count = combined.ignored_count.saturating_add(partial.ignored_count);
+            continue;
         }
-        Some(_) => scan.modified_files.push(ScannedFile {
-            path: target.to_path_buf(),
-            file_path,
-            format,
-            file_size,
-            mtime_ns,
-        }),
+
+        let Some(format) = detect_audio_format(target) else {
+            if allow_ignored_files {
+                combined.ignored_count = combined.ignored_count.saturating_add(1);
+                continue;
+            }
+            return Err(BackendError::InvalidArgument(format!(
+                "'{}' does not have a supported audio file extension",
+                target.display()
+            )));
+        };
+
+        saw_audio_file = true;
+        let file_path = target.to_string_lossy().into_owned();
+        if !seen_audio.insert(file_path.clone()) {
+            continue;
+        }
+        let file_size = meta.len();
+        let mtime_ns = metadata_mtime_ns(&meta);
+        match existing.get(&file_path) {
+            None => combined.new_files.push(ScannedFile {
+                path: target.clone(),
+                file_path,
+                format,
+                file_size,
+                mtime_ns,
+            }),
+            Some(stat) if stat.file_size == file_size && stat.mtime_ns == mtime_ns => {
+                combined.unchanged_count = combined.unchanged_count.saturating_add(1);
+            }
+            Some(_) => combined.modified_files.push(ScannedFile {
+                path: target.clone(),
+                file_path,
+                format,
+                file_size,
+                mtime_ns,
+            }),
+        }
     }
-    Ok(scan)
+
+    if !saw_directory && !saw_audio_file {
+        return Err(BackendError::InvalidArgument(
+            "none of the dropped files have a supported audio extension (mp3, flac, wav, aiff, m4a, ogg, opus)".to_owned(),
+        ));
+    }
+
+    Ok(combined)
 }
 
 #[allow(clippy::too_many_arguments)]

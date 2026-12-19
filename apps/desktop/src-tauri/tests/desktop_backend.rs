@@ -43,8 +43,8 @@ use opendj_desktop::commands::export::{
 use opendj_desktop::commands::library::{
     add_tracks_to_playlist_service, create_playlist_service, delete_playlist_service,
     get_playlist_tracks_service, get_track_detail_service, import_folder_service,
-    import_rekordbox_xml_service, list_playlists_service, list_tracks_service,
-    remove_track_from_playlist_service,
+    import_paths_service, import_rekordbox_xml_service, list_playlists_service,
+    list_tracks_service, remove_track_from_playlist_service,
 };
 use opendj_desktop::commands::waveforms::get_track_waveforms_bytes;
 use opendj_desktop::dto::{
@@ -888,6 +888,54 @@ fn trigger_empty_hot_cue_persists_and_second_trigger_jumps_without_overwriting()
     let detail_after_jump = get_track_detail_service(&state, track_id)?;
     assert_eq!(detail_after_jump.cues.len(), 1);
     assert_eq!(detail_after_jump.cues[0].in_time_ms, persisted_ms);
+
+    Ok(())
+}
+
+#[test]
+fn import_paths_handles_multiple_files_folders_and_ignores_non_audio() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let loose_wav = tmp.path().join("loose_track.wav");
+    write_valid_stereo_wav(&loose_wav, 44_100, 1.5)?;
+    let ignored_txt = tmp.path().join("notes.txt");
+    fs::write(&ignored_txt, b"not audio")?;
+
+    let sub_dir = tmp.path().join("crate_folder");
+    fs::create_dir_all(&sub_dir)?;
+    let nested_wav = sub_dir.join("nested_track.wav");
+    write_valid_stereo_wav(&nested_wav, 44_100, 1.5)?;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let start = import_paths_service(
+        &state,
+        &[
+            loose_wav.display().to_string(),
+            ignored_txt.display().to_string(),
+            sub_dir.display().to_string(),
+        ],
+        BeatAnalysisModeDto::Normal,
+        move |ev| {
+            if let Ok(mut guard) = events_cb.lock() {
+                guard.push(ev);
+            }
+        },
+    )?;
+
+    assert_eq!(start.queued_new, 2);
+    assert_eq!(start.ignored_files, 1);
+
+    state.analysis().join_worker();
+
+    let page = list_tracks_service(&state, &TrackQueryDto::default())?;
+    assert_eq!(page.total_count, 2);
+    let saw_completed = events
+        .lock()
+        .is_ok_and(|evs| evs.iter().any(|e| e.status == "completed"));
+    assert!(saw_completed);
 
     Ok(())
 }

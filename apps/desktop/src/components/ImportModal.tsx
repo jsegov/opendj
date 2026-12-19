@@ -16,9 +16,14 @@ interface ImportModalProps {
 
 export function ImportModal({ client, onClose, onImported }: ImportModalProps) {
   const [tab, setTab] = useState<"folder" | "xml">("folder");
-  const [folderPath, setFolderPath] = useState<string>("/Music/OpenDJ/Incoming_Promos");
+  const [folderPath, setFolderPath] = useState<string>(
+    client.isNativeTauri ? "" : "/Music/OpenDJ/Incoming_Promos",
+  );
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [beatMode, setBeatMode] = useState<BeatAnalysisModeDto>("normal");
-  const [xmlPath, setXmlPath] = useState<string>("/Music/OpenDJ/rekordbox.xml");
+  const [xmlPath, setXmlPath] = useState<string>(
+    client.isNativeTauri ? "" : "/Music/OpenDJ/rekordbox.xml",
+  );
 
   const [folderStart, setFolderStart] = useState<FolderImportStartDto | null>(null);
   const [progress, setProgress] = useState<AnalysisProgressEvent | null>(null);
@@ -64,21 +69,35 @@ export function ImportModal({ client, onClose, onImported }: ImportModalProps) {
   const handleBrowseFolder = async (): Promise<void> => {
     const picked = await client.pickDirectory("Select Audio Folder to Analyze");
     if (picked !== null) {
+      setSelectedFiles([]);
       setFolderPath(picked);
+    }
+  };
+
+  const handleBrowseFiles = async (): Promise<void> => {
+    const picked = await client.pickAudioFiles();
+    if (picked !== null && picked.length > 0) {
+      setSelectedFiles(picked);
+      setFolderPath(
+        picked.length === 1 ? (picked[0] ?? "") : `${String(picked.length)} audio files selected`,
+      );
     }
   };
 
   const handleStartFolderImport = async (): Promise<void> => {
     const trimmed = folderPath.trim();
-    if (trimmed.length === 0) {
-      setError("Please specify a folder or audio file path.");
+    if (selectedFiles.length === 0 && trimmed.length === 0) {
+      setError("Please select audio files, a folder, or drop music onto the OpenDJ window.");
       return;
     }
     setError(null);
     setBusy(true);
     setProgress(null);
     try {
-      const started = await client.importFolder(trimmed, beatMode);
+      const started =
+        selectedFiles.length > 0
+          ? await client.importPaths(selectedFiles, beatMode)
+          : await client.importFolder(trimmed, beatMode);
       setFolderStart(started);
       if (started.queued_new === 0 && started.queued_modified === 0) {
         setBusy(false);
@@ -178,15 +197,17 @@ export function ImportModal({ client, onClose, onImported }: ImportModalProps) {
           {tab === "folder" ? (
             <div className="import-section">
               <label className="field-label" htmlFor="import-folder-input">
-                Source Folder or Audio File
+                Source Folder or Audio Files (or drag &amp; drop anywhere on the window)
               </label>
               <div className="input-with-btn">
                 <input
                   id="import-folder-input"
                   type="text"
                   className="studio-input"
+                  placeholder="/Users/you/Music/DJ Tracks"
                   value={folderPath}
                   onChange={(e) => {
+                    setSelectedFiles([]);
                     setFolderPath(e.target.value);
                   }}
                 />
@@ -194,10 +215,19 @@ export function ImportModal({ client, onClose, onImported }: ImportModalProps) {
                   type="button"
                   className="btn-ghost"
                   onClick={() => {
+                    void handleBrowseFiles();
+                  }}
+                >
+                  Files…
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
                     void handleBrowseFolder();
                   }}
                 >
-                  Browse…
+                  Folder…
                 </button>
               </div>
 
@@ -302,6 +332,7 @@ export function ImportModal({ client, onClose, onImported }: ImportModalProps) {
                   id="import-xml-input"
                   type="text"
                   className="studio-input"
+                  placeholder="/Users/you/Documents/rekordbox.xml"
                   value={xmlPath}
                   onChange={(e) => {
                     setXmlPath(e.target.value);

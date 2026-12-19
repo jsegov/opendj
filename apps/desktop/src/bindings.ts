@@ -138,6 +138,21 @@ async importFolder(path: string, mode: BeatAnalysisModeDto) : Promise<Result<Fol
 }
 },
 /**
+ * Scans one or more audio files and/or folders (such as an OS drag-and-drop selection) and runs
+ * background single-pass analysis, emitting typed `AnalysisProgressEvent` updates.
+ * 
+ * # Errors
+ * Returns an error string if another analysis job is active or the paths are invalid.
+ */
+async importPaths(paths: string[], mode: BeatAnalysisModeDto) : Promise<Result<FolderImportStartDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("import_paths", { paths, mode }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Requests cooperative cancellation of any currently running folder analysis job.
  * 
  * # Errors

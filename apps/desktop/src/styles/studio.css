@@ -1935,3 +1935,45 @@ select {
   background: linear-gradient(90deg, #0055e1, #38bdf8, #22c55e);
   transition: width 80ms linear;
 }
+
+/* Native OS File Drag-and-Drop Overlay */
+.file-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(6, 10, 18, 0.78);
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+
+.file-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 36px 48px;
+  border-radius: 12px;
+  border: 2px dashed var(--deck-a);
+  background: rgba(15, 23, 42, 0.92);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  text-align: center;
+}
+
+.file-drop-icon {
+  color: var(--deck-a);
+}
+
+.file-drop-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-0);
+  letter-spacing: 0.02em;
+}
+
+.file-drop-sub {
+  font-size: 12px;
+  color: var(--text-2);
+}

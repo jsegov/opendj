@@ -1,5 +1,6 @@
-import { Disc3, FolderInput, PanelRight, Usb, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Disc3, FolderInput, PanelRight, Upload, Usb, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AnalysisProgressEvent } from "./bindings";
 import { CueInspector } from "./components/CueInspector";
 import { DeckPanel } from "./components/DeckPanel";
 import { ImportModal } from "./components/ImportModal";
@@ -29,6 +30,144 @@ export function App({ client: injectedClient }: AppProps) {
   const [showImport, setShowImport] = useState<boolean>(false);
   const [showSync, setShowSync] = useState<boolean>(false);
   const [showInspector, setShowInspector] = useState<boolean>(true);
+  const [dragActive, setDragActive] = useState<boolean>(false);
+  const [dropNotice, setDropNotice] = useState<string | null>(null);
+  const [dropProgress, setDropProgress] = useState<AnalysisProgressEvent | null>(null);
+
+  const handleDroppedPaths = useCallback(
+    async (droppedPaths: readonly string[]): Promise<void> => {
+      if (droppedPaths.length === 0) {
+        return;
+      }
+
+      const xmlPaths: string[] = [];
+      const mediaPaths: string[] = [];
+      for (const rawPath of droppedPaths) {
+        if (rawPath.toLowerCase().endsWith(".xml")) {
+          xmlPaths.push(rawPath);
+        } else {
+          mediaPaths.push(rawPath);
+        }
+      }
+
+      const messages: string[] = [];
+
+      for (const xmlPath of xmlPaths) {
+        try {
+          const summary = await client.importRekordboxXml(xmlPath);
+          messages.push(
+            `Imported ${String(summary.tracks_imported)} tracks (${String(summary.cues_imported)} cues, ${String(summary.playlists_created)} playlists) from XML`,
+          );
+          await studio.refreshLibrary();
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          messages.push(`XML import failed: ${msg}`);
+        }
+      }
+
+      if (mediaPaths.length > 0) {
+        try {
+          const started = await client.importPaths(mediaPaths, "normal");
+          const totalQueued = started.queued_new + started.queued_modified;
+          if (totalQueued === 0) {
+            if (started.skipped_unchanged > 0) {
+              messages.push(
+                `${String(started.skipped_unchanged)} dropped track(s) already in library`,
+              );
+            } else {
+              messages.push("No new supported audio files found in dropped selection");
+            }
+          } else {
+            messages.push(`Analyzing ${String(totalQueued)} dropped track(s)…`);
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          messages.push(`Import failed: ${msg}`);
+        }
+      }
+
+      if (messages.length > 0) {
+        setDropNotice(messages.join(" · "));
+      }
+    },
+    [client, studio],
+  );
+
+  // Native Tauri v2 OS file drag-and-drop listener
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void client
+      .onFileDrop((event) => {
+        if (!active) return;
+        if (event.type === "enter" || event.type === "over") {
+          setDragActive(true);
+        } else if (event.type === "leave") {
+          setDragActive(false);
+        } else {
+          setDragActive(false);
+          void handleDroppedPaths(event.paths);
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        // Ignore in headless/non-webview environments
+      });
+
+    return () => {
+      active = false;
+      if (unlisten !== null) {
+        unlisten();
+      }
+    };
+  }, [client, handleDroppedPaths]);
+
+  // Global background analysis progress listener (for drag-and-drop imports outside ImportModal)
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void client
+      .onAnalysisProgress((event) => {
+        if (!active) return;
+        setDropProgress(event);
+        if (event.status === "completed") {
+          void studio.refreshLibrary();
+          if (event.total > 0) {
+            const failSuffix = event.failed > 0 ? ` (${String(event.failed)} failed)` : "";
+            setDropNotice(
+              `Analyzed ${String(event.succeeded)}/${String(event.total)} track(s)${failSuffix}`,
+            );
+          }
+        } else if (event.status === "cancelled" || event.status === "failed") {
+          setDropNotice(event.message ?? `Analysis ${event.status}`);
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        // Ignore in headless environments
+      });
+
+    return () => {
+      active = false;
+      if (unlisten !== null) {
+        unlisten();
+      }
+    };
+  }, [client, studio]);
 
   // Global Pro DJ Keyboard Shortcuts (Space / Q / W / 1–8 hot cues / Zoom +/-)
   useEffect(() => {
@@ -155,17 +294,39 @@ export function App({ client: injectedClient }: AppProps) {
         </div>
       </header>
 
-      {studio.statusMessage !== null && (
-        <div className="status-toast" role="alert">
-          <span>{studio.statusMessage}</span>
+      {(studio.statusMessage !== null || dropNotice !== null) && (
+        <div className="status-toast" role="alert" data-testid="status-toast">
+          <span>{dropNotice ?? studio.statusMessage}</span>
+          {dropProgress !== null &&
+            (dropProgress.status === "scanning" || dropProgress.status === "analyzing") &&
+            dropProgress.total > 0 && (
+              <span className="mono-chip" data-testid="global-analysis-progress">
+                {String(dropProgress.completed)}/{String(dropProgress.total)}
+              </span>
+            )}
           <button
             type="button"
             className="icon-btn"
             aria-label="Dismiss message"
-            onClick={studio.clearStatus}
+            onClick={() => {
+              studio.clearStatus();
+              setDropNotice(null);
+            }}
           >
             <X size={13} />
           </button>
+        </div>
+      )}
+
+      {dragActive && (
+        <div className="file-drop-overlay" data-testid="file-drop-overlay">
+          <div className="file-drop-card">
+            <Upload size={32} className="file-drop-icon" />
+            <div className="file-drop-title">Drop Music to Import &amp; Analyze</div>
+            <div className="file-drop-sub">
+              Audio files (MP3, FLAC, WAV, AIFF, M4A, OGG, Opus), folders, or rekordbox.xml
+            </div>
+          </div>
         </div>
       )}
 
