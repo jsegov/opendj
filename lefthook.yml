@@ -7,6 +7,10 @@ pre-commit:
     toml-fmt:
       glob: "*.toml"
       run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" taplo fmt --check
+    frontend-biome:
+      glob: "apps/desktop/src/**/*.{ts,tsx,css,json}"
+      exclude: "apps/desktop/src/bindings.ts"
+      run: env PATH="$HOME/.nvm/versions/node/v22.24.0/bin:/opt/homebrew/bin:$PATH" apps/desktop/node_modules/.bin/biome check --config-path apps/desktop --no-errors-on-unmatched {staged_files}
 
 pre-push:
   parallel: false
@@ -15,3 +19,7 @@ pre-push:
       run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" cargo clippy --workspace --all-targets --all-features -- -D warnings
     rust-test:
       run: env PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH" cargo nextest run --workspace
+    frontend-typecheck:
+      run: env PATH="$HOME/.nvm/versions/node/v22.24.0/bin:/opt/homebrew/bin:$PATH" pnpm --dir apps/desktop exec tsc --noEmit
+    frontend-test:
+      run: env PATH="$HOME/.nvm/versions/node/v22.24.0/bin:/opt/homebrew/bin:$PATH" pnpm --dir apps/desktop exec vitest run

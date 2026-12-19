@@ -822,3 +822,72 @@ fn folder_import_ffmpeg_analysis_and_live_load_deck_end_to_end() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn trigger_empty_hot_cue_persists_and_second_trigger_jumps_without_overwriting() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let audio_file = tmp.path().join("hot_cue_persist.wav");
+    fs::write(&audio_file, b"hotcue")?;
+    let track_id = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &audio_file,
+            "Hot Cue Persist",
+            "DJ",
+            12_800,
+            10_000,
+        )))?;
+    state
+        .db()
+        .replace_beat_grid(track_id, Some(make_regular_grid(12_800, 20)?))?;
+
+    let pcm = Arc::new(synthetic_sine_pcm(44_100, 10.0, 220.0)?);
+    state.load_deck_with_pcm(DeckId::A, track_id, pcm)?;
+
+    // Seek to 2,000 ms (88,200 frames at 44.1 kHz) and disable quantize so the stored timestamp is exact.
+    deck_set_quantize_service(&state, DeckIdDto::A, false, QuantizeResolutionDto::OneBeat)?;
+    deck_seek_service(&state, DeckIdDto::A, 88_200)?;
+    let _ = state.render_headless_block(128)?;
+    assert_eq!(
+        get_telemetry_snapshot_service(&state).deck_a.sample_pos,
+        88_200
+    );
+
+    // 1. Triggering an empty Hot Cue slot A (0) sets and persists it to opendj.db.
+    deck_trigger_hot_cue_service(&state, DeckIdDto::A, 0)?;
+    let _ = state.render_headless_block(128)?;
+
+    let detail_after_set = get_track_detail_service(&state, track_id)?;
+    assert_eq!(detail_after_set.cues.len(), 1);
+    assert_eq!(detail_after_set.cues[0].slot, CueSlotDto::Hot { index: 0 });
+    assert_eq!(detail_after_set.cues[0].in_time_ms, 2_000);
+    let persisted_ms = detail_after_set.cues[0].in_time_ms;
+
+    // 2. Seek forward to 5,000 ms (220,500 frames), then trigger occupied slot A (0) again.
+    deck_seek_service(&state, DeckIdDto::A, 220_500)?;
+    let _ = state.render_headless_block(128)?;
+    assert_eq!(
+        get_telemetry_snapshot_service(&state).deck_a.sample_pos,
+        220_500
+    );
+
+    deck_trigger_hot_cue_service(&state, DeckIdDto::A, 0)?;
+    let _ = state.render_headless_block(256)?;
+
+    // Deck A jumped back to ~88,200 and started playing, and DB cue timestamp was NOT overwritten.
+    let snap_after_jump = get_telemetry_snapshot_service(&state);
+    assert!(snap_after_jump.deck_a.playing);
+    assert!(
+        snap_after_jump.deck_a.sample_pos >= 88_200 && snap_after_jump.deck_a.sample_pos < 92_000,
+        "expected playhead to jump near 88,200 frames, got {}",
+        snap_after_jump.deck_a.sample_pos
+    );
+
+    let detail_after_jump = get_track_detail_service(&state, track_id)?;
+    assert_eq!(detail_after_jump.cues.len(), 1);
+    assert_eq!(detail_after_jump.cues[0].in_time_ms, persisted_ms);
+
+    Ok(())
+}

@@ -207,11 +207,25 @@ pub fn deck_beat_jump_service(state: &AppState, deck: DeckIdDto, beats: f64) -> 
 
 /// Triggers Hot Cue pad `slot` (`0..=15` for A–P) on `deck`.
 ///
+/// Mirrors CDJ/rekordbox behavior: if the pad is empty on the currently loaded track, sets and
+/// persists the hot cue at the current playhead via [`deck_set_hot_cue_service`]; if occupied,
+/// jumps and plays from the stored cue without overwriting its persisted timestamp.
+///
 /// # Errors
-/// Returns [`BackendError::Audio`] if `slot > 15` or the command queue is full.
+/// Returns [`BackendError`] if `slot > 15`, DB access fails, or the command queue is full.
 pub fn deck_trigger_hot_cue_service(state: &AppState, deck: DeckIdDto, slot: u8) -> Result<()> {
+    let deck_id: DeckId = deck.into();
+    let cue_slot = CueSlot::hot(slot)?;
+
+    if let Some(loaded) = state.get_loaded_deck(deck_id)? {
+        let cues = state.db().get_track_cues(loaded.db_track_id)?;
+        if !cues.iter().any(|c| c.cue.slot == cue_slot) {
+            return deck_set_hot_cue_service(state, deck, slot);
+        }
+    }
+
     state.with_audio_handle(|h| {
-        h.trigger_hot_cue(deck.into(), slot)?;
+        h.trigger_hot_cue(deck_id, slot)?;
         Ok(())
     })
 }

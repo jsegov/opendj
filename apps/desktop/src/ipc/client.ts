@@ -1,0 +1,313 @@
+import { Channel } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  events,
+  type AnalysisProgressEvent,
+  type BeatAnalysisModeDto,
+  type BeatGridDto,
+  type BeatGridEditOp,
+  type CueInputDto,
+  type CueRecordDto,
+  type DeckIdDto,
+  type ExportPreviewDto,
+  type ExportProgressEvent,
+  type ExportRequestDto,
+  type ExportSummaryDto,
+  type FolderImportStartDto,
+  type ImportSummaryDto,
+  type LoadedDeckInfoDto,
+  type PlaylistDto,
+  type PlaylistTrackDto,
+  type QuantizeResolutionDto,
+  type Result,
+  type TrackDetailDto,
+  type TrackPageDto,
+  type TrackQueryDto,
+  type VolumeInfoDto,
+  commands,
+} from "../bindings";
+import {
+  type ParsedWaveformFrame,
+  type TelemetryFrame,
+  parseOdjwFrame,
+  parseTelemetryFrame,
+  telemetryDtoToFrame,
+} from "./binary";
+import { PreviewBackendAdapter } from "./previewAdapter";
+
+export interface OpenDjClient {
+  readonly isNativeTauri: boolean;
+  listTracks(query: TrackQueryDto): Promise<TrackPageDto>;
+  getTrackDetail(trackId: number): Promise<TrackDetailDto>;
+  listPlaylists(): Promise<PlaylistDto[]>;
+  getPlaylistTracks(playlistId: number): Promise<PlaylistTrackDto[]>;
+  createPlaylist(parentId: number | null, name: string, isFolder: boolean): Promise<number>;
+  deletePlaylist(playlistId: number): Promise<boolean>;
+  addTracksToPlaylist(playlistId: number, trackIds: number[]): Promise<number>;
+  removeTrackFromPlaylist(playlistId: number, trackId: number): Promise<number>;
+  importFolder(path: string, mode: BeatAnalysisModeDto): Promise<FolderImportStartDto>;
+  cancelAnalysis(): Promise<boolean>;
+  importRekordboxXml(path: string): Promise<ImportSummaryDto>;
+  getTrackWaveforms(trackId: number): Promise<ParsedWaveformFrame>;
+  loadDeck(deck: DeckIdDto, trackId: number): Promise<LoadedDeckInfoDto>;
+  deckPlayPause(deck: DeckIdDto): Promise<void>;
+  deckCue(deck: DeckIdDto, pressed: boolean): Promise<void>;
+  deckSeek(deck: DeckIdDto, frame: number): Promise<void>;
+  deckSetPitch(deck: DeckIdDto, rate: number): Promise<void>;
+  deckSetKeyLock(deck: DeckIdDto, enabled: boolean): Promise<void>;
+  deckSync(deck: DeckIdDto): Promise<void>;
+  deckBeatJump(deck: DeckIdDto, beats: number): Promise<void>;
+  deckTriggerHotCue(deck: DeckIdDto, slot: number): Promise<void>;
+  deckSetHotCue(deck: DeckIdDto, slot: number): Promise<void>;
+  deckDeleteHotCue(deck: DeckIdDto, slot: number): Promise<void>;
+  deckSetBeatLoop(deck: DeckIdDto, numerator: number, denominator: number): Promise<void>;
+  deckExitLoop(deck: DeckIdDto): Promise<void>;
+  deckSetQuantize(
+    deck: DeckIdDto,
+    enabled: boolean,
+    resolution: QuantizeResolutionDto,
+  ): Promise<void>;
+  mixerSetEq(deck: DeckIdDto, low: number, mid: number, high: number): Promise<void>;
+  mixerSetFader(deck: DeckIdDto, value: number): Promise<void>;
+  mixerSetCrossfader(value: number): Promise<void>;
+  mixerSetMaster(value: number): Promise<void>;
+  getTelemetrySnapshot(): Promise<TelemetryFrame>;
+  subscribePlayhead(onFrame: (frame: TelemetryFrame) => void): Promise<() => void>;
+  upsertCue(trackId: number, cue: CueInputDto): Promise<CueRecordDto>;
+  deleteCue(trackId: number, cueId: number): Promise<boolean>;
+  updateBeatGrid(trackId: number, op: BeatGridEditOp): Promise<BeatGridDto>;
+  listMountedVolumes(): Promise<VolumeInfoDto[]>;
+  previewUsbExport(request: ExportRequestDto): Promise<ExportPreviewDto>;
+  runUsbExport(
+    request: ExportRequestDto,
+    onProgress: (event: ExportProgressEvent) => void,
+  ): Promise<ExportSummaryDto>;
+  onAnalysisProgress(handler: (event: AnalysisProgressEvent) => void): Promise<() => void>;
+  pickDirectory(title: string): Promise<string | null>;
+  pickXmlFile(): Promise<string | null>;
+}
+
+function unwrapResult<T>(result: Result<T, string>): T {
+  if (result.status === "error") {
+    throw new Error(result.error);
+  }
+  return result.data;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+class TauriBackendClient implements OpenDjClient {
+  readonly isNativeTauri = true;
+
+  async listTracks(query: TrackQueryDto): Promise<TrackPageDto> {
+    return unwrapResult(await commands.listTracks(query));
+  }
+
+  async getTrackDetail(trackId: number): Promise<TrackDetailDto> {
+    return unwrapResult(await commands.getTrackDetail(trackId));
+  }
+
+  async listPlaylists(): Promise<PlaylistDto[]> {
+    return unwrapResult(await commands.listPlaylists());
+  }
+
+  async getPlaylistTracks(playlistId: number): Promise<PlaylistTrackDto[]> {
+    return unwrapResult(await commands.getPlaylistTracks(playlistId));
+  }
+
+  async createPlaylist(parentId: number | null, name: string, isFolder: boolean): Promise<number> {
+    return unwrapResult(await commands.createPlaylist(parentId, name, isFolder));
+  }
+
+  async deletePlaylist(playlistId: number): Promise<boolean> {
+    return unwrapResult(await commands.deletePlaylist(playlistId));
+  }
+
+  async addTracksToPlaylist(playlistId: number, trackIds: number[]): Promise<number> {
+    return unwrapResult(await commands.addTracksToPlaylist(playlistId, trackIds));
+  }
+
+  async removeTrackFromPlaylist(playlistId: number, trackId: number): Promise<number> {
+    return unwrapResult(await commands.removeTrackFromPlaylist(playlistId, trackId));
+  }
+
+  async importFolder(path: string, mode: BeatAnalysisModeDto): Promise<FolderImportStartDto> {
+    return unwrapResult(await commands.importFolder(path, mode));
+  }
+
+  async cancelAnalysis(): Promise<boolean> {
+    return unwrapResult(await commands.cancelAnalysis());
+  }
+
+  async importRekordboxXml(path: string): Promise<ImportSummaryDto> {
+    return unwrapResult(await commands.importRekordboxXml(path));
+  }
+
+  async getTrackWaveforms(trackId: number): Promise<ParsedWaveformFrame> {
+    const raw = unwrapResult(await commands.getTrackWaveforms(trackId));
+    return parseOdjwFrame(raw);
+  }
+
+  async loadDeck(deck: DeckIdDto, trackId: number): Promise<LoadedDeckInfoDto> {
+    return unwrapResult(await commands.loadDeck(deck, trackId));
+  }
+
+  async deckPlayPause(deck: DeckIdDto): Promise<void> {
+    unwrapResult(await commands.deckPlayPause(deck));
+  }
+
+  async deckCue(deck: DeckIdDto, pressed: boolean): Promise<void> {
+    unwrapResult(await commands.deckCue(deck, pressed));
+  }
+
+  async deckSeek(deck: DeckIdDto, frame: number): Promise<void> {
+    unwrapResult(await commands.deckSeek(deck, frame));
+  }
+
+  async deckSetPitch(deck: DeckIdDto, rate: number): Promise<void> {
+    unwrapResult(await commands.deckSetPitch(deck, rate));
+  }
+
+  async deckSetKeyLock(deck: DeckIdDto, enabled: boolean): Promise<void> {
+    unwrapResult(await commands.deckSetKeyLock(deck, enabled));
+  }
+
+  async deckSync(deck: DeckIdDto): Promise<void> {
+    unwrapResult(await commands.deckSync(deck));
+  }
+
+  async deckBeatJump(deck: DeckIdDto, beats: number): Promise<void> {
+    unwrapResult(await commands.deckBeatJump(deck, beats));
+  }
+
+  async deckTriggerHotCue(deck: DeckIdDto, slot: number): Promise<void> {
+    unwrapResult(await commands.deckTriggerHotCue(deck, slot));
+  }
+
+  async deckSetHotCue(deck: DeckIdDto, slot: number): Promise<void> {
+    unwrapResult(await commands.deckSetHotCue(deck, slot));
+  }
+
+  async deckDeleteHotCue(deck: DeckIdDto, slot: number): Promise<void> {
+    unwrapResult(await commands.deckDeleteHotCue(deck, slot));
+  }
+
+  async deckSetBeatLoop(deck: DeckIdDto, numerator: number, denominator: number): Promise<void> {
+    unwrapResult(await commands.deckSetBeatLoop(deck, numerator, denominator));
+  }
+
+  async deckExitLoop(deck: DeckIdDto): Promise<void> {
+    unwrapResult(await commands.deckExitLoop(deck));
+  }
+
+  async deckSetQuantize(
+    deck: DeckIdDto,
+    enabled: boolean,
+    resolution: QuantizeResolutionDto,
+  ): Promise<void> {
+    unwrapResult(await commands.deckSetQuantize(deck, enabled, resolution));
+  }
+
+  async mixerSetEq(deck: DeckIdDto, low: number, mid: number, high: number): Promise<void> {
+    unwrapResult(await commands.mixerSetEq(deck, low, mid, high));
+  }
+
+  async mixerSetFader(deck: DeckIdDto, value: number): Promise<void> {
+    unwrapResult(await commands.mixerSetFader(deck, value));
+  }
+
+  async mixerSetCrossfader(value: number): Promise<void> {
+    unwrapResult(await commands.mixerSetCrossfader(value));
+  }
+
+  async mixerSetMaster(value: number): Promise<void> {
+    unwrapResult(await commands.mixerSetMaster(value));
+  }
+
+  async getTelemetrySnapshot(): Promise<TelemetryFrame> {
+    const dto = unwrapResult(await commands.getTelemetrySnapshot());
+    return telemetryDtoToFrame(dto);
+  }
+
+  async subscribePlayhead(onFrame: (frame: TelemetryFrame) => void): Promise<() => void> {
+    let active = true;
+    const channel = new Channel<ArrayBuffer>();
+    channel.onmessage = (raw: ArrayBuffer): void => {
+      if (!active) {
+        return;
+      }
+      if (raw instanceof ArrayBuffer) {
+        onFrame(parseTelemetryFrame(raw));
+      } else if (ArrayBuffer.isView(raw)) {
+        onFrame(parseTelemetryFrame(raw));
+      } else if (Array.isArray(raw)) {
+        onFrame(parseTelemetryFrame(new Uint8Array(raw)));
+      }
+    };
+    unwrapResult(await commands.subscribePlayhead(channel));
+    return () => {
+      active = false;
+    };
+  }
+
+  async upsertCue(trackId: number, cue: CueInputDto): Promise<CueRecordDto> {
+    return unwrapResult(await commands.upsertCue(trackId, cue));
+  }
+
+  async deleteCue(trackId: number, cueId: number): Promise<boolean> {
+    return unwrapResult(await commands.deleteCue(trackId, cueId));
+  }
+
+  async updateBeatGrid(trackId: number, op: BeatGridEditOp): Promise<BeatGridDto> {
+    return unwrapResult(await commands.updateBeatGrid(trackId, op));
+  }
+
+  async listMountedVolumes(): Promise<VolumeInfoDto[]> {
+    return unwrapResult(await commands.listMountedVolumes());
+  }
+
+  async previewUsbExport(request: ExportRequestDto): Promise<ExportPreviewDto> {
+    return unwrapResult(await commands.previewUsbExport(request));
+  }
+
+  async runUsbExport(
+    request: ExportRequestDto,
+    onProgress: (event: ExportProgressEvent) => void,
+  ): Promise<ExportSummaryDto> {
+    const channel = new Channel<ExportProgressEvent>();
+    channel.onmessage = onProgress;
+    return unwrapResult(await commands.runUsbExport(request, channel));
+  }
+
+  async onAnalysisProgress(handler: (event: AnalysisProgressEvent) => void): Promise<() => void> {
+    const unlisten = await events.analysisProgressEvent.listen((event) => {
+      handler(event.payload);
+    });
+    return unlisten;
+  }
+
+  async pickDirectory(title: string): Promise<string | null> {
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      title,
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+
+  async pickXmlFile(): Promise<string | null> {
+    const selected = await openDialog({
+      directory: false,
+      multiple: false,
+      title: "Select rekordbox.xml",
+      filters: [{ name: "rekordbox XML", extensions: ["xml"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+}
+
+export function createOpenDjClient(): OpenDjClient {
+  return isTauriRuntime() ? new TauriBackendClient() : new PreviewBackendAdapter();
+}

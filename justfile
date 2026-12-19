@@ -1,6 +1,6 @@
 set shell := ["zsh", "-cu"]
 
-export PATH := env_var("HOME") + "/.cargo/bin:/opt/homebrew/bin:" + env_var("PATH")
+export PATH := env_var("HOME") + "/.cargo/bin:/opt/homebrew/bin:" + env_var("HOME") + "/.nvm/versions/node/v22.24.0/bin:" + env_var("PATH")
 
 # List available recipes
 default:
@@ -49,5 +49,19 @@ bindings-check:
     cargo run -p opendj-desktop --bin export_bindings
     git diff --exit-code -- apps/desktop/src/bindings.ts
 
+# Run strict frontend checks (TypeScript, Biome, ESLint, Knip, Vitest, Vite production build)
+frontend-check:
+    pnpm --dir apps/desktop exec tsc --noEmit
+    pnpm --dir apps/desktop exec biome check
+    pnpm --dir apps/desktop exec eslint . --max-warnings 0
+    pnpm --dir apps/desktop exec knip
+    pnpm --dir apps/desktop exec vitest run --coverage
+    pnpm --dir apps/desktop run build
+
+# Run Playwright headless Chromium E2E tests against the built desktop frontend
+frontend-e2e:
+    pnpm --dir apps/desktop run build
+    pnpm --dir apps/desktop exec playwright test
+
 # Full local CI parity gate
-ci: fmt-check lint test audit fuzz-check bindings-check
+ci: fmt-check lint test audit fuzz-check bindings-check frontend-check

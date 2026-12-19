@@ -24,8 +24,23 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
       - name: Install CLI dev tools & audio-only FFmpeg libraries
         run: brew install ffmpeg pkg-config just taplo cargo-nextest cargo-deny
+
+      - name: Install desktop frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
 
       - name: Format check (Rust & TOML)
         run: just fmt-check
@@ -41,6 +56,14 @@ jobs:
 
       - name: Verify zero-drift TypeScript IPC bindings
         run: just bindings-check
+
+      - name: Frontend quality gates (tsc, Biome, ESLint strictTypeChecked, Knip, Vitest, Vite build)
+        run: just frontend-check
+
+      - name: Install Playwright Chromium & run E2E suite
+        run: |
+          pnpm --dir apps/desktop exec playwright install chromium
+          pnpm --dir apps/desktop exec playwright test
 
       - name: Rustdoc warning check
         env:
