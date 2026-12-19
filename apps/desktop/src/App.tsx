@@ -296,7 +296,7 @@ export function App({ client: injectedClient }: AppProps) {
 
       {(studio.statusMessage !== null || dropNotice !== null) && (
         <div className="status-toast" role="alert" data-testid="status-toast">
-          <span>{dropNotice ?? studio.statusMessage}</span>
+          <span>{studio.statusMessage ?? dropNotice}</span>
           {dropProgress !== null &&
             (dropProgress.status === "scanning" || dropProgress.status === "analyzing") &&
             dropProgress.total > 0 && (

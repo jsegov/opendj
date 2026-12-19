@@ -270,4 +270,21 @@ describe("152-byte binary telemetry frame codec", () => {
     expect(frame.deckB.trackLoaded).toBe(false);
     expect(frame.receivedAtMs).toBe(123.0);
   });
+
+  it("parses ODJW frames delivered as plain number[] arrays (postMessage fallback)", () => {
+    const encoded = encodeOdjwFrame({
+      sampleRateHz: 44_100,
+      durationMs: 180_000,
+      pwvc: [95, 110, 130],
+      pwv7: new Uint8Array([10, 20, 30, 40, 50, 60]),
+      pwv6: new Uint8Array([11, 22, 33]),
+    });
+    const asNumberArray = Array.from(new Uint8Array(encoded));
+    const parsed = parseOdjwFrame(asNumberArray);
+    expect(parsed.sampleRateHz).toBe(44_100);
+    expect(parsed.durationMs).toBe(180_000);
+    expect(parsed.pwvc).toEqual([95, 110, 130]);
+    expect(parsed.detailedColumns).toBe(2);
+    expect(Array.from(parsed.pwv7)).toEqual([10, 20, 30, 40, 50, 60]);
+  });
 });

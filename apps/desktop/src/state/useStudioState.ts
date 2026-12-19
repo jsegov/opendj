@@ -335,11 +335,15 @@ export function useStudioState(client: OpenDjClient): StudioState {
         [deck]: { ...prev[deck], loading: true },
       }));
       try {
-        const [, detail, waveform] = await Promise.all([
+        const [, detail, waveformResult] = await Promise.all([
           client.loadDeck(deck, trackId),
           client.getTrackDetail(trackId),
-          client.getTrackWaveforms(trackId),
+          client.getTrackWaveforms(trackId).then(
+            (wf) => ({ ok: true as const, waveform: wf }),
+            (err: unknown) => ({ ok: false as const, error: err }),
+          ),
         ]);
+        const waveform = waveformResult.ok ? waveformResult.waveform : null;
         setDecks((prev) => ({
           ...prev,
           [deck]: {
@@ -350,6 +354,9 @@ export function useStudioState(client: OpenDjClient): StudioState {
           },
         }));
         setSelectedTrackDetail(detail);
+        if (!waveformResult.ok) {
+          reportError(`Deck ${deck} waveform load failed`, waveformResult.error);
+        }
         const snap = await client.getTelemetrySnapshot();
         telemetryRef.current = snap;
         setTelemetryUi(snap);

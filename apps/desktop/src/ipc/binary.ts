@@ -99,7 +99,7 @@ export interface TelemetryFrame {
   readonly receivedAtMs: number;
 }
 
-function toView(input: ArrayBuffer | ArrayBufferView): {
+function toView(input: ArrayBuffer | ArrayBufferView | readonly number[]): {
   buffer: ArrayBufferLike;
   byteOffset: number;
   byteLength: number;
@@ -113,19 +113,32 @@ function toView(input: ArrayBuffer | ArrayBufferView): {
       view: new DataView(input, 0, input.byteLength),
     };
   }
+  if (Array.isArray(input)) {
+    const bytes = new Uint8Array(input);
+    return {
+      buffer: bytes.buffer,
+      byteOffset: bytes.byteOffset,
+      byteLength: bytes.byteLength,
+      view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    };
+  }
+  const viewInput = input as ArrayBufferView;
   return {
-    buffer: input.buffer,
-    byteOffset: input.byteOffset,
-    byteLength: input.byteLength,
-    view: new DataView(input.buffer, input.byteOffset, input.byteLength),
+    buffer: viewInput.buffer,
+    byteOffset: viewInput.byteOffset,
+    byteLength: viewInput.byteLength,
+    view: new DataView(viewInput.buffer, viewInput.byteOffset, viewInput.byteLength),
   };
 }
 
 /**
  * Zero-copy `DataView` parser for the 48-byte-header `ODJW` binary waveform frame emitted by
  * `get_track_waveforms`. Returned typed arrays are direct views into the supplied `ArrayBuffer`.
+ * Also accepts `number[]` defensively in case a webview falls back to JSON `postMessage` IPC.
  */
-export function parseOdjwFrame(input: ArrayBuffer | ArrayBufferView): ParsedWaveformFrame {
+export function parseOdjwFrame(
+  input: ArrayBuffer | ArrayBufferView | readonly number[],
+): ParsedWaveformFrame {
   const { buffer, byteOffset, byteLength, view } = toView(input);
 
   if (byteLength < ODJW_HEADER_BYTES) {
