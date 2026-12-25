@@ -2,16 +2,21 @@
 //! dual-deck `opendj-audio` engine (with graceful headless fallback), `DeckLoader`, background
 //! folder analysis tracking, and USB sync coordination.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
+use opendj_ai::{
+    AiRuntimeConfig, InMemorySecretStore, KeychainSecretStore, LlmBackend, SecretRedactor,
+    SecretStore,
+};
 use opendj_analyzer::{
-    AnalysisConfig, DspBeatTracker, DspVocalFallback, FourOnTheFloorSegmenter,
+    AnalysisConfig, CLAP_MANIFEST_FILENAME, CLAP_MODEL_ID, ClapModelManifest, DspBeatTracker,
+    DspVocalFallback, FourOnTheFloorSegmenter, VerifiedClapModelPaths,
     analyze_decoder_for_mir_backfill,
 };
 use opendj_audio::{
@@ -20,19 +25,20 @@ use opendj_audio::{
     EngineTelemetrySnapshot, TelemetryReader, UNDO_STACK_CAPACITY, UndoPlayheadMode,
     VOICE_DUCK_GROUP_ID, create_engine,
 };
-use opendj_core::{CURRENT_MIR_VERSION, TrackId};
+use opendj_core::{CURRENT_MIR_VERSION, EmbeddingScope, TrackId};
 use opendj_db::{
-    AudioBackfillPayload, LibraryDb, MirBackfillSummary, TrackRecord, backfill_library_mir_with,
-    bootstrap_library_mir_from_anlz,
+    AudioBackfillPayload, LibraryDb, MirBackfillSummary, MultiScopeEmbeddingIndex, TrackRecord,
+    backfill_library_mir_with, bootstrap_library_mir_from_anlz,
 };
 use opendj_decode::{DecodeOptions, DecodedTrackPcm, FfmpegDecoder};
 use opendj_export::{ARTWORK_CACHE_DIR_NAME, cache_artwork_thumbnail};
-use opendj_planner::{HardwareTargetProfile, TrackBakePreview};
+use opendj_planner::{HardwareTargetProfile, PendingSetProposal, SemanticScorer, TrackBakePreview};
+use tokio_util::sync::CancellationToken;
 
 use crate::dto::{
     AuditionSessionDto, AuditionStateEvent, AuditionStatusDto, AutomationCurveSegmentDto,
-    CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto, ModeCompatDto, TransitionLintDto,
-    TransitionRecipeDto,
+    CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto, EmbeddingStatusDto, ModeCompatDto,
+    TransitionLintDto, TransitionRecipeDto, usize_to_u32,
 };
 use crate::error::{BackendError, Result};
 
@@ -40,8 +46,16 @@ use crate::error::{BackendError, Result};
 /// `opendj-audio`'s 32-slot RT inline undo ring 1:1).
 pub const AUTOMATION_UNDO_UI_CAP: usize = UNDO_STACK_CAPACITY;
 
+/// Non-secret AI provider runtime settings filename stored in `<data_dir>/ai_settings.json`.
+///
+/// Raw API keys are strictly forbidden in this file and live solely in [`SecretStore`].
+pub const AI_SETTINGS_FILE_NAME: &str = "ai_settings.json";
+
 /// Maximum pending CDJ cue-bake previews retained in memory for `confirm_bake_cues`.
 const MAX_PENDING_BAKE_PREVIEWS: usize = 8;
+
+/// Maximum pending Set IDE agent proposals retained in memory for `apply_set_proposal`.
+const MAX_PENDING_SET_PROPOSALS: usize = 16;
 
 /// Maximum pending `AuditionStateEvent` messages buffered for telemetry stream delivery.
 const MAX_PENDING_AUDITION_EVENTS: usize = 64;
@@ -292,6 +306,220 @@ pub struct PendingBakePreview {
     pub tracks: Vec<(i64, TrackBakePreview)>,
 }
 
+/// Cached Set IDE agent proposal awaiting Accept All or per-op cherry-pick via
+/// `apply_set_proposal`.
+#[derive(Debug, Clone)]
+pub struct StoredPendingProposal {
+    /// Owning `set_plans.id` when bound to a persisted set plan.
+    pub plan_id: Option<String>,
+    /// Revision number the proposal's net RFC 6902 diff was computed against.
+    pub base_revision: u32,
+    /// Validated `opendj-planner` proposal payload containing forward & inverse RFC 6902 patches.
+    pub proposal: PendingSetProposal,
+}
+
+/// Live [`SemanticScorer`] reading directly from [`AppState`]'s shared
+/// `Arc<RwLock<MultiScopeEmbeddingIndex>>` with zero full-matrix cloning.
+#[derive(Debug, Clone)]
+pub struct SharedEmbeddingScorer {
+    index: Arc<RwLock<MultiScopeEmbeddingIndex>>,
+}
+
+impl SharedEmbeddingScorer {
+    /// Wraps `index` as a pluggable [`SemanticScorer`].
+    #[must_use]
+    pub const fn new(index: Arc<RwLock<MultiScopeEmbeddingIndex>>) -> Self {
+        Self { index }
+    }
+}
+
+impl SemanticScorer for SharedEmbeddingScorer {
+    fn track_similarity(&self, a: TrackId, b: TrackId) -> Option<f32> {
+        let guard = self.index.read().ok()?;
+        guard
+            .cross_scope_similarity_by_uuid(a, EmbeddingScope::Track, b, EmbeddingScope::Track)
+            .map(|cos| cos.clamp(0.0, 1.0))
+    }
+
+    fn outro_to_intro_similarity(&self, from: TrackId, to: TrackId) -> Option<f32> {
+        let guard = self.index.read().ok()?;
+        guard
+            .cross_scope_similarity_by_uuid(from, EmbeddingScope::Outro, to, EmbeddingScope::Intro)
+            .map(|cos| cos.clamp(0.0, 1.0))
+    }
+
+    fn query_similarity(&self, _query_key: &str, _track: TrackId) -> Option<f32> {
+        None
+    }
+}
+
+/// Background Stage-2 `LAION-CLAP` embedding coordinator managing model manifest checks,
+/// crate-prioritized extraction status, cooperative cancellation, and worker thread lifecycle.
+#[derive(Debug)]
+pub struct EmbeddingCoordinator {
+    models_dir: PathBuf,
+    running: AtomicBool,
+    cancel_requested: AtomicBool,
+    priority_playlist_id: Mutex<Option<i64>>,
+    last_error: Mutex<Option<String>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl EmbeddingCoordinator {
+    /// Creates an idle [`EmbeddingCoordinator`] inspecting weights under `models_dir`.
+    #[must_use]
+    pub fn new(models_dir: PathBuf) -> Self {
+        Self {
+            models_dir,
+            running: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            priority_playlist_id: Mutex::new(None),
+            last_error: Mutex::new(None),
+            worker: Mutex::new(None),
+        }
+    }
+
+    /// Returns the local CLAP models root directory (`<data_dir>/models`).
+    #[must_use]
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
+    }
+
+    /// Verifies `<models_dir>/manifest.json` and all listed ONNX model artifacts.
+    ///
+    /// Returns `Ok(Some(paths))` when weights are installed and verified, or `Ok(None)` cleanly
+    /// when no manifest or weights exist on disk.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string if `manifest.json` exists on disk but fails schema validation
+    /// or SHA-256 verification.
+    pub fn verify_installed_models(
+        &self,
+    ) -> std::result::Result<Option<VerifiedClapModelPaths>, String> {
+        let manifest_path = self.models_dir.join(CLAP_MANIFEST_FILENAME);
+        if !manifest_path.is_file() {
+            return Ok(None);
+        }
+        let manifest = ClapModelManifest::load_from_file(&manifest_path)
+            .map_err(|err| format!("invalid CLAP manifest: {err}"))?;
+        match manifest.verify_directory(&self.models_dir) {
+            Ok(paths) => Ok(Some(paths)),
+            Err(opendj_analyzer::ClapError::ModelsNotInstalled { .. }) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Returns `true` while background Stage-2 CLAP extraction is running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Attempts to acquire the exclusive running flag for a new background embedding job.
+    #[must_use]
+    pub fn try_start(&self) -> bool {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.cancel_requested.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the active background embedding job as finished.
+    pub fn finish(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` if cooperative cancellation has been requested.
+    #[must_use]
+    pub fn is_cancel_requested(&self) -> bool {
+        self.cancel_requested.load(Ordering::Acquire)
+    }
+
+    /// Updates the currently prioritized playlist ID.
+    pub fn set_priority_playlist_id(&self, playlist_id: Option<i64>) {
+        if let Ok(mut guard) = self.priority_playlist_id.lock() {
+            *guard = playlist_id;
+        }
+    }
+
+    /// Updates the last recorded error message (or clears it when `None`).
+    pub fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = err;
+        }
+    }
+
+    /// Stores the latest background embedding worker thread handle, joining any completed prior one.
+    pub fn set_worker(&self, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(prev) = guard.take()
+                && prev.is_finished()
+            {
+                let _ = prev.join();
+            }
+            *guard = Some(handle);
+        }
+    }
+
+    /// Builds a live [`EmbeddingStatusDto`] snapshot against `db` and `embedding_index`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Db`] if counting library tracks fails.
+    pub fn status(
+        &self,
+        db: &LibraryDb,
+        embedding_index: &RwLock<MultiScopeEmbeddingIndex>,
+    ) -> Result<EmbeddingStatusDto> {
+        let total_tracks = u32::try_from(db.count_tracks()?).unwrap_or(u32::MAX);
+        let embedded_tracks = embedding_index
+            .read()
+            .ok()
+            .and_then(|idx| {
+                idx.scope(EmbeddingScope::Track)
+                    .map(|s| usize_to_u32(s.len()))
+            })
+            .unwrap_or(0);
+        let (models_installed, verify_err) = match self.verify_installed_models() {
+            Ok(Some(_)) => (true, None),
+            Ok(None) => (false, None),
+            Err(err) => (false, Some(err)),
+        };
+        let priority_playlist_id = self.priority_playlist_id.lock().ok().and_then(|g| *g);
+        let last_error = self
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or(verify_err);
+
+        Ok(EmbeddingStatusDto {
+            model_id: CLAP_MODEL_ID.to_owned(),
+            models_installed,
+            embedded_tracks,
+            total_tracks,
+            running: self.is_running(),
+            priority_playlist_id,
+            last_error,
+        })
+    }
+
+    /// Signals cooperative cancellation and joins any active background CLAP worker cleanly.
+    pub fn cancel_and_join(&self) {
+        self.cancel_requested.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Lightweight background coordinator for startup MIR bootstrap & audio-pass backfill.
 #[derive(Debug, Default)]
 pub struct MirBackfillCoordinator {
@@ -335,6 +563,14 @@ pub struct AppState {
     playhead_sub_gen: Arc<AtomicU64>,
     analysis: Arc<AnalysisCoordinator>,
     mir_backfill: Arc<MirBackfillCoordinator>,
+    embedding_index: Arc<RwLock<MultiScopeEmbeddingIndex>>,
+    embedding: Arc<EmbeddingCoordinator>,
+    ai_config: Arc<RwLock<AiRuntimeConfig>>,
+    secret_store: Arc<dyn SecretStore>,
+    secret_redactor: SecretRedactor,
+    pending_proposals: Mutex<VecDeque<StoredPendingProposal>>,
+    active_agent_cancels: Mutex<HashMap<String, CancellationToken>>,
+    mock_llm_backend: RwLock<Option<Arc<dyn LlmBackend>>>,
     export_running: Arc<AtomicBool>,
     audition: Arc<Mutex<Option<AuditionSessionState>>>,
     automation_undo_stack: Mutex<VecDeque<AutomationUndoUiEntry>>,
@@ -359,8 +595,11 @@ impl fmt::Debug for AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        // Stop any active playhead streaming loop, MIR backfill, and background analysis cleanly.
+        // Stop any active playhead streaming loop, AI turns, embedding backfill, MIR backfill,
+        // and background folder analysis cleanly.
         self.playhead_sub_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.cancel_agent_turns(None);
+        self.embedding.cancel_and_join();
         self.mir_backfill.cancel_and_join();
         self.analysis.request_cancel();
         self.analysis.join_worker();
@@ -422,6 +661,36 @@ impl AppState {
         let telemetry_reader = handle.telemetry_reader();
         let mir_backfill = Arc::new(MirBackfillCoordinator::default());
 
+        // Hydrate Stage-2 multi-scope CLAP vector index from SQLite into RAM (`<50 ms` for 50k).
+        let hydrated_index = match MultiScopeEmbeddingIndex::hydrate_all_from_db(&db, CLAP_MODEL_ID)
+        {
+            Ok(idx) => idx,
+            Err(err) => {
+                tracing::warn!(%err, "failed to hydrate Stage-2 CLAP embedding index at startup; starting empty");
+                MultiScopeEmbeddingIndex::new(CLAP_MODEL_ID)
+            }
+        };
+        let embedding_index = Arc::new(RwLock::new(hydrated_index));
+        let embedding = Arc::new(EmbeddingCoordinator::new(data_dir.join("models")));
+
+        // Load non-secret AI runtime preferences (`ai_settings.json`, zero raw API keys).
+        let ai_config = Arc::new(RwLock::new(load_ai_settings_file(&data_dir)));
+
+        // Desktop app uses native OS Keychain (`KeychainSecretStore`); headless tests use isolated
+        // `InMemorySecretStore` so tests never touch the user's macOS Keychain.
+        let secret_store: Arc<dyn SecretStore> = if try_live_audio {
+            match KeychainSecretStore::new_system() {
+                Ok(store) => Arc::new(store),
+                Err(err) => {
+                    tracing::warn!(%err, "system Keychain store unavailable; falling back to in-memory secret store");
+                    Arc::new(InMemorySecretStore::new())
+                }
+            }
+        } else {
+            Arc::new(InMemorySecretStore::new())
+        };
+        let secret_redactor = SecretRedactor::new();
+
         let state = Self {
             db,
             data_dir,
@@ -434,6 +703,14 @@ impl AppState {
             playhead_sub_gen: Arc::new(AtomicU64::new(0)),
             analysis: Arc::new(AnalysisCoordinator::default()),
             mir_backfill,
+            embedding_index,
+            embedding,
+            ai_config,
+            secret_store,
+            secret_redactor,
+            pending_proposals: Mutex::new(VecDeque::with_capacity(MAX_PENDING_SET_PROPOSALS)),
+            active_agent_cancels: Mutex::new(HashMap::new()),
+            mock_llm_backend: RwLock::new(None),
             export_running: Arc::new(AtomicBool::new(false)),
             audition: Arc::new(Mutex::new(None)),
             automation_undo_stack: Mutex::new(VecDeque::with_capacity(AUTOMATION_UNDO_UI_CAP)),
@@ -507,6 +784,220 @@ impl AppState {
     #[must_use]
     pub fn analysis(&self) -> &Arc<AnalysisCoordinator> {
         &self.analysis
+    }
+
+    /// Returns the shared in-RAM Stage-2 `LAION-CLAP` multi-scope embedding index.
+    #[must_use]
+    pub fn embedding_index(&self) -> &Arc<RwLock<MultiScopeEmbeddingIndex>> {
+        &self.embedding_index
+    }
+
+    /// Re-hydrates [`Self::embedding_index`] from `opendj.db` and returns the indexed track count.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Db`] on SQLite failure or [`BackendError::Internal`] if the lock
+    /// is poisoned.
+    pub fn refresh_embedding_index(&self) -> Result<usize> {
+        let hydrated = MultiScopeEmbeddingIndex::hydrate_all_from_db(&self.db, CLAP_MODEL_ID)?;
+        let count = hydrated
+            .scope(EmbeddingScope::Track)
+            .map_or(0, opendj_db::EmbeddingIndex::len);
+        let mut guard = self
+            .embedding_index
+            .write()
+            .map_err(|_| BackendError::Internal("embedding index lock poisoned".to_owned()))?;
+        *guard = hydrated;
+        Ok(count)
+    }
+
+    /// Returns `true` if `track_id` currently has a `Track`-scope Stage-2 CLAP embedding indexed.
+    #[must_use]
+    pub fn has_clap_embedding_for_track(&self, track_id: i64) -> bool {
+        self.embedding_index
+            .read()
+            .ok()
+            .and_then(|idx| {
+                idx.scope(EmbeddingScope::Track)
+                    .map(|s| s.vector_for_track(track_id).is_some())
+            })
+            .unwrap_or(false)
+    }
+
+    /// Constructs a live [`SharedEmbeddingScorer`] backed by [`Self::embedding_index`].
+    #[must_use]
+    pub fn semantic_scorer(&self) -> Arc<dyn SemanticScorer> {
+        Arc::new(SharedEmbeddingScorer::new(Arc::clone(
+            &self.embedding_index,
+        )))
+    }
+
+    /// Returns the shared Stage-2 CLAP [`EmbeddingCoordinator`].
+    #[must_use]
+    pub fn embedding_coordinator(&self) -> &Arc<EmbeddingCoordinator> {
+        &self.embedding
+    }
+
+    /// Returns the current non-secret [`AiRuntimeConfig`] snapshot.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the AI config lock is poisoned.
+    pub fn ai_config(&self) -> Result<AiRuntimeConfig> {
+        let guard = self
+            .ai_config
+            .read()
+            .map_err(|_| BackendError::Internal("AI config lock poisoned".to_owned()))?;
+        Ok(guard.clone())
+    }
+
+    /// Validates, updates, and persists non-secret [`AiRuntimeConfig`] to
+    /// `<data_dir>/ai_settings.json` (zero raw API keys are ever stored in this file).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Ai`] if validation fails, [`BackendError::Io`] on disk write error,
+    /// or [`BackendError::Internal`] if the config lock is poisoned.
+    pub fn save_ai_config(&self, config: AiRuntimeConfig) -> Result<()> {
+        config.validate()?;
+        save_ai_settings_file(&self.data_dir, &config)?;
+        let mut guard = self
+            .ai_config
+            .write()
+            .map_err(|_| BackendError::Internal("AI config lock poisoned".to_owned()))?;
+        *guard = config;
+        Ok(())
+    }
+
+    /// Returns a reference to the OS Keychain (or headless in-memory) [`SecretStore`].
+    #[must_use]
+    pub fn secret_store(&self) -> &dyn SecretStore {
+        self.secret_store.as_ref()
+    }
+
+    /// Returns a cloned `Arc` handle to the active [`SecretStore`].
+    #[must_use]
+    pub fn secret_store_arc(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secret_store)
+    }
+
+    /// Returns a cloned handle to the shared defense-in-depth [`SecretRedactor`].
+    #[must_use]
+    pub fn secret_redactor(&self) -> SecretRedactor {
+        self.secret_redactor.clone()
+    }
+
+    /// Installs an optional deterministic [`LlmBackend`] override (for zero-network headless tests).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the mock backend lock is poisoned.
+    pub fn set_mock_llm_backend(&self, backend: Option<Arc<dyn LlmBackend>>) -> Result<()> {
+        let mut guard = self
+            .mock_llm_backend
+            .write()
+            .map_err(|_| BackendError::Internal("mock LLM backend lock poisoned".to_owned()))?;
+        *guard = backend;
+        Ok(())
+    }
+
+    /// Returns the currently installed mock [`LlmBackend`] override, if any.
+    #[must_use]
+    pub fn get_mock_llm_backend(&self) -> Option<Arc<dyn LlmBackend>> {
+        self.mock_llm_backend
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Stores a pending reviewable Set IDE agent proposal for `apply_set_proposal`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the proposal cache mutex is poisoned.
+    pub fn store_pending_proposal(&self, stored: StoredPendingProposal) -> Result<()> {
+        let mut guard = self
+            .pending_proposals
+            .lock()
+            .map_err(|_| BackendError::Internal("pending proposals mutex poisoned".to_owned()))?;
+        let pid = stored.proposal.proposal_id;
+        guard.retain(|entry| entry.proposal.proposal_id != pid);
+        if guard.len() >= MAX_PENDING_SET_PROPOSALS {
+            let _ = guard.pop_front();
+        }
+        guard.push_back(stored);
+        Ok(())
+    }
+
+    /// Looks up a pending Set IDE proposal by `proposal_id` string without removing it.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the proposal cache mutex is poisoned.
+    pub fn get_pending_proposal(&self, proposal_id: &str) -> Result<Option<StoredPendingProposal>> {
+        let guard = self
+            .pending_proposals
+            .lock()
+            .map_err(|_| BackendError::Internal("pending proposals mutex poisoned".to_owned()))?;
+        Ok(guard
+            .iter()
+            .find(|entry| entry.proposal.proposal_id.to_string() == proposal_id)
+            .cloned())
+    }
+
+    /// Removes a committed or discarded Set IDE proposal by `proposal_id` string.
+    pub fn remove_pending_proposal(&self, proposal_id: &str) {
+        if let Ok(mut guard) = self.pending_proposals.lock() {
+            guard.retain(|entry| entry.proposal.proposal_id.to_string() != proposal_id);
+        }
+    }
+
+    /// Removes all cached Set IDE proposals associated with `plan_id`.
+    pub fn remove_pending_proposals_for_plan(&self, plan_id: &str) {
+        if let Ok(mut guard) = self.pending_proposals.lock() {
+            guard.retain(|entry| entry.plan_id.as_deref() != Some(plan_id));
+        }
+    }
+
+    /// Registers a cooperative [`CancellationToken`] for an in-flight Set IDE agent turn.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the cancel-token map mutex is poisoned.
+    pub fn register_agent_cancel(&self, turn_id: String, token: CancellationToken) -> Result<()> {
+        let mut guard = self
+            .active_agent_cancels
+            .lock()
+            .map_err(|_| BackendError::Internal("agent cancels mutex poisoned".to_owned()))?;
+        guard.insert(turn_id, token);
+        Ok(())
+    }
+
+    /// Unregisters a completed/cancelled Set IDE agent turn token.
+    pub fn unregister_agent_cancel(&self, turn_id: &str) {
+        if let Ok(mut guard) = self.active_agent_cancels.lock() {
+            let _ = guard.remove(turn_id);
+        }
+    }
+
+    /// Cancels either a specific `turn_id` or all currently running Set IDE turns (`None`),
+    /// returning `true` if at least one active turn token was cancelled.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the cancel-token map mutex is poisoned.
+    pub fn cancel_agent_turns(&self, turn_id: Option<&str>) -> Result<bool> {
+        let mut guard = self
+            .active_agent_cancels
+            .lock()
+            .map_err(|_| BackendError::Internal("agent cancels mutex poisoned".to_owned()))?;
+        if let Some(id) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(tok) = guard.get(id) {
+                tok.cancel();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        } else {
+            let had_any = !guard.is_empty();
+            for tok in guard.values() {
+                tok.cancel();
+            }
+            guard.clear();
+            Ok(had_any)
+        }
     }
 
     /// Returns the export concurrency guard flag.
@@ -1070,6 +1561,46 @@ pub fn validate_export_target_path(raw: &str) -> Result<PathBuf> {
         )));
     }
     Ok(resolved)
+}
+
+/// Loads non-secret [`AiRuntimeConfig`] from `<data_dir>/ai_settings.json`, falling back cleanly
+/// to [`AiRuntimeConfig::default`] when absent or unreadable.
+fn load_ai_settings_file(data_dir: &Path) -> AiRuntimeConfig {
+    let path = data_dir.join(AI_SETTINGS_FILE_NAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return AiRuntimeConfig::default();
+    };
+    match serde_json::from_str::<AiRuntimeConfig>(&raw) {
+        Ok(cfg) if cfg.validate().is_ok() => cfg,
+        Ok(cfg) => {
+            tracing::warn!(
+                path = %path.display(),
+                provider = %cfg.provider,
+                "invalid ai_settings.json values; resetting to defaults"
+            );
+            AiRuntimeConfig::default()
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "failed to parse ai_settings.json; falling back to defaults"
+            );
+            AiRuntimeConfig::default()
+        }
+    }
+}
+
+/// Persists non-secret [`AiRuntimeConfig`] atomically to `<data_dir>/ai_settings.json`.
+fn save_ai_settings_file(data_dir: &Path, config: &AiRuntimeConfig) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(AI_SETTINGS_FILE_NAME);
+    let tmp_path = data_dir.join(format!("{AI_SETTINGS_FILE_NAME}.tmp"));
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|err| BackendError::Internal(format!("failed to serialize ai_settings: {err}")))?;
+    fs::write(&tmp_path, json)?;
+    fs::rename(&tmp_path, &path)?;
+    Ok(())
 }
 
 /// One-time automatic migration that moves any legacy inline `artwork.bytes` BLOBs out of

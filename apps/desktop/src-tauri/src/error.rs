@@ -1,5 +1,6 @@
 //! Unified error handling for `opendj-desktop` backend services and Tauri IPC commands.
 
+use opendj_ai::AiError;
 use opendj_analyzer::AnalyzerError;
 use opendj_audio::AudioError;
 use opendj_core::CoreError;
@@ -51,6 +52,10 @@ pub enum BackendError {
     /// Deterministic transition planner, linter, or cue-baking failure.
     #[error("planner error: {0}")]
     Planner(#[from] PlannerError),
+
+    /// AI Set IDE orchestrator, provider, Keychain, or trace/eval failure.
+    #[error("AI error: {0}")]
+    Ai(#[from] AiError),
 
     /// Requested entity (track, playlist, cue, beatgrid) does not exist.
     #[error("not found: {0}")]

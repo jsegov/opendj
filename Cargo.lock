@@ -3307,8 +3307,10 @@ dependencies = [
 name = "opendj-desktop"
 version = "0.1.0"
 dependencies = [
+ "json-patch",
  "libc",
  "naga",
+ "opendj-ai",
  "opendj-analyzer",
  "opendj-audio",
  "opendj-core",
@@ -3317,6 +3319,7 @@ dependencies = [
  "opendj-export",
  "opendj-formats",
  "opendj-planner",
+ "secrecy",
  "serde",
  "serde_json",
  "specta",
@@ -3327,6 +3330,8 @@ dependencies = [
  "tauri-specta",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",

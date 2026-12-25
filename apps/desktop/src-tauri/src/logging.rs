@@ -105,7 +105,7 @@ impl<'a> MakeWriter<'a> for TeeMakeWriter {
 pub fn init_desktop_logging(data_dir: &Path) -> Option<PathBuf> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    if let Ok((log_path, file)) = prepare_log_file(data_dir, MAX_LOG_FILE_BYTES) {
+    let log_path = if let Ok((log_path, file)) = prepare_log_file(data_dir, MAX_LOG_FILE_BYTES) {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
@@ -115,5 +115,16 @@ pub fn init_desktop_logging(data_dir: &Path) -> Option<PathBuf> {
     } else {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
         None
+    };
+
+    #[cfg(feature = "otel")]
+    {
+        let otel_ready = opendj_ai::otel_exporter_layer_ready();
+        tracing::debug!(
+            otel_ready,
+            "OpenDJ desktop built with opt-in OpenTelemetry OTLP exporter feature"
+        );
     }
+
+    log_path
 }
