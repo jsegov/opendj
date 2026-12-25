@@ -29,6 +29,7 @@ pub use crate::mir_reader::{
     list_tracks_needing_mir_backfill, load_planner_candidates, resolve_track_ids_by_uuid,
     resolve_track_uuids_by_id, search_tracks_mir_fts,
 };
+pub use crate::traces::{get_ai_trace_detail, list_ai_trace_feedback, list_ai_traces};
 
 /// Storage target for opening `SQLite` connections (file-backed or named shared-cache in-memory).
 #[derive(Debug, Clone)]
@@ -298,6 +299,39 @@ impl DbReader {
     /// Returns [`DbError`] on query or decode failure.
     pub fn list_set_plan_messages(&self, plan_id: &str) -> Result<Vec<SetPlanMessageRecord>> {
         list_set_plan_messages(&self.conn, plan_id)
+    }
+
+    /// Lists persisted AI traces matching `filter`, ordered newest first.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_ai_traces(
+        &self,
+        filter: &crate::traces::AiTraceFilter,
+    ) -> Result<Vec<crate::traces::AiTraceSummary>> {
+        list_ai_traces(&self.conn, filter)
+    }
+
+    /// Fetches a single AI trace with its chronologically ordered spans and newest-first feedback.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_ai_trace_detail(
+        &self,
+        trace_id: &str,
+    ) -> Result<Option<crate::traces::AiTraceDetail>> {
+        get_ai_trace_detail(&self.conn, trace_id)
+    }
+
+    /// Lists all user triage feedback rows recorded for `trace_id`, newest first.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_ai_trace_feedback(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<crate::traces::AiTraceFeedbackRecord>> {
+        list_ai_trace_feedback(&self.conn, trace_id)
     }
 }
 

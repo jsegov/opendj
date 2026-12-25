@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DbError, Result};
 
+pub use crate::traces::{
+    AiTraceDetail, AiTraceFeedbackRecord, AiTraceFilter, AiTraceSpanRecord, AiTraceSummary,
+    FinishAiTraceUpdate, NewAiTrace, NewAiTraceFeedback, NewAiTraceSpan,
+};
+
 /// Default bounded channel capacity for the dedicated writer thread.
 pub const DEFAULT_WRITER_CHANNEL_CAPACITY: usize = 4_096;
 

@@ -3,10 +3,12 @@
 
 #![allow(unused_crate_dependencies)]
 
+#[cfg(feature = "ffmpeg")]
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::f64::consts::PI;
 use std::fs;
+#[cfg(feature = "ffmpeg")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +22,9 @@ use opendj_core::{
     BeatAnalysisMode, MusicalKey, PWAV_COLUMNS, PWV2_COLUMNS, PWV4_COLUMNS, PWV6_COLUMNS, TrackId,
     WaveformSet,
 };
-use opendj_decode::{AudioDecoder, FfmpegDecoder, MemoryPcmDecoder};
+#[cfg(feature = "ffmpeg")]
+use opendj_decode::FfmpegDecoder;
+use opendj_decode::{AudioDecoder, MemoryPcmDecoder};
 use opendj_formats::anlz::{
     AnlzFile, Pqt2Section, PqtzSection, extract_triplet, unpack_mono_bar, unpack_pwv5,
 };
@@ -639,6 +643,7 @@ fn batcher_error_propagation_and_batch_analyzer_default_dsp_paths() -> TestResul
     Ok(())
 }
 
+#[cfg(feature = "ffmpeg")]
 struct GroundTruthTrack {
     track_id: TrackId,
     audio_path: PathBuf,
@@ -646,6 +651,7 @@ struct GroundTruthTrack {
     ground_truth_bpm: f64,
 }
 
+#[cfg(feature = "ffmpeg")]
 fn collect_paths_read_only(
     dir: &Path,
     predicate: &impl Fn(&Path) -> bool,
@@ -668,6 +674,7 @@ fn collect_paths_read_only(
     Ok(())
 }
 
+#[cfg(feature = "ffmpeg")]
 fn discover_local_ground_truth_tracks(
     usbanlz_dir: &Path,
     music_dir: &Path,
@@ -767,6 +774,7 @@ fn discover_local_ground_truth_tracks(
     Ok(matched)
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn real_local_corpus_tracks_match_rekordbox_pqtz_ground_truth() -> TestResult {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {

@@ -237,9 +237,10 @@ fn v1_to_v2_upgrade_on_populated_db_is_lossless_and_idempotent() -> TestResult {
         let db = LibraryDb::open(&db_path)?;
         assert_eq!(db.schema_version()?, CURRENT_SCHEMA_VERSION);
         let migrations = db.applied_migrations()?;
-        assert_eq!(migrations.len(), 2);
+        assert_eq!(migrations.len(), 3);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[1].version, 2);
+        assert_eq!(migrations[2].version, 3);
 
         let track = db
             .get_track_by_path("/music/v1_classic.flac")?

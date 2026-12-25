@@ -6,6 +6,7 @@
 
 pub mod beat;
 pub mod cache;
+pub mod clap;
 pub mod key;
 pub mod loudness;
 pub mod mir;
@@ -33,6 +34,18 @@ pub use beat::{
 pub use cache::{
     AnlzCachePaths, LOCAL_ANLZ_VERSION, patch_anlz_cache_mir, read_anlz_cache_triplet,
     write_anlz_cache,
+};
+pub use clap::{
+    CLAP_AUDIO_MODEL_FILENAME, CLAP_EMBEDDING_DIMS, CLAP_FMAX_HZ, CLAP_FMIN_HZ, CLAP_HOP_LENGTH,
+    CLAP_MANIFEST_FILENAME, CLAP_MAX_TEXT_TOKENS, CLAP_MEL_FRAMES, CLAP_MODEL_ID, CLAP_N_FFT,
+    CLAP_N_MELS, CLAP_SAMPLE_RATE_HZ, CLAP_TEXT_IDLE_EVICT_SECS, CLAP_TEXT_MODEL_FILENAME,
+    CLAP_WINDOW_SAMPLES, ClapError, ClapInferenceBackend, ClapMelExtractor, ClapMelTensor,
+    ClapModelArtifact, ClapModelManifest, ClapPhraseWindow, ClapResult, MockClapBackend,
+    OnnxClapBackend, OnnxClapConfig, ROBERTA_BOS_TOKEN_ID, ROBERTA_EOS_TOKEN_ID,
+    ROBERTA_PAD_TOKEN_ID, ROBERTA_UNK_TOKEN_ID, RobertaBpeTokenizer, Stage2Embedder,
+    Stage2TrackEmbeddings, TokenizedText, VerifiedClapModelPaths, compute_file_sha256_hex,
+    encode_f16_le_slice, l2_normalize_512, repeatpad_window, select_clap_phrase_windows,
+    verify_model_file,
 };
 pub use key::{FrameTonalStats, KeyDetector, KeyEstimate, chroma_concentration, classify_chroma};
 pub use loudness::{
