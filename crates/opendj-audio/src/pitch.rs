@@ -73,8 +73,15 @@ impl PitchState {
     }
 
     /// Adjusts `fader_normalized` (widening [`PitchRange`] if necessary) so `original_bpm`
-    /// matches `target_bpm`.
+    /// matches `target_bpm`, clearing any active pitch bend.
     pub fn sync_to_bpm(&mut self, original_bpm: f64, target_bpm: f64) {
+        self.sync_to_bpm_preserve_bend(original_bpm, target_bpm);
+        self.bend_ratio = 0.0;
+    }
+
+    /// Adjusts `fader_normalized` (widening [`PitchRange`] if necessary) so `original_bpm`
+    /// matches `target_bpm`, preserving `bend_ratio` for micro-PLL phase tracking.
+    pub fn sync_to_bpm_preserve_bend(&mut self, original_bpm: f64, target_bpm: f64) {
         if !original_bpm.is_finite()
             || !target_bpm.is_finite()
             || original_bpm <= 0.0
@@ -83,7 +90,24 @@ impl PitchState {
             return;
         }
         let ratio = (target_bpm / original_bpm).clamp(0.0, 2.0);
-        let delta = ratio - 1.0;
+        self.set_tempo_ratio_preserve_bend(ratio);
+    }
+
+    /// Sets the deck tempo ratio directly (`[0.0, 2.0]`), widening [`PitchRange`] as needed and
+    /// clearing any momentary pitch bend. Used by `bpm_glide` automation (`[0.5, 2.0]`).
+    pub fn set_tempo_ratio(&mut self, ratio: f64) {
+        self.set_tempo_ratio_preserve_bend(ratio);
+        self.bend_ratio = 0.0;
+    }
+
+    /// Sets the base tempo ratio directly (`[0.0, 2.0]`), widening [`PitchRange`] as needed while
+    /// preserving `bend_ratio`.
+    pub fn set_tempo_ratio_preserve_bend(&mut self, ratio: f64) {
+        if !ratio.is_finite() {
+            return;
+        }
+        let clamped = ratio.clamp(0.0, 2.0);
+        let delta = clamped - 1.0;
         let abs_delta = delta.abs();
         if abs_delta > self.range.max_fraction() {
             self.range = if abs_delta <= PitchRange::PlusMinus10.max_fraction() {
@@ -95,7 +119,12 @@ impl PitchState {
             };
         }
         self.fader_normalized = (delta / self.range.max_fraction()).clamp(-1.0, 1.0);
-        self.bend_ratio = 0.0;
+    }
+
+    /// Returns the base tempo ratio from pitch fader and range (excluding momentary pitch bend).
+    #[must_use]
+    pub fn base_tempo_ratio(&self) -> f64 {
+        (1.0 + self.fader_normalized * self.range.max_fraction()).clamp(0.0, 2.0)
     }
 
     /// Returns the base musical tempo multiplier (`1.0` = original tempo, `1.10` = `+10%`, etc.)

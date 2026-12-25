@@ -16,6 +16,7 @@ cpal = { workspace = true, optional = true }
 opendj-core.workspace = true
 opendj-decode = { workspace = true, default-features = false }
 ringbuf.workspace = true
+rustfft.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -3,7 +3,7 @@
 //! This standalone integration test binary installs [`assert_no_alloc::AllocDisabler`] as the
 //! global allocator (with `default-features = false` so enforcement remains active in release
 //! builds as well as debug builds). Any heap allocation OR deallocation inside
-//! [`AudioRenderer::render_block`] immediately aborts the test process.
+//! [`AudioRenderer::render_block*`] immediately aborts the test process.
 
 use std::error::Error;
 use std::f32::consts::TAU;
@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use opendj_audio::{
-    AutoCueMode, CrossfaderCurve, DeckId, DeckTrackData, DeckTrackOptions, EngineCommand,
-    EngineConfig, PitchRange, QuantizePolicy, QuantizeResolution, create_engine,
+    AutoCueMode, AutomatableParam, CrossfaderCurve, DeckId, DeckTrackData, DeckTrackOptions,
+    EngineCommand, EngineConfig, EqBand, PitchRange, QuantizePolicy, QuantizeResolution, RampCurve,
+    RampDuration, ScheduledAction, TriggerWhen, UndoPlayheadMode, VOICE_DUCK_GROUP_ID,
+    create_engine,
 };
 use opendj_core::{
     BeatAnalysisMode, BeatEntry, BeatGrid, Cue, CueSlot, LoopFraction, LoudnessInfo, TrackId,
@@ -93,6 +95,7 @@ fn make_cue(slot: CueSlot, in_ms: u32, out_ms: Option<u32>, active_loop: bool) -
     }
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn rt_render_block_zero_alloc_across_all_dual_deck_operations() -> Result<(), Box<dyn Error>> {
     let sr = 44_100_u32;
@@ -101,8 +104,19 @@ fn rt_render_block_zero_alloc_across_all_dual_deck_operations() -> Result<(), Bo
         max_block_frames: 512,
         command_queue_capacity: 256,
         retire_queue_capacity: 64,
+        loopback_capacity_frames: 8_192,
+        aux_monitor_capacity_frames: 16_384,
     })?;
     let telemetry_reader = handle.telemetry_reader();
+    let mut loopback = handle
+        .take_loopback_reader()
+        .ok_or("expected loopback reader")?;
+    loopback.set_enabled(true);
+    let mut aux_writer = handle
+        .take_aux_monitor_writer()
+        .ok_or("expected aux monitor writer")?;
+    let aux_tone = vec![0.1_f32; 4_096];
+    let _ = aux_writer.push_mono(&aux_tone);
 
     let cues_a = vec![
         make_cue(CueSlot::Hot(0), 500, None, false),
@@ -123,41 +137,111 @@ fn rt_render_block_zero_alloc_across_all_dual_deck_operations() -> Result<(), Bo
     let mut big_buf = vec![0.0_f32; 1_024 * 2]; // > max_block_frames to exercise chunking
     let mut quad_buf = vec![0.0_f32; 256 * 4];
     let mut mono_buf = vec![0.0_f32; 256];
+    let mut loopback_buf = vec![0.0_f32; 512 * 2];
 
-    // 1. Dual-deck playback with Key Lock OFF + Active Loop edge-trigger & wrap.
+    // 1. Dual-deck playback with Key Lock OFF + Active Loop edge-trigger & wrap + V1/V2 telemetry.
     for block_idx in 0_u64..45 {
         assert_no_alloc(|| {
             renderer.render_block(&mut stereo_buf);
             let _snap = telemetry_reader.snapshot();
-            let _bin = telemetry_reader.binary_frame();
+            let _bin_v1 = telemetry_reader.binary_frame();
+            let _bin_v2 = telemetry_reader.binary_frame_v2();
         });
+        let _ = loopback.read_interleaved(&mut loopback_buf);
         if block_idx == 25 {
-            // Ensure Active Loop engaged during real-time render without allocations.
             assert!(handle.telemetry().deck_a.loop_active);
         }
     }
 
-    // 2. Exit loop, engage Key Lock ON, sweep pitch, EQ, crossfader, beat loops, hot cues, sync.
+    // 2. Phase Vocoder Key Lock ON, ZDF-SVF filter sweeps, phase sync, automation, bpm_glide,
+    //    named bookmarks, VOICE_DUCK_GROUP_ID, Take Over, undo, and FlushAuxMonitor.
     handle.exit_loop(DeckId::A)?;
     handle.set_key_lock(DeckId::A, true)?;
     handle.set_key_lock(DeckId::B, true)?;
     handle.set_pitch_range(DeckId::A, PitchRange::PlusMinus16)?;
     handle.set_pitch_normalized(DeckId::A, 0.75)?;
     handle.set_pitch_bend(DeckId::A, 0.03)?;
-    handle.sync_deck(DeckId::B, DeckId::A)?;
+    handle.sync_deck_phase(DeckId::B, DeckId::A, true, true)?;
     handle.set_deck_trim_db(DeckId::A, 2.0)?;
     handle.set_deck_auto_gain_enabled(DeckId::A, false)?;
     handle.set_deck_eq(DeckId::A, -12.0, 3.0, 6.0)?;
     handle.set_deck_eq_kill(DeckId::B, true, false, false)?;
+    handle.set_deck_filter_resonance(DeckId::A, 2.2)?;
+    handle.set_deck_filter(DeckId::A, -0.6)?;
     handle.set_deck_fader(DeckId::A, 0.85)?;
     handle.set_crossfader_curve(CrossfaderCurve::SharpScratch)?;
     handle.set_crossfader(0.35)?;
     handle.set_master_gain_db(2.5)?;
 
-    for _ in 0..20 {
+    handle.save_named_bookmark(0)?;
+    handle.begin_automation_group(1, true)?;
+    handle.schedule_ramp(
+        1,
+        AutomatableParam::DeckFilter(DeckId::A),
+        Some(-0.8),
+        0.8,
+        TriggerWhen::Immediate,
+        RampDuration::Millis(80.0),
+        RampCurve::SCurve,
+    )?;
+    handle.schedule_ramp(
+        1,
+        AutomatableParam::DeckPitchRatio(DeckId::A),
+        None,
+        1.08,
+        TriggerWhen::Immediate,
+        RampDuration::Beats {
+            clock_deck: DeckId::A,
+            beats: 2.0,
+        },
+        RampCurve::Linear,
+    )?;
+    handle.schedule_ramp(
+        1,
+        AutomatableParam::DeckEqLowDb(DeckId::B),
+        None,
+        0.0,
+        TriggerWhen::Immediate,
+        RampDuration::Millis(60.0),
+        RampCurve::ExponentialDb,
+    )?;
+    handle.schedule_action(
+        1,
+        ScheduledAction::HalveLoop { deck: DeckId::A },
+        TriggerWhen::NextBeat {
+            clock_deck: DeckId::A,
+        },
+    )?;
+    handle.schedule_ramp(
+        VOICE_DUCK_GROUP_ID,
+        AutomatableParam::MasterMonitorDuckDb,
+        None,
+        -15.0,
+        TriggerWhen::Immediate,
+        RampDuration::Millis(50.0),
+        RampCurve::SCurve,
+    )?;
+
+    for step in 0..20 {
+        if step == 5 {
+            // Manual Take Over on Deck A filter + aux flush while other ramps continue.
+            handle.set_deck_filter(DeckId::A, 0.25)?;
+            handle.flush_aux_monitor()?;
+        }
+        if step == 10 {
+            handle.cancel_automation_group(Some(1), true)?;
+        }
+        if step == 14 {
+            handle.undo_last_automation_group(UndoPlayheadMode::KeepRunningPlayhead)?;
+        }
+        if step == 17 {
+            handle.restore_named_bookmark(0, true, UndoPlayheadMode::RestoreExactFrames)?;
+        }
         assert_no_alloc(|| {
             renderer.render_block(&mut stereo_buf);
+            let _bin_v2 = telemetry_reader.binary_frame_v2();
         });
+        let _ = loopback.read_interleaved(&mut loopback_buf);
     }
 
     // 3. Hot cues, quantized triggers, beat loops, halve/double/reloop, beat jump, CDJ cue, reverse.
@@ -165,6 +249,7 @@ fn rt_render_block_zero_alloc_across_all_dual_deck_operations() -> Result<(), Bo
         DeckId::A,
         QuantizePolicy::simple(true, QuantizeResolution::Quarter),
     )?;
+    handle.set_deck_eq_band(DeckId::A, EqBand::Low, -6.0)?;
     handle.trigger_hot_cue(DeckId::A, 0)?;
     handle.set_hot_cue(DeckId::A, 2, None)?;
     handle.trigger_hot_cue(DeckId::A, 1)?; // Hot Loop
@@ -217,12 +302,10 @@ fn rt_track_hot_swap_and_unload_never_deallocate_on_audio_thread() -> Result<(),
         max_block_frames: 256,
         command_queue_capacity: 64,
         retire_queue_capacity: 16,
+        ..EngineConfig::default()
     })?;
     let mut out = vec![0.0_f32; 256 * 2];
 
-    // Load initial tracks and move our sole Arc references into the engine so the audio thread
-    // becomes the ONLY strong owner (`strong_count == 1`). If the audio thread ever dropped them
-    // directly, `AllocDisallowed` would abort immediately!
     let t1 = make_sine_track(sr, 44_100, 440.0, 12_000, Vec::new())?;
     let t2 = make_sine_track(sr, 44_100, 550.0, 12_400, Vec::new())?;
     let t3 = make_sine_track(sr, 44_100, 660.0, 12_800, Vec::new())?;

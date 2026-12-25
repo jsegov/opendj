@@ -1097,6 +1097,7 @@ fn edge_cases_engine_queue_and_retire_shelf() -> Result<(), Box<dyn Error>> {
         max_block_frames: 128,
         command_queue_capacity: 16,
         retire_queue_capacity: 8,
+        ..EngineConfig::default()
     })?;
     assert_eq!(handle.config().output_sample_rate_hz, 44_100);
     assert_eq!(renderer.output_sample_rate_hz(), 44_100);

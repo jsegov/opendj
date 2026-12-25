@@ -13,7 +13,7 @@
 //! - All routines operate strictly on borrowed `&[BeatEntry]` slices with **zero heap allocation**,
 //!   making them safe to call directly from the real-time audio callback.
 
-use opendj_core::{BeatEntry, LoopFraction};
+use opendj_core::{BeatAnalysisMode, BeatEntry, LoopFraction};
 use serde::{Deserialize, Serialize};
 
 /// Internal beatgrid quantize sample rate in Hz (`44,100` Hz, `44.1` samples/ms).
@@ -507,6 +507,90 @@ pub fn offset_frame_by_beats(
     target_u64.min(max_frame)
 }
 
+/// Zero-allocation beatgrid phase and bar-position readout at a fractional deck frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BeatPositionInfo {
+    /// Fractional position within the current beat in `[0.0, 1.0)`.
+    pub beat_phase: f32,
+    /// Zero-based beatgrid index (`None` if no beatgrid or before beat `0`).
+    pub beat_index: Option<u32>,
+    /// 1-based beat position within the bar (`1..=4`, or `0` if no beatgrid).
+    pub beat_in_bar: u8,
+    /// Beats per bar (`4` when beatgrid present, `0` if no beatgrid).
+    pub bar_beats: u8,
+    /// Continuous beat coordinate relative to `entries[0]` (`None` if no beatgrid).
+    pub beat_coord: Option<f64>,
+}
+
+/// Computes `(beat_phase, beat_index, beat_in_bar, bar_beats, beat_coord)` in `O(log N)` with
+/// strictly zero heap allocations.
+#[must_use]
+pub fn beat_position_at_frame(
+    frame: f64,
+    deck_sample_rate_hz: u32,
+    entries: &[BeatEntry],
+) -> BeatPositionInfo {
+    if entries.is_empty() || deck_sample_rate_hz == 0 || !frame.is_finite() {
+        return BeatPositionInfo::default();
+    }
+
+    let sr = f64::from(deck_sample_rate_hz);
+    let sample_44k1 = frame * (QUANTIZE_SAMPLE_RATE_HZ / sr);
+    let Some(beat_coord) = sample_44k1_to_beat_coord(entries, sample_44k1) else {
+        return BeatPositionInfo::default();
+    };
+
+    let floor_beat = beat_coord.floor();
+    let frac = (beat_coord - floor_beat).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let beat_phase = if frac >= 1.0 { 0.0 } else { frac as f32 };
+
+    let bar_beats = 4_u8;
+    let first_beat_zero = i64::from(entries[0].beat_num.saturating_sub(1)) % 4;
+
+    if floor_beat < 0.0 {
+        #[allow(clippy::cast_possible_truncation)]
+        let rel = floor_beat as i64;
+        let mod_beat = (first_beat_zero + rel).rem_euclid(4);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let beat_in_bar = (mod_beat as u8) + 1;
+        return BeatPositionInfo {
+            beat_phase,
+            beat_index: None,
+            beat_in_bar,
+            bar_beats,
+            beat_coord: Some(beat_coord),
+        };
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = floor_beat as usize;
+    let beat_index = u32::try_from(idx).ok();
+    let beat_in_bar = if idx < entries.len() {
+        let bn = entries[idx].beat_num;
+        #[allow(clippy::cast_possible_truncation)]
+        let b = ((bn.saturating_sub(1)) % 4 + 1) as u8;
+        b
+    } else {
+        let last_idx = entries.len() - 1;
+        let last_zero = i64::from(entries[last_idx].beat_num.saturating_sub(1)) % 4;
+        #[allow(clippy::cast_possible_wrap)]
+        let extra = (idx - last_idx) as i64;
+        let mod_beat = (last_zero + extra).rem_euclid(4);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let b = (mod_beat as u8) + 1;
+        b
+    };
+
+    BeatPositionInfo {
+        beat_phase,
+        beat_index,
+        beat_in_bar,
+        bar_beats,
+        beat_coord: Some(beat_coord),
+    }
+}
+
 /// Returns the instantaneous BPM (`bpm_x100`) at `frame` from the beatgrid, or `fallback_bpm_x100`.
 #[must_use]
 pub fn instantaneous_bpm_x100(
@@ -526,6 +610,95 @@ pub fn instantaneous_bpm_x100(
     let entry_idx = idx.saturating_sub(1).min(entries.len() - 1);
     let bpm = entries[entry_idx].bpm_x100;
     if bpm > 0 { bpm } else { fallback_bpm_x100 }
+}
+
+/// Returns full `f64` beatgrid tempo at `frame` (avoiding `u16` `bpm_x100` quantization drift
+/// during long phase-synced `bpm_glide` ramps).
+#[must_use]
+pub fn instantaneous_bpm_f64(
+    frame: f64,
+    deck_sample_rate_hz: u32,
+    entries: &[BeatEntry],
+    mode: BeatAnalysisMode,
+    fallback_bpm_x100: u16,
+) -> f64 {
+    let fallback = f64::from(fallback_bpm_x100) / 100.0;
+    if entries.is_empty() || deck_sample_rate_hz == 0 || !frame.is_finite() {
+        return fallback;
+    }
+
+    if entries.len() >= 2 {
+        match mode {
+            BeatAnalysisMode::Normal => {
+                let first_us = entries[0].timestamp_us();
+                let last_us = entries[entries.len() - 1].timestamp_us();
+                if last_us > first_us {
+                    #[allow(clippy::cast_precision_loss)]
+                    let avg_beat_us = ((last_us - first_us) as f64) / ((entries.len() - 1) as f64);
+                    if avg_beat_us > 1_000.0 {
+                        return 60_000_000.0 / avg_beat_us;
+                    }
+                }
+            }
+            BeatAnalysisMode::Dynamic => {
+                let sr = f64::from(deck_sample_rate_hz);
+                let sample_44k1 = frame * (QUANTIZE_SAMPLE_RATE_HZ / sr);
+                let right_idx = entries
+                    .partition_point(|e| beat_entry_to_44k1_sample(e) <= sample_44k1)
+                    .clamp(1, entries.len() - 1);
+                let left_idx = right_idx - 1;
+                let dt_us = entries[right_idx]
+                    .timestamp_us()
+                    .saturating_sub(entries[left_idx].timestamp_us());
+                if dt_us > 1_000 {
+                    #[allow(clippy::cast_precision_loss)]
+                    return 60_000_000.0 / (dt_us as f64);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frame_u64 = frame.max(0.0).floor() as u64;
+    let bpm_x100 =
+        instantaneous_bpm_x100(frame_u64, deck_sample_rate_hz, entries, fallback_bpm_x100);
+    f64::from(bpm_x100) / 100.0
+}
+
+/// Offsets a continuous `f64` deck frame position by `delta_beats` along the beatgrid (or
+/// constant `fallback_bpm_x100`), preserving sub-sample precision for phase-sync alignment.
+#[must_use]
+pub fn offset_frame_f64_by_beats(
+    start_frame: f64,
+    delta_beats: f64,
+    deck_sample_rate_hz: u32,
+    max_frame: f64,
+    entries: &[BeatEntry],
+    fallback_bpm_x100: u16,
+) -> f64 {
+    if deck_sample_rate_hz == 0 || !start_frame.is_finite() || !delta_beats.is_finite() {
+        return start_frame.clamp(0.0, max_frame.max(0.0));
+    }
+
+    let sr = f64::from(deck_sample_rate_hz);
+    if entries.is_empty() {
+        let bpm = if fallback_bpm_x100 > 0 {
+            f64::from(fallback_bpm_x100) / 100.0
+        } else {
+            120.0
+        };
+        let frames_per_beat = (60.0 / bpm) * sr;
+        return (start_frame + delta_beats * frames_per_beat).clamp(0.0, max_frame.max(0.0));
+    }
+
+    let start_44k1 = start_frame * (QUANTIZE_SAMPLE_RATE_HZ / sr);
+    let Some(start_beat) = sample_44k1_to_beat_coord(entries, start_44k1) else {
+        return start_frame.clamp(0.0, max_frame.max(0.0));
+    };
+    let Some(target_44k1) = beat_coord_to_sample_44k1(entries, start_beat + delta_beats) else {
+        return start_frame.clamp(0.0, max_frame.max(0.0));
+    };
+    (target_44k1 * (sr / QUANTIZE_SAMPLE_RATE_HZ)).clamp(0.0, max_frame.max(0.0))
 }
 
 #[cfg(test)]

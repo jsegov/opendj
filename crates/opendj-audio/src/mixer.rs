@@ -1,16 +1,16 @@
-//! 3-Band DJ Isolator/EQ (LR4 full-kill crossover), Trim + `AutoGain`, Crossfader curves,
-//! Master soft-clip safety limiter, and peak VU metering — 100% safe & zero-allocation.
+//! 3-Band DJ Isolator/EQ (LR4 full-kill crossover), Resonant Bipolar ZDF-SVF DJ Filter,
+//! Trim + `AutoGain`, Crossfader curves, Master gain + monitor ducking, soft-clip safety limiter,
+//! and peak VU metering — 100% safe & zero-allocation.
 //!
-//! Filter topology:
-//! - Uses 4th-order Linkwitz-Riley (LR4) crossovers at `284 Hz` (Low/Mid) and `4,649 Hz`
-//!   (Mid/High, matching rekordbox's `ThreeBandSeparate` crossovers) plus a phase-compensating
-//!   2nd-order all-pass on the Low band at `4,649 Hz`.
-//! - At unity `(0 dB, 0 dB, 0 dB)`, the three bands sum to an exact all-pass (`0.00 dB` ripple
-//!   across the entire audible spectrum).
-//! - Each band supports full kill (`-inf` / `gain == 0.0`) up to `+6 dB`.
+//! Channel strip signal flow (exact DJM topology):
+//! `Trim + AutoGain -> 3-Band LR4 Isolator -> BipolarDjFilter -> Channel Fader -> Post-Fader VU`.
+//!
+//! Master signal flow:
+//! `Crossfader Sum -> (Master Gain + Monitor Duck) -> Optional Aux Monitor Sum -> Soft-Clip Limiter -> Master VU`.
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2};
 
+use opendj_core::EqBand;
 use serde::{Deserialize, Serialize};
 
 /// Low/Mid isolator crossover frequency in Hz (matching rekordbox `ThreeBandSeparate`).
@@ -22,11 +22,46 @@ pub const ISOLATOR_HIGH_CROSSOVER_HZ: f32 = 4_649.0;
 /// Minimum dB threshold treated as full kill (`gain = 0.0`).
 pub const FULL_KILL_DB_THRESHOLD: f32 = -60.0;
 
+/// Finite perceptual dB floor mapped smoothly to exact linear `0.0` for EQ ramps.
+pub const EQ_RAMP_FLOOR_DB: f32 = -48.0;
+
 /// Maximum DJ EQ boost in dB (`+6.0 dB`).
 pub const MAX_EQ_BOOST_DB: f32 = 6.0;
 
+/// Default resonant DJ filter Q (`sqrt(2) ~= 1.4142`, ~+3 dB musical DJM bump).
+pub const DEFAULT_FILTER_RESONANCE_Q: f32 = SQRT_2;
+
+/// Minimum configurable DJ filter resonance Q.
+pub const MIN_FILTER_RESONANCE_Q: f32 = 0.5;
+
+/// Maximum configurable DJ filter resonance Q.
+pub const MAX_FILTER_RESONANCE_Q: f32 = 4.0;
+
+/// Denormal & NaN flush threshold for IIR/SVF filter state registers (`1e-20`).
+pub const DENORMAL_FLUSH: f32 = 1e-20;
+
+/// Deadband around `0.0` where [`BipolarDjFilter`] operates in true clickless bypass.
+const FILTER_BYPASS_DEADBAND: f32 = 0.002;
+
+/// Upper bound of the C1 raised-cosine dry/wet crossfade leaving bypass.
+const FILTER_BYPASS_CROSSFADE_END: f32 = 0.04;
+
+/// Pedestal constant `10^(-48 / 20)` for exact `-48 dB -> 0.0` perceptual EQ scaling.
+const EQ_FLOOR_LINEAR: f32 = 0.003_981_071_7;
+
 /// Soft-clip limiter knee threshold (transparent below `0.90`, smooth `tanh` ceiling at `1.0`).
 const LIMITER_THRESHOLD: f32 = 0.90;
+
+/// Flushes subnormals and non-finite values in filter integrators to exact `0.0`.
+#[inline]
+#[must_use]
+pub fn flush_denormal(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < DENORMAL_FLUSH {
+        0.0
+    } else {
+        x
+    }
+}
 
 /// Crossfader response curve presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -99,6 +134,31 @@ pub fn db_to_linear_with_kill(db: f32) -> f32 {
         0.0
     } else {
         10.0_f32.powf(db * 0.05)
+    }
+}
+
+/// Converts a perceptual DJ isolator EQ gain in dB to linear amplitude using a pedestal-corrected
+/// `-48 dB .. 0 dB` curve so `-48 dB` maps smoothly to exact `0.0` (kill) and `0 dB` to exact `1.0`.
+#[inline]
+#[must_use]
+pub fn perceptual_eq_db_to_linear(db: f32) -> f32 {
+    if !db.is_finite() || db <= EQ_RAMP_FLOOR_DB {
+        0.0
+    } else if db < 0.0 {
+        ((10.0_f32.powf(db * 0.05) - EQ_FLOOR_LINEAR) / (1.0 - EQ_FLOOR_LINEAR)).clamp(0.0, 1.0)
+    } else {
+        10.0_f32.powf(db.min(MAX_EQ_BOOST_DB) * 0.05)
+    }
+}
+
+#[inline]
+fn clamp_eq_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(FULL_KILL_DB_THRESHOLD, MAX_EQ_BOOST_DB)
+    } else if db.is_sign_negative() {
+        FULL_KILL_DB_THRESHOLD
+    } else {
+        0.0
     }
 }
 
@@ -208,12 +268,12 @@ impl StereoBiquad {
     #[inline]
     fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         let out_l = self.b0 * in_l + self.z1_l;
-        self.z1_l = self.b1 * in_l - self.a1 * out_l + self.z2_l;
-        self.z2_l = self.b2 * in_l - self.a2 * out_l;
+        self.z1_l = flush_denormal(self.b1 * in_l - self.a1 * out_l + self.z2_l);
+        self.z2_l = flush_denormal(self.b2 * in_l - self.a2 * out_l);
 
         let out_r = self.b0 * in_r + self.z1_r;
-        self.z1_r = self.b1 * in_r - self.a1 * out_r + self.z2_r;
-        self.z2_r = self.b2 * in_r - self.a2 * out_r;
+        self.z1_r = flush_denormal(self.b1 * in_r - self.a1 * out_r + self.z2_r);
+        self.z2_r = flush_denormal(self.b2 * in_r - self.a2 * out_r);
 
         (out_l, out_r)
     }
@@ -232,6 +292,9 @@ pub struct ThreeBandIsolator {
     lp_high_2: StereoBiquad,
     hp_high_1: StereoBiquad,
     hp_high_2: StereoBiquad,
+    target_low_db: f32,
+    target_mid_db: f32,
+    target_high_db: f32,
     target_low_gain: f32,
     target_mid_gain: f32,
     target_high_gain: f32,
@@ -263,6 +326,9 @@ impl ThreeBandIsolator {
             lp_high_2: StereoBiquad::butterworth_lpf(ISOLATOR_HIGH_CROSSOVER_HZ, sr),
             hp_high_1: StereoBiquad::butterworth_hpf(ISOLATOR_HIGH_CROSSOVER_HZ, sr),
             hp_high_2: StereoBiquad::butterworth_hpf(ISOLATOR_HIGH_CROSSOVER_HZ, sr),
+            target_low_db: 0.0,
+            target_mid_db: 0.0,
+            target_high_db: 0.0,
             target_low_gain: 1.0,
             target_mid_gain: 1.0,
             target_high_gain: 1.0,
@@ -289,11 +355,72 @@ impl ThreeBandIsolator {
         self.hp_high_2.reset();
     }
 
-    /// Sets Low/Mid/High EQ gains in dB (`<= -60 dB` or `-inf` = full kill; max `+6 dB`).
+    /// Sets Low/Mid/High EQ gains in perceptual dB (`<= -48 dB` = exact kill; max `+6 dB`).
     pub fn set_gains_db(&mut self, low_db: f32, mid_db: f32, high_db: f32) {
-        self.target_low_gain = db_to_linear_with_kill(low_db.min(MAX_EQ_BOOST_DB));
-        self.target_mid_gain = db_to_linear_with_kill(mid_db.min(MAX_EQ_BOOST_DB));
-        self.target_high_gain = db_to_linear_with_kill(high_db.min(MAX_EQ_BOOST_DB));
+        self.set_band_db(EqBand::Low, low_db);
+        self.set_band_db(EqBand::Mid, mid_db);
+        self.set_band_db(EqBand::High, high_db);
+    }
+
+    /// Sets a single isolator band's gain in perceptual dB (`<= -48 dB` = exact kill; max `+6 dB`).
+    pub fn set_band_db(&mut self, band: EqBand, db: f32) {
+        let clamped_db = clamp_eq_db(db);
+        let gain = perceptual_eq_db_to_linear(clamped_db);
+        match band {
+            EqBand::Low => {
+                self.target_low_db = clamped_db;
+                self.target_low_gain = gain;
+            }
+            EqBand::Mid => {
+                self.target_mid_db = clamped_db;
+                self.target_mid_gain = gain;
+            }
+            EqBand::High => {
+                self.target_high_db = clamped_db;
+                self.target_high_gain = gain;
+            }
+        }
+    }
+
+    /// Returns the stored `(low_db, mid_db, high_db)` target gains in dB.
+    #[must_use]
+    pub const fn gains_db(&self) -> (f32, f32, f32) {
+        (self.target_low_db, self.target_mid_db, self.target_high_db)
+    }
+
+    /// Returns the stored target gain in dB for `band`.
+    #[must_use]
+    pub const fn band_db(&self, band: EqBand) -> f32 {
+        match band {
+            EqBand::Low => self.target_low_db,
+            EqBand::Mid => self.target_mid_db,
+            EqBand::High => self.target_high_db,
+        }
+    }
+
+    /// Returns the per-band `(low_kill, mid_kill, high_kill)` switch states.
+    #[must_use]
+    pub const fn kills(&self) -> (bool, bool, bool) {
+        (self.low_kill, self.mid_kill, self.high_kill)
+    }
+
+    /// Returns whether `band`'s kill switch is currently active.
+    #[must_use]
+    pub const fn band_kill(&self, band: EqBand) -> bool {
+        match band {
+            EqBand::Low => self.low_kill,
+            EqBand::Mid => self.mid_kill,
+            EqBand::High => self.high_kill,
+        }
+    }
+
+    /// Sets a single band's kill switch without touching the other bands.
+    pub fn set_band_kill(&mut self, band: EqBand, kill: bool) {
+        match band {
+            EqBand::Low => self.low_kill = kill,
+            EqBand::Mid => self.mid_kill = kill,
+            EqBand::High => self.high_kill = kill,
+        }
     }
 
     /// Sets independent per-band kill switches.
@@ -373,7 +500,241 @@ impl ThreeBandIsolator {
     }
 }
 
-/// Per-deck mixer channel strip (Trim + `AutoGain`, 3-band EQ isolator, channel fader, peak VU).
+/// Zero-allocation stereo resonant bipolar DJ filter (Cytomic / Andrew Simper linear trapezoidal
+/// zero-delay-feedback State Variable Filter).
+///
+/// Knob mapping `position` in `[-1.0, +1.0]`:
+/// - `-1.0`: `40 Hz` resonant low-pass filter (`f_max * (40 / f_max)^u`, `u = -position`).
+/// - `0.0`: true clickless bypass (`|smooth_pos| <= 0.002`) with C1 raised-cosine crossfade across
+///   `(0.002, 0.04)`, 12 ms slew-rate limit, and clean integrator reset at exact zero wet gain.
+/// - `+1.0`: `16 kHz` resonant high-pass filter (`20 * (f_max / 20)^u`, `u = position`).
+#[derive(Debug, Clone, Copy)]
+pub struct BipolarDjFilter {
+    sample_rate_hz: f32,
+    target_position: f32,
+    smooth_position: f32,
+    resonance_q: f32,
+    smooth_coeff: f32,
+    max_slew_per_sample: f32,
+    last_coeff_pos: f32,
+    last_coeff_q: f32,
+    coeff_countdown: u8,
+    in_bypass: bool,
+    k: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    ic1eq_l: f32,
+    ic2eq_l: f32,
+    ic1eq_r: f32,
+    ic2eq_r: f32,
+}
+
+impl BipolarDjFilter {
+    /// Creates a bypassed resonant bipolar DJ filter configured for `sample_rate_hz` with
+    /// default resonance `Q = sqrt(2)`.
+    #[must_use]
+    pub fn new(sample_rate_hz: u32) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let sr = (sample_rate_hz.max(8_000)) as f32;
+        let smooth_coeff = 1.0 - (-1.0 / (0.004 * sr)).exp();
+        // ~12 ms full-throw slew limit, also bounded below deadband so instantaneous -1 -> +1
+        // jumps ALWAYS pass >= 2 samples inside [-0.002, +0.002] for clickless state reset.
+        let max_slew_per_sample = (1.0 / (0.012 * sr)).min(FILTER_BYPASS_DEADBAND * 0.9);
+
+        let mut filter = Self {
+            sample_rate_hz: sr,
+            target_position: 0.0,
+            smooth_position: 0.0,
+            resonance_q: DEFAULT_FILTER_RESONANCE_Q,
+            smooth_coeff,
+            max_slew_per_sample,
+            last_coeff_pos: f32::NAN,
+            last_coeff_q: f32::NAN,
+            coeff_countdown: 0,
+            in_bypass: true,
+            k: 1.0 / FRAC_1_SQRT_2,
+            a1: 0.0,
+            a2: 0.0,
+            a3: 0.0,
+            ic1eq_l: 0.0,
+            ic2eq_l: 0.0,
+            ic1eq_r: 0.0,
+            ic2eq_r: 0.0,
+        };
+        filter.update_coefficients(0.0);
+        filter
+    }
+
+    /// Resets filter integrator state registers to `0.0`.
+    pub fn reset(&mut self) {
+        self.ic1eq_l = 0.0;
+        self.ic2eq_l = 0.0;
+        self.ic1eq_r = 0.0;
+        self.ic2eq_r = 0.0;
+    }
+
+    /// Sets the bipolar filter knob position in `[-1.0, +1.0]` (`0.0` = bypass).
+    pub fn set_position(&mut self, position: f32) {
+        if position.is_finite() {
+            self.target_position = position.clamp(-1.0, 1.0);
+        }
+    }
+
+    /// Sets filter resonance `Q` clamped to `[0.5, 4.0]` (default `sqrt(2)`).
+    pub fn set_resonance_q(&mut self, q: f32) {
+        if q.is_finite() {
+            self.resonance_q = q.clamp(MIN_FILTER_RESONANCE_Q, MAX_FILTER_RESONANCE_Q);
+        }
+    }
+
+    /// Returns the target bipolar knob position in `[-1.0, +1.0]`.
+    #[must_use]
+    pub const fn position(&self) -> f32 {
+        self.target_position
+    }
+
+    /// Returns the currently smoothed knob position in `[-1.0, +1.0]`.
+    #[must_use]
+    pub const fn smooth_position(&self) -> f32 {
+        self.smooth_position
+    }
+
+    /// Returns the configured resonance `Q` (`[0.5, 4.0]`).
+    #[must_use]
+    pub const fn resonance_q(&self) -> f32 {
+        self.resonance_q
+    }
+
+    /// Returns `resonance_q` encoded as `round(Q * 100)` (`u16`) for V2 binary telemetry.
+    #[must_use]
+    pub fn resonance_q_x100(&self) -> u16 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (self.resonance_q * 100.0).round().clamp(0.0, 65_535.0) as u16
+        }
+    }
+
+    /// Immediately snaps smoothed position to `target_position` and recomputes coefficients
+    /// (useful in unit tests and clean snapshot restores).
+    pub fn snap(&mut self) {
+        self.smooth_position = self.target_position;
+        if self.smooth_position.abs() <= FILTER_BYPASS_DEADBAND {
+            self.reset();
+            self.in_bypass = true;
+        } else {
+            self.in_bypass = false;
+            self.update_coefficients(self.smooth_position);
+        }
+        self.coeff_countdown = 0;
+    }
+
+    /// Computes the cutoff frequency in Hz for a bipolar knob `position` in `[-1.0, +1.0]`.
+    #[must_use]
+    pub fn cutoff_hz_for_position(&self, position: f32) -> f32 {
+        let pos = if position.is_finite() {
+            position.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let nyq_cap = 0.45 * self.sample_rate_hz;
+        if pos < 0.0 {
+            let u = -pos;
+            let f_max = 20_000.0_f32.min(nyq_cap);
+            (f_max * (40.0 / f_max).powf(u)).clamp(10.0, nyq_cap)
+        } else if pos > 0.0 {
+            let u = pos;
+            let f_max = 16_000.0_f32.min(nyq_cap);
+            (20.0 * (f_max / 20.0).powf(u)).clamp(10.0, nyq_cap)
+        } else {
+            20_000.0_f32.min(nyq_cap)
+        }
+    }
+
+    #[inline]
+    fn update_coefficients(&mut self, pos: f32) {
+        let fc = self.cutoff_hz_for_position(pos);
+        // Smoothly taper effective Q from Butterworth (1/sqrt(2)) at bypass up to resonance_q by |pos| = 0.10.
+        let q_t = (pos.abs() / 0.10).clamp(0.0, 1.0);
+        let eff_q = FRAC_1_SQRT_2 + q_t * (self.resonance_q - FRAC_1_SQRT_2);
+        let k = 1.0 / eff_q.max(MIN_FILTER_RESONANCE_Q);
+        let g = (PI * fc / self.sample_rate_hz).tan();
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        self.k = k;
+        self.a1 = a1;
+        self.a2 = a2;
+        self.a3 = a3;
+        self.last_coeff_pos = pos;
+        self.last_coeff_q = self.resonance_q;
+    }
+
+    /// Processes a single stereo sample through the slew-limited, clickless-bypass ZDF-SVF.
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let desired = self.smooth_position
+            + self.smooth_coeff * (self.target_position - self.smooth_position);
+        let delta = (desired - self.smooth_position)
+            .clamp(-self.max_slew_per_sample, self.max_slew_per_sample);
+        self.smooth_position += delta;
+
+        let abs_pos = self.smooth_position.abs();
+        if abs_pos <= FILTER_BYPASS_DEADBAND {
+            if !self.in_bypass {
+                self.reset();
+                self.in_bypass = true;
+            }
+            return (in_l, in_r);
+        }
+
+        let exiting_bypass = self.in_bypass;
+        if exiting_bypass {
+            self.in_bypass = false;
+            self.update_coefficients(self.smooth_position);
+            self.coeff_countdown = 7;
+        } else if self.coeff_countdown == 0 {
+            if (self.smooth_position - self.last_coeff_pos).abs() > 1e-5
+                || (self.resonance_q - self.last_coeff_q).abs() > 1e-5
+            {
+                self.update_coefficients(self.smooth_position);
+                self.coeff_countdown = 7;
+            }
+        } else {
+            self.coeff_countdown -= 1;
+        }
+
+        let v3_l = in_l - self.ic2eq_l;
+        let v1_l = self.a1 * self.ic1eq_l + self.a2 * v3_l;
+        let v2_l = self.ic2eq_l + self.a2 * self.ic1eq_l + self.a3 * v3_l;
+        self.ic1eq_l = flush_denormal(2.0 * v1_l - self.ic1eq_l);
+        self.ic2eq_l = flush_denormal(2.0 * v2_l - self.ic2eq_l);
+
+        let v3_r = in_r - self.ic2eq_r;
+        let v1_r = self.a1 * self.ic1eq_r + self.a2 * v3_r;
+        let v2_r = self.ic2eq_r + self.a2 * self.ic1eq_r + self.a3 * v3_r;
+        self.ic1eq_r = flush_denormal(2.0 * v1_r - self.ic1eq_r);
+        self.ic2eq_r = flush_denormal(2.0 * v2_r - self.ic2eq_r);
+
+        let (filt_l, filt_r) = if self.smooth_position < 0.0 {
+            (v2_l, v2_r)
+        } else {
+            (in_l - self.k * v1_l - v2_l, in_r - self.k * v1_r - v2_r)
+        };
+
+        if abs_pos < FILTER_BYPASS_CROSSFADE_END {
+            let t = (abs_pos - FILTER_BYPASS_DEADBAND)
+                / (FILTER_BYPASS_CROSSFADE_END - FILTER_BYPASS_DEADBAND);
+            let wet = 0.5 * (1.0 - (PI * t).cos());
+            let dry = 1.0 - wet;
+            (in_l * dry + filt_l * wet, in_r * dry + filt_r * wet)
+        } else {
+            (filt_l, filt_r)
+        }
+    }
+}
+
+/// Per-deck mixer channel strip (`Trim + AutoGain -> LR4 Isolator -> BipolarDjFilter -> Fader -> VU`).
 #[derive(Debug, Clone, Copy)]
 pub struct DeckChannelStrip {
     /// Trim gain in dB (`-24.0..=+12.0`).
@@ -386,6 +747,8 @@ pub struct DeckChannelStrip {
     pub fader: f32,
     /// 3-band DJ Isolator/EQ.
     pub isolator: ThreeBandIsolator,
+    /// Post-EQ, pre-fader resonant bipolar ZDF-SVF DJ filter.
+    pub filter: BipolarDjFilter,
     smooth_input_gain: f32,
     smooth_fader: f32,
     smooth_coeff: f32,
@@ -410,6 +773,7 @@ impl DeckChannelStrip {
             auto_gain_enabled: true,
             fader: 1.0,
             isolator: ThreeBandIsolator::new(sample_rate_hz),
+            filter: BipolarDjFilter::new(sample_rate_hz),
             smooth_input_gain: 1.0,
             smooth_fader: 1.0,
             smooth_coeff,
@@ -422,6 +786,7 @@ impl DeckChannelStrip {
     /// Resets filter states and VU meters.
     pub fn reset_dsp(&mut self) {
         self.isolator.reset();
+        self.filter.reset();
         self.vu_left = 0.0;
         self.vu_right = 0.0;
     }
@@ -459,7 +824,7 @@ impl DeckChannelStrip {
         db_to_linear(total_db)
     }
 
-    /// Processes a stereo deck sample through Trim/AutoGain, 3-band EQ, channel fader, and peak VU.
+    /// Processes a stereo deck sample through `Trim + AutoGain -> LR4 Isolator -> BipolarDjFilter -> Fader -> VU`.
     #[inline]
     pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         let target_in = self.target_input_gain();
@@ -470,8 +835,9 @@ impl DeckChannelStrip {
         let trimmed_r = in_r * self.smooth_input_gain;
 
         let (eq_l, eq_r) = self.isolator.process_stereo(trimmed_l, trimmed_r);
-        let out_l = eq_l * self.smooth_fader;
-        let out_r = eq_r * self.smooth_fader;
+        let (filt_l, filt_r) = self.filter.process_stereo(eq_l, eq_r);
+        let out_l = filt_l * self.smooth_fader;
+        let out_r = filt_r * self.smooth_fader;
 
         self.vu_left = (self.vu_left * self.vu_decay).max(out_l.abs());
         self.vu_right = (self.vu_right * self.vu_decay).max(out_r.abs());
@@ -486,8 +852,8 @@ impl DeckChannelStrip {
     }
 }
 
-/// Master DJ mixer combining Deck A and Deck B via crossfader, master gain, soft-clip limiter,
-/// and master peak VU metering.
+/// Master DJ mixer combining Deck A and Deck B via crossfader, master gain + monitor ducking,
+/// optional aux monitor sum (pre-limiter), soft-clip limiter, and master peak VU metering.
 #[derive(Debug, Clone, Copy)]
 pub struct MasterMixer {
     /// Crossfader position in `[-1.0, 1.0]`.
@@ -496,6 +862,8 @@ pub struct MasterMixer {
     pub crossfader_curve: CrossfaderCurve,
     /// Master output gain in dB (`-inf..=+6.0`).
     pub master_gain_db: f32,
+    /// Monitor ducking attenuation in dB (`[-60.0, 0.0]`, applied pre-limiter & pre-loopback).
+    pub master_monitor_duck_db: f32,
     smooth_xf_a: f32,
     smooth_xf_b: f32,
     smooth_master_gain: f32,
@@ -519,6 +887,7 @@ impl MasterMixer {
             crossfader: 0.0,
             crossfader_curve: CrossfaderCurve::EqualPower,
             master_gain_db: 0.0,
+            master_monitor_duck_db: 0.0,
             smooth_xf_a: xf_a,
             smooth_xf_b: xf_b,
             smooth_master_gain: 1.0,
@@ -539,25 +908,51 @@ impl MasterMixer {
     /// Sets master gain in dB (capped at `+6.0 dB`; `<= -60 dB` mutes).
     pub fn set_master_gain_db(&mut self, db: f32) {
         if db.is_finite() {
-            self.master_gain_db = db.min(MAX_EQ_BOOST_DB);
+            self.master_gain_db = db.clamp(FULL_KILL_DB_THRESHOLD, MAX_EQ_BOOST_DB);
         } else if db.is_sign_negative() {
-            self.master_gain_db = f32::NEG_INFINITY;
+            self.master_gain_db = FULL_KILL_DB_THRESHOLD;
         }
     }
 
-    /// Sums stereo samples from Deck A and Deck B through the smoothed crossfader, master gain,
-    /// soft-clip safety limiter, and master peak VU meters.
+    /// Sets monitor ducking attenuation in dB (clamped to `[-60.0, 0.0]`, applied pre-limiter and
+    /// pre-loopback).
+    pub fn set_master_monitor_duck_db(&mut self, db: f32) {
+        if db.is_finite() {
+            self.master_monitor_duck_db = db.clamp(FULL_KILL_DB_THRESHOLD, 0.0);
+        } else if db.is_sign_negative() {
+            self.master_monitor_duck_db = FULL_KILL_DB_THRESHOLD;
+        }
+    }
+
+    /// Sums stereo samples from Deck A and Deck B through the smoothed crossfader, master gain +
+    /// monitor duck, soft-clip safety limiter, and master peak VU meters.
     #[inline]
     pub fn mix_stereo(&mut self, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+        self.mix_stereo_with_aux(a, b, 0.0)
+    }
+
+    /// Sums stereo samples from Deck A and Deck B through the smoothed crossfader and master gain
+    /// plus monitor duck, then mixes `aux_mono` post-duck / pre-limiter so spoken monitor replies
+    /// are never ducked by PTT, get soft-limited cleanly, and feed into any post-limiter loopback tap.
+    #[inline]
+    pub fn mix_stereo_with_aux(
+        &mut self,
+        a: (f32, f32),
+        b: (f32, f32),
+        aux_mono: f32,
+    ) -> (f32, f32) {
         let (target_a, target_b) = self.crossfader_curve.evaluate(self.crossfader);
-        let target_master = db_to_linear_with_kill(self.master_gain_db);
+        let target_master = db_to_linear_with_kill(self.master_gain_db)
+            * db_to_linear_with_kill(self.master_monitor_duck_db);
 
         self.smooth_xf_a += self.smooth_coeff * (target_a - self.smooth_xf_a);
         self.smooth_xf_b += self.smooth_coeff * (target_b - self.smooth_xf_b);
         self.smooth_master_gain += self.smooth_coeff * (target_master - self.smooth_master_gain);
 
-        let sum_l = (a.0 * self.smooth_xf_a + b.0 * self.smooth_xf_b) * self.smooth_master_gain;
-        let sum_r = (a.1 * self.smooth_xf_a + b.1 * self.smooth_xf_b) * self.smooth_master_gain;
+        let sum_l =
+            (a.0 * self.smooth_xf_a + b.0 * self.smooth_xf_b) * self.smooth_master_gain + aux_mono;
+        let sum_r =
+            (a.1 * self.smooth_xf_a + b.1 * self.smooth_xf_b) * self.smooth_master_gain + aux_mono;
 
         let lim_l = soft_clip_limit(sum_l);
         let lim_r = soft_clip_limit(sum_r);
