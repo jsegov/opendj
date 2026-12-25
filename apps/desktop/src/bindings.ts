@@ -297,6 +297,20 @@ async deckSync(deck: DeckIdDto) : Promise<Result<null, string>> {
 }
 },
 /**
+ * Aligns `deck`'s BPM, beat phase, and Bar-1 downbeat lock to the opposite deck.
+ * 
+ * # Errors
+ * Returns an error string if the audio command queue is full.
+ */
+async deckSyncPhase(deck: DeckIdDto) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("deck_sync_phase", { deck }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Performs a Beat Jump by signed `beats` on `deck`.
  * 
  * # Errors
@@ -395,7 +409,7 @@ async deckSetQuantize(deck: DeckIdDto, enabled: boolean, resolution: QuantizeRes
 }
 },
 /**
- * Sets per-deck 3-band Isolator EQ gains in dB (`<= -60.0` = full kill, `0.0` = flat, `+6.0` max).
+ * Sets per-deck 3-band Isolator EQ gains in dB (`<= -48.0` = full kill, `0.0` = flat, `+6.0` max).
  * 
  * # Errors
  * Returns an error string if any gain is `NaN` or the command queue is full.
@@ -403,6 +417,21 @@ async deckSetQuantize(deck: DeckIdDto, enabled: boolean, resolution: QuantizeRes
 async mixerSetEq(deck: DeckIdDto, low: number, mid: number, high: number) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("mixer_set_eq", { deck, low, mid, high }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sets per-deck resonant bipolar ZDF-SVF DJ filter (`-1.0` = 40 Hz LPF, `0.0` = bypass, `+1.0` =
+ * 16 kHz HPF), preempting any active automated filter ramp on `deck`.
+ * 
+ * # Errors
+ * Returns an error string if `value` is non-finite or the command queue is full.
+ */
+async mixerSetFilter(deck: DeckIdDto, value: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("mixer_set_filter", { deck, value }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -465,7 +494,8 @@ async getTelemetrySnapshot() : Promise<Result<TelemetrySnapshotDto, string>> {
 }
 },
 /**
- * Subscribes to the ~120 fps wait-free `152`-byte binary playhead/telemetry stream (`ArrayBuffer`).
+ * Subscribes to the ~120 fps wait-free `280`-byte `ODJT` V2 binary playhead/telemetry stream
+ * (`ArrayBuffer`) and emits [`crate::dto::AuditionStateEvent`] whenever automation state changes.
  * 
  * Any previously active subscription is cleanly replaced so hot reloads never leak threads.
  * 
@@ -525,6 +555,185 @@ async updateBeatGrid(trackId: number, op: BeatGridEditOp) : Promise<Result<BeatG
 }
 },
 /**
+ * Returns Phase-1 MIR acoustic features, 0-indexed musical phrases, and run-length compressed
+ * `PVDI` vocal spans (`< 4 KB`) for `track_id`.
+ * 
+ * # Errors
+ * Returns an error string if `track_id` does not exist or database access fails.
+ */
+async getTrackMir(trackId: number) : Promise<Result<TrackMirDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_track_mir", { trackId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Anchors Bar 1 (downbeat) at `(time_ms, time_us)` with zero audio re-decode, re-segments
+ * phrases, persists atomically, patches local `.DAT`/`.EXT` ANLZ files, and live-updates any
+ * deck currently playing `track_id`.
+ * 
+ * # Errors
+ * Returns an error string if `time_us > 999`, the track or beatgrid is missing, or re-anchoring
+ * fails.
+ */
+async setTrackBarOne(trackId: number, timeMs: number, timeUs: number) : Promise<Result<BarOneReanchorResultDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_track_bar_one", { trackId, timeMs, timeUs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Computes dual-mode Key Lock ON/OFF compatibility, default transition recipes, sample-accurate
+ * automation curves, and `<5 ms` transition lint diagnostics for `(track_a_id, track_b_id)`.
+ * 
+ * # Errors
+ * Returns an error string if tracks or style profile are missing or inputs are invalid.
+ */
+async computeTransitionPreview(req: TransitionPreviewRequestDto) : Promise<Result<TransitionPreviewDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("compute_transition_preview", { req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stages an Audition Blend sandbox on Deck A and Deck B, bookmarking pre-audition state in RT
+ * Bookmark slot `0` on first entry.
+ * 
+ * # Errors
+ * Returns an error string if loading tracks or staging audio commands fails.
+ */
+async stageAuditionBlend(req: StageAuditionRequestDto) : Promise<Result<AuditionSessionDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("stage_audition_blend", { req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Arms and plays the currently staged Audition Blend on the lock-free RT audio engine.
+ * 
+ * # Errors
+ * Returns an error string if no blend is staged or command dispatch fails.
+ */
+async playAuditionBlend() : Promise<Result<AuditionSessionDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("play_audition_blend") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Cancels active audition automation, resets staging state, seeks back to `pre_roll_bars`, and
+ * replays the blend immediately.
+ * 
+ * # Errors
+ * Returns an error string if no audition session is active or audio commands fail.
+ */
+async rewindAuditionBlend(preRollBars: number | null) : Promise<Result<AuditionSessionDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rewind_audition_blend", { preRollBars }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Re-lints (`<5 ms`), recompiles curves, and re-stages the active Audition Blend with a new
+ * `recipe` without losing pre-audition Bookmark slot `0`.
+ * 
+ * # Errors
+ * Returns an error string if no audition session is active or `recipe` is invalid.
+ */
+async updateAuditionRecipe(recipe: TransitionRecipeDto) : Promise<Result<AuditionSessionDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_audition_recipe", { recipe }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Exits the Audition Blend sandbox, optionally restoring pre-audition Deck A/B tracks (zero
+ * re-decode) and RT Bookmark slot `0`.
+ * 
+ * # Errors
+ * Returns an error string if audio command dispatch or deck restore fails.
+ */
+async exitAuditionBlend(restoreDecks: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("exit_audition_blend", { restoreDecks }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Previews hardware cue baking (`1 Active Loop / 10 Memory / 8 Hot A–H` on CDJs) with explicit
+ * conflict detection before modifying `opendj.db`.
+ * 
+ * # Errors
+ * Returns an error string if target tracks or recipe are invalid.
+ */
+async previewBakeCues(req: BakeCuesRequestDto) : Promise<Result<BakeCuesPreviewDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_bake_cues", { req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Commits approved hardware cue bake resolutions transactionally to `opendj.db` and hot-swaps
+ * any live decks carrying updated tracks.
+ * 
+ * # Errors
+ * Returns an error string if `preview_id` is invalid or any resolution violates hardware caps.
+ */
+async confirmBakeCues(req: ConfirmBakeCuesRequestDto) : Promise<Result<BakeCuesResultDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("confirm_bake_cues", { req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Immediately cancels active and armed automation (`Esc`) while preserving monitor ducking.
+ * 
+ * # Errors
+ * Returns an error string if sending the RT cancel command fails.
+ */
+async abortAutomation(groupId: number | null) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("abort_automation", { groupId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Undoes the most recent automation group (`Cmd+Z`) via `opendj-audio`'s 32-slot RT undo ring.
+ * 
+ * # Errors
+ * Returns an error string if sending the RT undo command fails.
+ */
+async undoLastAutomation() : Promise<Result<UndoAutomationResultDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("undo_last_automation") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Scans mounted external volumes (`/Volumes/*` on macOS) with `statvfs` capacity/free space
  * and existing `export.pdb` / `opendsync.manifest` indicators.
  * 
@@ -575,9 +784,11 @@ async runUsbExport(request: ExportRequestDto, onProgress: TAURI_CHANNEL<ExportPr
 
 
 export const events = __makeEvents__<{
-analysisProgressEvent: AnalysisProgressEvent
+analysisProgressEvent: AnalysisProgressEvent,
+auditionStateEvent: AuditionStateEvent
 }>({
-analysisProgressEvent: "analysis-progress-event"
+analysisProgressEvent: "analysis-progress-event",
+auditionStateEvent: "audition-state-event"
 })
 
 /** user-defined constants **/
@@ -618,6 +829,395 @@ current_file: string | null;
  * Optional diagnostic message on completion/failure.
  */
 message: string | null }
+/**
+ * Snapshot of the active Audition Blend sandbox session returned by `stage_audition_blend`,
+ * `play_audition_blend`, `rewind_audition_blend`, and `update_audition_recipe`.
+ */
+export type AuditionSessionDto = { 
+/**
+ * Unique audition session UUID string.
+ */
+session_id: string; 
+/**
+ * Active automation group ID (`0` while staged, `>= 1` while playing).
+ */
+automation_group_id: number; 
+/**
+ * Current session lifecycle status.
+ */
+status: AuditionStatusDto; 
+/**
+ * Outgoing Track A row ID (`tracks.id`).
+ */
+track_a_id: number; 
+/**
+ * Incoming Track B row ID (`tracks.id`).
+ */
+track_b_id: number; 
+/**
+ * Configured pre-roll length in 4/4 bars.
+ */
+pre_roll_bars: number; 
+/**
+ * Active style profile identifier.
+ */
+style_profile_id: string; 
+/**
+ * Deck A staged pre-roll PCM frame.
+ */
+deck_a_pre_roll_frame: number; 
+/**
+ * Deck A exact mix-out trigger PCM frame.
+ */
+deck_a_mix_out_frame: number; 
+/**
+ * Deck B exact mix-in cue PCM frame.
+ */
+deck_b_mix_in_frame: number; 
+/**
+ * Active transition recipe.
+ */
+recipe: TransitionRecipeDto; 
+/**
+ * Key Lock ON compatibility summary.
+ */
+compat_key_lock_on: ModeCompatDto; 
+/**
+ * Key Lock OFF compatibility summary.
+ */
+compat_key_lock_off: ModeCompatDto; 
+/**
+ * Resolved sample-accurate automation curves for Deck A.
+ */
+curves_a: AutomationCurveSegmentDto[]; 
+/**
+ * Resolved sample-accurate automation curves for Deck B.
+ */
+curves_b: AutomationCurveSegmentDto[]; 
+/**
+ * Lint diagnostics for the active recipe.
+ */
+diagnostics: TransitionLintDto[]; 
+/**
+ * `true` when pre-audition deck/mixer state is bookmarked (slot `0`) for `[Exit & Restore]`.
+ */
+can_restore_previous: boolean }
+/**
+ * Typed event emitted when real-time audition automation state changes (manual slider Take Over,
+ * natural end-of-blend completion, `Esc` abort, or `Cmd+Z` undo).
+ */
+export type AuditionStateEvent = 
+/**
+ * User manually moved a mixer/transport control, preempting only that parameter's ramp.
+ */
+{ kind: "param_taken_over"; automation_group_id: number; deck: DeckIdDto; param: DeckAutomationParamDto } | 
+/**
+ * Active audition automation group finished cleanly on the real-time audio thread.
+ */
+{ kind: "blend_completed"; session_id: string; automation_group_id: number } | 
+/**
+ * Active automation group was aborted via `Esc` / `abort_automation`.
+ */
+{ kind: "automation_aborted"; automation_group_id: number } | 
+/**
+ * Most recent automation group was rolled back via `Cmd+Z` / `undo_last_automation`.
+ */
+{ kind: "automation_undone"; remaining_depth: number; label: string | null }
+/**
+ * Lifecycle status of the active Audition Blend sandbox session.
+ */
+export type AuditionStatusDto = 
+/**
+ * Staged at pre-roll and ready to fire.
+ */
+"staged" | 
+/**
+ * Actively playing and executing quantized automation.
+ */
+"playing" | 
+/**
+ * Automation group completed naturally.
+ */
+"completed" | 
+/**
+ * Automation group was aborted (`Esc`).
+ */
+"aborted"
+/**
+ * Sample-accurate automation curve segment plotted by WebGL2 overlays (`WaveformRenderer`).
+ * 
+ * `start_frame` and `end_frame` are resolved on the Rust control thread identically to the RT
+ * `AtDeckFrame` commands so WebGL2 curves and live DSP ramps align with zero drift.
+ */
+export type AutomationCurveSegmentDto = { 
+/**
+ * Owning automation group ID (`0` in preview / staged mode, `>= 1` while playing).
+ */
+group_id: number; 
+/**
+ * Target deck (`A` or `B`).
+ */
+deck: DeckIdDto; 
+/**
+ * Target parameter.
+ */
+param: DeckAutomationParamDto; 
+/**
+ * Exact zero-based PCM start frame on `deck`.
+ */
+start_frame: number; 
+/**
+ * Exact zero-based PCM end frame on `deck`.
+ */
+end_frame: number; 
+/**
+ * Start timestamp in milliseconds on `deck`.
+ */
+start_ms: number; 
+/**
+ * End timestamp in milliseconds on `deck`.
+ */
+end_ms: number; 
+/**
+ * Starting parameter value.
+ */
+start_value: number; 
+/**
+ * Ending parameter value.
+ */
+end_value: number; 
+/**
+ * Whether the isolator kill flag is active at `start_frame`.
+ */
+kill_start: boolean; 
+/**
+ * Whether the isolator kill flag is active at `end_frame`.
+ */
+kill_end: boolean; 
+/**
+ * Interpolation curve shape.
+ */
+curve: RampCurveDto; 
+/**
+ * Current visual rendering state (`planned`, `ghost_pending`, `active`, ...).
+ */
+visual_state: CurveVisualStateDto; 
+/**
+ * Optional concise HUD milestone pill (e.g. `"LOW SWAP"`, `"MID SCOOP"`, `"HPF WASHOUT"`).
+ */
+milestone_label: string | null }
+/**
+ * Complete cue bake diff preview returned by `preview_bake_cues`.
+ */
+export type BakeCuesPreviewDto = { 
+/**
+ * Preview session token passed back to `confirm_bake_cues`.
+ */
+preview_id: string; 
+/**
+ * Hardware profile enforced (`cdj3000`, `cdj2000_nxs2`, `rekordbox_desktop`).
+ */
+hardware_profile: HardwareTargetProfileDto; 
+/**
+ * Per-track bake plans.
+ */
+tracks: TrackCueBakePlanDto[]; 
+/**
+ * Count of conflict-free (`ready`) items.
+ */
+total_adding: number; 
+/**
+ * Count of conflicting items requiring confirmation/resolution.
+ */
+total_conflicts: number; 
+/**
+ * Count of items exceeding hardware slot caps or CDJ pad range.
+ */
+total_over_cap: number }
+/**
+ * Request payload for `preview_bake_cues`.
+ */
+export type BakeCuesRequestDto = { 
+/**
+ * Transition source whose cues should be proposed and checked against hardware caps.
+ */
+target: BakeCuesTargetDto; 
+/**
+ * Pioneer DJ / rekordbox hardware profile (`cdj3000`, `cdj2000_nxs2`, `rekordbox_desktop`).
+ */
+hardware_profile: HardwareTargetProfileDto }
+/**
+ * Summary returned after `confirm_bake_cues` commits approved cues to `opendj.db` and live decks.
+ */
+export type BakeCuesResultDto = { 
+/**
+ * Total cues written (applied + replaced + relocated + downgraded).
+ */
+cues_written: number; 
+/**
+ * Existing cues replaced via `replace_existing`.
+ */
+cues_replaced: number; 
+/**
+ * Hot cues relocated via `relocate_to_next_free_slot`.
+ */
+cues_relocated: number; 
+/**
+ * Active Loops downgraded to standard Memory Loops via `downgrade_to_memory_loop`.
+ */
+cues_downgraded: number; 
+/**
+ * Proposed cues skipped via `skip`.
+ */
+cues_skipped: number; 
+/**
+ * Track row IDs updated in `opendj.db` and hot-swapped onto live decks.
+ */
+updated_track_ids: number[] }
+/**
+ * Target transition source for `preview_bake_cues`.
+ */
+export type BakeCuesTargetDto = 
+/**
+ * Bake cues from the currently active Audition Blend session.
+ */
+{ kind: "audition_current" } | 
+/**
+ * Bake cues from an explicit track pair and transition recipe.
+ */
+{ kind: "transition_pair"; track_a_id: number; track_b_id: number; recipe: TransitionRecipeDto }
+/**
+ * User resolution decision for one proposed cue item inside [`TrackBakeResolutionDto`].
+ */
+export type BakeItemDecisionDto = { 
+/**
+ * Proposed cue item UUID matching [`ProposedCueBakeItemDto::item_id`].
+ */
+item_id: string; 
+/**
+ * Selected resolution action.
+ */
+resolution: BakeResolutionDto }
+/**
+ * Conflict detection verdict for one proposed hardware cue.
+ */
+export type BakeItemStatusDto = 
+/**
+ * Safe to bake without overwriting existing cues or exceeding caps.
+ */
+{ kind: "ready" } | 
+/**
+ * Track already has an Active Loop (`max = 1`).
+ */
+{ kind: "active_loop_collision"; existing_in_time_ms: number; existing_comment: string } | 
+/**
+ * Target Hot Cue pad is already occupied.
+ */
+{ kind: "hot_cue_slot_overwrite"; slot_index: number; existing_in_time_ms: number; existing_comment: string } | 
+/**
+ * Track already has a Memory Cue within `±5 ms`.
+ */
+{ kind: "memory_cue_time_collision"; existing_in_time_ms: number; existing_comment: string } | 
+/**
+ * Baking would exceed the target hardware's slot budget.
+ */
+{ kind: "slot_cap_exceeded"; category: CueCapCategoryDto; existing_count: number; proposed_count: number; cap: number } | 
+/**
+ * Proposed Hot Cue pad index exceeds the target CDJ pad bank (e.g., pads I–P on CDJ-3000).
+ */
+{ kind: "cdj_pad_out_of_range"; slot_index: number; max_hot_cues: number }
+/**
+ * Canonical 5-variant user resolution choice for baking a proposed cue onto a track.
+ */
+export type BakeResolutionDto = 
+/**
+ * Insert the proposed cue cleanly (conflict-free items only).
+ */
+"apply" | 
+/**
+ * Overwrite the colliding existing Active Loop, Hot Cue pad, or Memory Cue timestamp.
+ */
+"replace_existing" | 
+/**
+ * Move a colliding or out-of-range Hot Cue to the next lowest free hardware pad.
+ */
+"relocate_to_next_free_slot" | 
+/**
+ * Convert a colliding Active Loop into a standard non-active Memory Loop.
+ */
+"downgrade_to_memory_loop" | 
+/**
+ * Skip baking this cue while preserving existing track cues.
+ */
+"skip"
+/**
+ * Surgical bar/beat-exact automation override layered over a compiled transition archetype.
+ */
+export type BarExactParamOverrideDto = { 
+/**
+ * Stable UUID string for diffing/removal (auto-generated if omitted/empty).
+ */
+id: string; 
+/**
+ * Target deck (`A` = Outgoing, `B` = Incoming).
+ */
+deck: DeckIdDto; 
+/**
+ * Target automatable parameter.
+ */
+param: DeckAutomationParamDto; 
+/**
+ * Zero-based starting beat relative to transition start.
+ */
+start_rel_beat: number; 
+/**
+ * Ramp duration in beats (`0` = instant step).
+ */
+duration_beats: number; 
+/**
+ * Value at `start_rel_beat`.
+ */
+from_value: number; 
+/**
+ * Target value at `start_rel_beat + duration_beats`.
+ */
+to_value: number; 
+/**
+ * Whether the isolator kill flag is asserted at the start of the ramp.
+ */
+kill_start: boolean; 
+/**
+ * Whether the isolator kill flag is asserted at the end of the ramp.
+ */
+kill_end: boolean; 
+/**
+ * Interpolation curve shape.
+ */
+curve: RampCurveDto; 
+/**
+ * Authoring source (`user_ui`, `agent_chat`, `voice_copilot`).
+ */
+source: OverrideSourceDto }
+/**
+ * Result returned by 1-click **"Set Bar 1"** (`set_track_bar_one`).
+ */
+export type BarOneReanchorResultDto = { 
+/**
+ * Updated beatgrid with rotated downbeat numbering (`beat_num_offset` updated).
+ */
+beat_grid: BeatGridDto; 
+/**
+ * Refreshed MIR detail with `bar_one_verified = true` and re-segmented phrases.
+ */
+mir: TrackMirDetailDto; 
+/**
+ * Number of currently loaded decks hot-swapped live without audio re-decode (`0`, `1`, or `2`).
+ */
+synced_decks: number; 
+/**
+ * Whether local `.DAT`/`.EXT` ANLZ cache files were patched in place.
+ */
+anlz_patched: boolean }
 /**
  * Beatgrid analysis mode (`"normal"` constant BPM vs `"dynamic"` variable BPM).
  */
@@ -694,6 +1294,34 @@ export type BeatGridEditOp =
  * Set an explicit constant BPM (`20.0..=300.0`) anchored at the current first beat.
  */
 { op: "set_bpm"; bpm: number }
+/**
+ * Request payload for `confirm_bake_cues`.
+ */
+export type ConfirmBakeCuesRequestDto = { 
+/**
+ * Preview token returned by `preview_bake_cues`.
+ */
+preview_id: string; 
+/**
+ * User resolution choices per track.
+ */
+resolutions: TrackBakeResolutionDto[] }
+/**
+ * Hardware cue category whose slot budget was exceeded.
+ */
+export type CueCapCategoryDto = 
+/**
+ * Single Active Loop cap (`1`).
+ */
+"active_loop" | 
+/**
+ * Memory Cue / Memory Loop cap (`10`).
+ */
+"memory_cue" | 
+/**
+ * Hot Cue pad cap (`8` on CDJs, `16` on Rekordbox Desktop).
+ */
+"hot_cue"
 /**
  * RGB + palette cue color metadata.
  */
@@ -819,6 +1447,66 @@ export type CueSlotDto =
  */
 { kind: "hot"; index: number }
 /**
+ * Visual rendering state for a WebGL2 automation curve segment.
+ */
+export type CurveVisualStateDto = 
+/**
+ * Static preview curve prior to staging.
+ */
+"planned" | 
+/**
+ * Pulsing dashed ghost curve armed to fire at Beat 1 / mix-out frame.
+ */
+"ghost_pending" | 
+/**
+ * Actively executing automation ramp.
+ */
+"active" | 
+/**
+ * Completed automation ramp.
+ */
+"completed" | 
+/**
+ * Dimmed curve preempted by manual DJ slider Take Over.
+ */
+"preempted_manual" | 
+/**
+ * Cancelled via `Esc` abort.
+ */
+"aborted"
+/**
+ * Per-deck automatable parameter identifier matching `ODJT` V2 `automated_param_mask` bits `0..=6`.
+ */
+export type DeckAutomationParamDto = 
+/**
+ * Low isolator EQ gain in perceptual dB (`mask` bit 0).
+ */
+"eq_low" | 
+/**
+ * Mid isolator EQ gain in perceptual dB (`mask` bit 1).
+ */
+"eq_mid" | 
+/**
+ * High isolator EQ gain in perceptual dB (`mask` bit 2).
+ */
+"eq_high" | 
+/**
+ * Resonant bipolar ZDF-SVF DJ filter (`[-1.0, +1.0]`, `mask` bit 3).
+ */
+"filter" | 
+/**
+ * Channel volume fader (`[0.0, 1.0]`, `mask` bit 4).
+ */
+"fader" | 
+/**
+ * Channel input trim in dB (`mask` bit 5).
+ */
+"trim_db" | 
+/**
+ * Playback tempo ratio for phase-synced `bpm_glide` (`mask` bit 6).
+ */
+"pitch_ratio"
+/**
  * Dual-deck selector (`"A"` or `"B"`).
  */
 export type DeckIdDto = 
@@ -847,7 +1535,7 @@ reverse: boolean;
  */
 quantize_enabled: boolean }
 /**
- * Real-time per-deck telemetry snapshot.
+ * Real-time per-deck telemetry snapshot (`ODJT` V2 fields included alongside V1 prefix).
  */
 export type DeckTelemetryDto = { 
 /**
@@ -913,7 +1601,91 @@ flags: DeckPlaybackFlagsDto;
 /**
  * Monotonic host/audio output timestamp in nanoseconds.
  */
-host_timestamp_ns: number }
+host_timestamp_ns: number; 
+/**
+ * Low EQ band kill switch active (`ODJT` V2 `flags` bit 6).
+ */
+eq_low_kill: boolean; 
+/**
+ * Mid EQ band kill switch active (`ODJT` V2 `flags` bit 7).
+ */
+eq_mid_kill: boolean; 
+/**
+ * High EQ band kill switch active (`ODJT` V2 `flags` bit 8).
+ */
+eq_high_kill: boolean; 
+/**
+ * Continuous BPM/phase sync locked to the opposite deck (`ODJT` V2 `flags` bit 9).
+ */
+sync_locked: boolean; 
+/**
+ * Continuous sync aligns 4-beat downbeat phase (`ODJT` V2 `flags` bit 10).
+ */
+sync_align_downbeat: boolean; 
+/**
+ * Per-deck `AutoGain` enabled (`ODJT` V2 `flags` bit 11).
+ */
+auto_gain_enabled: boolean; 
+/**
+ * Bitmask of currently automated deck parameters (`b0..6`: `eq_low..pitch_ratio`).
+ */
+automated_param_mask: number; 
+/**
+ * Live post-automation Low isolator EQ gain in dB.
+ */
+eq_low_db: number; 
+/**
+ * Live post-automation Mid isolator EQ gain in dB.
+ */
+eq_mid_db: number; 
+/**
+ * Live post-automation High isolator EQ gain in dB.
+ */
+eq_high_db: number; 
+/**
+ * Live post-automation bipolar ZDF-SVF filter position (`[-1.0, +1.0]`).
+ */
+filter_position: number; 
+/**
+ * Live filter resonance `Q * 100` (e.g. `141` for `sqrt(2)`).
+ */
+filter_q_x100: number; 
+/**
+ * Live post-automation channel fader (`[0.0, 1.0]`).
+ */
+fader: number; 
+/**
+ * Live post-automation input trim in dB (`[-24.0, +12.0]`).
+ */
+trim_db: number; 
+/**
+ * Fractional beat phase in `[0.0, 1.0)`.
+ */
+beat_phase: number; 
+/**
+ * Zero-based beatgrid index (`null` if no beatgrid).
+ */
+beat_index: number | null; 
+/**
+ * 1-based beat within the bar (`1..=4`, `0` if no beatgrid).
+ */
+beat_in_bar: number; 
+/**
+ * Beats per bar (`4` when beatgrid present, `0` if none).
+ */
+bar_beats: number; 
+/**
+ * Number of armed pending actions/ramps on this deck (`0..=64`).
+ */
+pending_action_count: number; 
+/**
+ * Active DJ automation group driving this deck (`0` = none).
+ */
+active_automation_group: number; 
+/**
+ * Earliest armed `AtDeckFrame` on this deck (`null` if none).
+ */
+next_scheduled_frame: number | null }
 /**
  * Export pipeline phase reported over `ExportProgressEvent`.
  */
@@ -1203,6 +1975,94 @@ skipped_unchanged: number;
  */
 ignored_files: number }
 /**
+ * Canonical 5-variant functional DJ set role classification.
+ */
+export type FunctionalRoleDto = 
+/**
+ * Warm-up or set-opening track.
+ */
+"opener" | 
+/**
+ * Steady-groove rhythmic roller / DJ tool track.
+ */
+"roller" | 
+/**
+ * Transitional bridge track linking vibes, keys, or tempos.
+ */
+"bridge" | 
+/**
+ * High-impact peak-hour weapon.
+ */
+"peak_weapon" | 
+/**
+ * Energy-reset / tension-release breather track.
+ */
+"breather"
+/**
+ * Pioneer DJ / rekordbox hardware target profile governing cue slot caps.
+ */
+export type HardwareTargetProfileDto = 
+/**
+ * Pioneer CDJ-3000 (`1` Active Loop, `10` Memory Cues, `8` Hot Cues A–H).
+ */
+"cdj3000" | 
+/**
+ * Pioneer CDJ-2000NXS2 (`1` Active Loop, `10` Memory Cues, `8` Hot Cues A–H).
+ */
+"cdj2000_nxs2" | 
+/**
+ * Rekordbox Desktop (`1` Active Loop, `10` Memory Cues, `16` Hot Cues A–P).
+ */
+"rekordbox_desktop"
+/**
+ * Harmonic relationship between two effective keys on the Camelot wheel.
+ */
+export type HarmonicRelationDto = 
+/**
+ * Identical key (`d = 0`, same A/B ring).
+ */
+"same_key" | 
+/**
+ * Relative major/minor (`d = 0`, opposite A/B ring).
+ */
+"relative" | 
+/**
+ * Adjacent Camelot hour (`±1`, same A/B ring).
+ */
+"adjacent" | 
+/**
+ * +2 hours clockwise energy boost (whole-tone lift).
+ */
+"energy_boost_plus2" | 
+/**
+ * +7 hours clockwise semitone lift.
+ */
+"semitone_lift_plus7" | 
+/**
+ * Diagonal modal shift (`±1` hour, opposite A/B ring).
+ */
+"diagonal_mood_shift" | 
+/**
+ * -2 hours energy drop.
+ */
+"energy_drop_minus2" | 
+/**
+ * Parallel major/minor (same tonic).
+ */
+"parallel_mode" | 
+/**
+ * Exempt due to atonal/percussion-only mix window.
+ */
+"atonal_exempt" | 
+/**
+ * One or both keys unknown.
+ */
+"unknown" | 
+/**
+ * Harmonically incompatible keys.
+ */
+"clash"
+/**
  * Summary returned by `import_rekordbox_xml`.
  */
 export type ImportSummaryDto = { 
@@ -1238,6 +2098,58 @@ playlist_entries_linked: number;
  * Playlist references skipped due to missing tracks.
  */
 skipped_playlist_refs: number }
+/**
+ * Canonical 7-variant transition lint rule identifier (`e001_vocal_clash..w007_tail_overrun`).
+ */
+export type LintCodeDto = 
+/**
+ * Simultaneous overlapping vocals via 128-Mel `mid_vocal` + `vocal_prob` or `PVDI`.
+ */
+"e001_vocal_clash" | 
+/**
+ * Simultaneous unkilled sub-bass energy on both decks.
+ */
+"e002_sub_bass_overlap" | 
+/**
+ * Outgoing or incoming anchor is off downbeat or hypermeter phrase boundary.
+ */
+"e003_phrase_misalign" | 
+/**
+ * Post-`PitchMode` effective keys clash harmonically outside an atonal exemption.
+ */
+"e004_harmonic_clash" | 
+/**
+ * Key Lock ON exceeds stretch cap, or Key Lock OFF falls in dead zone / exceeds semitone cap.
+ */
+"e005_pitch_or_detune_limit" | 
+/**
+ * Abrupt adjacent energy jump exceeding profile threshold.
+ */
+"w006_energy_cliff" | 
+/**
+ * Outgoing transition overruns track tail without an outro loop.
+ */
+"w007_tail_overrun"
+/**
+ * Lint diagnostic severity level.
+ */
+export type LintSeverityDto = 
+/**
+ * Rule disabled.
+ */
+"off" | 
+/**
+ * Informational note.
+ */
+"info" | 
+/**
+ * Non-blocking warning.
+ */
+"warning" | 
+/**
+ * Blocking transition error.
+ */
+"error"
 /**
  * Summary returned by `load_deck` once the track PCM is decoded into RAM and handed to the audio thread.
  */
@@ -1282,6 +2194,114 @@ numerator: number;
  * Denominator in beats (e.g. `1`, `2`, `4`, `16`; must be `>= 1`).
  */
 denominator: number }
+/**
+ * Dual-mode BPM & Key Lock compatibility evaluation for one pitch mode (Key Lock ON or OFF).
+ */
+export type ModeCompatDto = { 
+/**
+ * `true` for Key Lock ON (Master Tempo), `false` for Key Lock OFF (turntable repitch).
+ */
+key_lock_enabled: boolean; 
+/**
+ * `true` if this mode satisfies all style-profile feasibility constraints.
+ */
+feasible: boolean; 
+/**
+ * Recommended mechanical transition mode for this pitch mode.
+ */
+transition_mode: TransitionModeDto; 
+/**
+ * Outgoing Track A effective BPM.
+ */
+track_a_effective_bpm: number; 
+/**
+ * Incoming Track B effective BPM.
+ */
+track_b_effective_bpm: number; 
+/**
+ * Incoming Track B platter pitch delta percentage (`(r - 1.0) * 100`).
+ */
+track_b_pitch_percent: number; 
+/**
+ * Nearest equal-temperament semitone shift (`0` when Key Lock ON).
+ */
+semitone_shift: number; 
+/**
+ * Residual detune from nearest equal-temperament semitone in cents (`0.0` when Key Lock ON).
+ */
+detune_cents: number; 
+/**
+ * `true` if Key Lock OFF falls into the quarter-tone dead zone (`|detune_cents| > max_cents`).
+ */
+in_dead_zone: boolean; 
+/**
+ * Effective sounding Camelot key of Track B (e.g. `"5B"`).
+ */
+effective_key_camelot: string | null; 
+/**
+ * Effective sounding Classic key of Track B (e.g. `"Eb"`).
+ */
+effective_key_classic: string | null; 
+/**
+ * Harmonic relationship against Track A's effective key.
+ */
+harmonic_relation: HarmonicRelationDto; 
+/**
+ * Overall compatibility score on a `0..=100` scale.
+ */
+score_0_100: number; 
+/**
+ * Concise DJ HUD badge (e.g. `"130.0 BPM · KL OFF → 5B (-4¢)"`).
+ */
+summary_badge: string }
+/**
+ * Authoring source of a bar-exact automation override.
+ */
+export type OverrideSourceDto = 
+/**
+ * Authored via the desktop UI popover or mixer strip.
+ */
+"user_ui" | 
+/**
+ * Emitted by the Set IDE coding agent.
+ */
+"agent_chat" | 
+/**
+ * Emitted by the set-prep voice copilot.
+ */
+"voice_copilot"
+/**
+ * Canonical 7-variant structural phrase label shared across DB, planner, and WebGL2 overlays.
+ */
+export type PhraseLabelDto = 
+/**
+ * Opening mix-in or ambient intro section.
+ */
+"intro" | 
+/**
+ * Steady rhythmic groove / main body section.
+ */
+"groove" | 
+/**
+ * Vocal-forward verse section.
+ */
+"verse" | 
+/**
+ * Reduced-energy or beatless breakdown.
+ */
+"breakdown" | 
+/**
+ * Rising-tension buildup preceding a drop.
+ */
+"buildup" | 
+/**
+ * Peak-energy drop / chorus section.
+ */
+"drop" | 
+/**
+ * Closing mix-out or stripped-down outro section.
+ */
+"outro"
 /**
  * Recursive folder or playlist tree node returned by `list_playlists`.
  */
@@ -1343,6 +2363,74 @@ track: TrackDto;
  */
 added_at: number }
 /**
+ * Single proposed cue preview row inside [`TrackCueBakePlanDto`].
+ */
+export type ProposedCueBakeItemDto = { 
+/**
+ * Stable UUID string identifying this proposed item for `confirm_bake_cues`.
+ */
+item_id: string; 
+/**
+ * Semantic role (`mix_out_memory`, `outro_active_loop`, `mix_in_memory`, ...).
+ */
+kind: ProposedCueKindDto; 
+/**
+ * Zero-based beat index within the track.
+ */
+beat_index: number; 
+/**
+ * Proposed cue input payload.
+ */
+cue: CueInputDto; 
+/**
+ * Conflict / cap detection verdict.
+ */
+status: BakeItemStatusDto; 
+/**
+ * Colliding existing global cue record, if any.
+ */
+existing_cue: CueRecordDto | null; 
+/**
+ * Valid user resolutions selectable in `BakeCuesModal`.
+ */
+allowed_resolutions: BakeResolutionDto[]; 
+/**
+ * Safest recommended default resolution.
+ */
+default_resolution: BakeResolutionDto; 
+/**
+ * Next free hot cue pad index (`0..max_hot_cues`) when relocation is available.
+ */
+suggested_free_hot_slot: number | null }
+/**
+ * Semantic role of a proposed hardware cue.
+ */
+export type ProposedCueKindDto = 
+/**
+ * Incoming mix-in memory cue point.
+ */
+"mix_in_memory" | 
+/**
+ * Outgoing mix-out memory cue point.
+ */
+"mix_out_memory" | 
+/**
+ * Outgoing outro Active Loop (`Kind == 4`).
+ */
+"outro_active_loop" | 
+/**
+ * Hot cue marking a key drop entry point.
+ */
+"drop_hot_cue" | 
+/**
+ * Hot cue marking a bass/mid swap pivot point.
+ */
+"swap_hot_cue" | 
+/**
+ * Custom user-authored cue point.
+ */
+"custom"
+/**
  * Quantize snap grid resolution (`"eighth"`, `"quarter"`, `"half"`, `"one_beat"`).
  */
 export type QuantizeResolutionDto = 
@@ -1362,6 +2450,38 @@ export type QuantizeResolutionDto =
  * `1` full beat snap grid.
  */
 "one_beat"
+/**
+ * Interpolation shape for an automated parameter ramp.
+ */
+export type RampCurveDto = 
+/**
+ * Linear interpolation `f(t) = t`.
+ */
+"linear" | 
+/**
+ * Quadratic ease-in `f(t) = t^2`.
+ */
+"ease_in" | 
+/**
+ * Quadratic ease-out `f(t) = t * (2 - t)`.
+ */
+"ease_out" | 
+/**
+ * Smooth C1 Hermite S-curve `f(t) = 3t^2 - 2t^3`.
+ */
+"s_curve" | 
+/**
+ * Constant-power fade curve `sin(t * pi / 2)`.
+ */
+"equal_power" | 
+/**
+ * Pedestal-corrected `-48 dB..0 dB` exponential amplitude curve.
+ */
+"exponential_db" | 
+/**
+ * Holds `0.0` until `t >= 1.0`, then steps instantaneously to `1.0`.
+ */
+"step_at_end"
 /**
  * Policy for reconciling an existing rekordbox `export.pdb` when no `opendsync.manifest` exists.
  */
@@ -1419,6 +2539,30 @@ column: TrackSortColumnDto;
  */
 direction: SortDirectionDto }
 /**
+ * Request payload for `stage_audition_blend`.
+ */
+export type StageAuditionRequestDto = { 
+/**
+ * Outgoing Track A row ID (`tracks.id`).
+ */
+track_a_id: number; 
+/**
+ * Incoming Track B row ID (`tracks.id`).
+ */
+track_b_id: number; 
+/**
+ * Recipe to stage for audition playback.
+ */
+recipe: TransitionRecipeDto; 
+/**
+ * Number of 4/4 pre-roll bars before `mix_out_bar_a` (typically `4`).
+ */
+pre_roll_bars: number; 
+/**
+ * Optional built-in style profile ID (defaults to `"house_marathon"`).
+ */
+style_profile_id: string | null }
+/**
  * Complete dual-deck + master telemetry snapshot returned by `get_telemetry_snapshot`.
  */
 export type TelemetrySnapshotDto = { 
@@ -1453,7 +2597,115 @@ host_timestamp_ns: number;
 /**
  * Monotonic publish sequence counter.
  */
-sequence: number }
+sequence: number; 
+/**
+ * Master output gain in dB (`[-60.0, +6.0]`).
+ */
+master_gain_db: number; 
+/**
+ * Monitor ducking attenuation in dB (`[-60.0, 0.0]`).
+ */
+master_monitor_duck_db: number; 
+/**
+ * Active DJ automation group (`0` = none; excludes `VOICE_DUCK_GROUP_ID`).
+ */
+active_automation_group: number; 
+/**
+ * Count of active/armed non-voice ramps (`0..=32`).
+ */
+active_ramp_count: number; 
+/**
+ * Count of pending scheduled actions (`0..=32`).
+ */
+pending_action_count: number; 
+/**
+ * Whether the crossfader is currently driven by automation.
+ */
+crossfader_automated: boolean; 
+/**
+ * Whether master gain is currently driven by automation.
+ */
+master_gain_automated: boolean; 
+/**
+ * Whether monitor ducking is currently active.
+ */
+monitor_duck_active: boolean; 
+/**
+ * Whether at least one undo snapshot is available in the 32-slot RT undo ring.
+ */
+undo_available: boolean; 
+/**
+ * Monotonic automation state-change counter (trigger/complete/cancel/take-over/undo).
+ */
+automation_sequence: number }
+/**
+ * Per-track list of user cue bake resolutions inside [`ConfirmBakeCuesRequestDto`].
+ */
+export type TrackBakeResolutionDto = { 
+/**
+ * Target track row ID (`tracks.id`).
+ */
+track_id: number; 
+/**
+ * Per-item resolutions (omitted items fall back to their `default_resolution`).
+ */
+item_decisions: BakeItemDecisionDto[] }
+/**
+ * Per-track hardware cue slot budget and conflict plan inside [`BakeCuesPreviewDto`].
+ */
+export type TrackCueBakePlanDto = { 
+/**
+ * SQLite track row ID (`tracks.id`).
+ */
+track_id: number; 
+/**
+ * Portable track UUID string.
+ */
+track_uuid: string; 
+/**
+ * Track title.
+ */
+title: string; 
+/**
+ * Primary artist.
+ */
+artist: string; 
+/**
+ * Existing Hot Cues currently used on this track.
+ */
+hot_used: number; 
+/**
+ * Hardware Hot Cue cap (`8` on CDJs, `16` on Rekordbox Desktop).
+ */
+hot_cap: number; 
+/**
+ * Existing Memory Cues / Loops currently used on this track.
+ */
+memory_used: number; 
+/**
+ * Hardware Memory Cue cap (`10`).
+ */
+memory_cap: number; 
+/**
+ * Existing Active Loops currently used (`0` or `1`).
+ */
+active_loop_used: number; 
+/**
+ * Hardware Active Loop cap (`1`).
+ */
+active_loop_cap: number; 
+/**
+ * Existing Active Loop cue record on this track, if one already exists.
+ */
+existing_active_loop: CueRecordDto | null; 
+/**
+ * `true` if any proposed item has a conflict or hardware cap warning.
+ */
+has_conflicts: boolean; 
+/**
+ * Proposed cues and their individual conflict verdicts.
+ */
+items: ProposedCueBakeItemDto[] }
 /**
  * Full track detail combining metadata, beatgrid, and all cues/loops.
  */
@@ -1623,6 +2875,118 @@ export type TrackFileFormatDto =
  */
 "ogg"
 /**
+ * Complete Phase-1 MIR acoustic intelligence detail returned by `get_track_mir`.
+ */
+export type TrackMirDetailDto = { 
+/**
+ * SQLite row identifier (`tracks.id`).
+ */
+track_id: number; 
+/**
+ * `true` when `track_mir_features` exists for this track (`false` for un-analyzed tracks).
+ */
+has_mir: boolean; 
+/**
+ * MIR schema/algorithm version (`0` = offline ANLZ bootstrap, `>= 1` = audio-pass MIR).
+ */
+mir_version: number; 
+/**
+ * Calibrated overall energy (`1..=100`).
+ */
+energy_overall: number; 
+/**
+ * Calibrated peak energy (`1..=100`).
+ */
+energy_peak: number; 
+/**
+ * DJ-friendly rounded energy rating on the `1..=10` scale.
+ */
+energy_1_10: number; 
+/**
+ * Optional functional DJ set role classification.
+ */
+functional_role: FunctionalRoleDto | null; 
+/**
+ * Optional primary subgenre label.
+ */
+subgenre_primary: string | null; 
+/**
+ * Key-detection confidence scaled to `0..=1000` (`0` if unknown).
+ */
+key_confidence_x1000: number; 
+/**
+ * Track-level tonal strength (`0..=1000`).
+ */
+tonal_strength_x1000: number; 
+/**
+ * Phrase segmentation & downbeat confidence (`0..=1000`).
+ */
+phrase_confidence_x1000: number; 
+/**
+ * Whether the user has explicitly verified/anchored Bar 1.
+ */
+bar_one_verified: boolean; 
+/**
+ * `true` when `!bar_one_verified && phrase_confidence_x1000 < BAR_ONE_CHECK_CONFIDENCE_THRESHOLD`.
+ */
+needs_bar_one_check: boolean; 
+/**
+ * Fraction of track frames containing vocals (`0.0..=1.0`).
+ */
+vocal_ratio: number; 
+/**
+ * Coarse track-level vocal classification.
+ */
+vocal_class: VocalClassDto; 
+/**
+ * Provenance of vocal classification.
+ */
+vocal_source: VocalSourceDto; 
+/**
+ * Swing ratio scaled by 1,000 (`500` = straight, `580+` = swung).
+ */
+groove_swing_x1000: number; 
+/**
+ * Breakdown loudness drop in hundredths of dB (`>= 0`).
+ */
+breakdown_depth_db_x100: number; 
+/**
+ * Zero-based starting bar of the recommended mix-in window.
+ */
+intro_mix_start_bar: number; 
+/**
+ * Length in bars of the recommended mix-in window.
+ */
+intro_mix_bars: number; 
+/**
+ * Whether the intro mix-in window is percussion-only / atonal.
+ */
+intro_atonal: boolean; 
+/**
+ * Zero-based starting bar of the recommended mix-out window.
+ */
+outro_mix_start_bar: number; 
+/**
+ * Length in bars of the recommended mix-out window.
+ */
+outro_mix_bars: number; 
+/**
+ * Whether the outro mix-out window is percussion-only / atonal.
+ */
+outro_atonal: boolean; 
+/**
+ * Whether Stage-2 CLAP embeddings exist (always `false` in Phase 1).
+ */
+has_clap_embedding: boolean; 
+/**
+ * Contiguous 0-indexed segmented phrases.
+ */
+phrases: TrackPhraseDto[]; 
+/**
+ * Run-length compressed `PVDI` (`1..=4`) vocal spans (`< 4 KB` per track).
+ */
+vocal_spans: VocalSpanDto[] }
+/**
  * Paginated track list response.
  */
 export type TrackPageDto = { 
@@ -1642,6 +3006,76 @@ offset: number;
  * Echoed page limit.
  */
 limit: number }
+/**
+ * Contiguous 0-indexed musical phrase segment for waveform tint bands and seek strips.
+ * 
+ * Internal `start_bar` / `end_bar` are 0-indexed (UI layers display `start_bar + 1`).
+ */
+export type TrackPhraseDto = { 
+/**
+ * Zero-based contiguous phrase index.
+ */
+index: number; 
+/**
+ * Zero-based inclusive starting musical bar.
+ */
+start_bar: number; 
+/**
+ * Zero-based exclusive ending musical bar.
+ */
+end_bar: number; 
+/**
+ * Zero-based inclusive starting beat index.
+ */
+start_beat: number; 
+/**
+ * Zero-based exclusive ending beat index.
+ */
+end_beat: number; 
+/**
+ * Phrase start timestamp in milliseconds.
+ */
+start_ms: number; 
+/**
+ * Phrase end timestamp in milliseconds.
+ */
+end_ms: number; 
+/**
+ * Structural phrase label.
+ */
+label: PhraseLabelDto; 
+/**
+ * Calibrated phrase energy (`1..=100`).
+ */
+energy: number; 
+/**
+ * Normalized phrase energy in `[0.0, 1.0]`.
+ */
+energy_norm: number; 
+/**
+ * Fraction of phrase frames with vocal presence (`0.0..=1.0`).
+ */
+vocal_ratio: number; 
+/**
+ * Coarse vocal classification for this phrase.
+ */
+vocal_class: VocalClassDto; 
+/**
+ * Tonal-strength score (`0..=1000`).
+ */
+tonal_strength_x1000: number; 
+/**
+ * `true` when percussion-only / atonal (`tonal_strength_x1000 < 300`).
+ */
+is_atonal: boolean; 
+/**
+ * Whether this phrase is safe for mixing in.
+ */
+is_mix_in_ok: boolean; 
+/**
+ * Whether this phrase is safe for mixing out.
+ */
+is_mix_out_ok: boolean }
 /**
  * Paginated, filterable, multi-column sorted library query (with optional FTS5 `search`).
  */
@@ -1755,6 +3189,348 @@ export type TrackSortColumnDto =
  */
 "file_path"
 /**
+ * Canonical 11-variant DJ transition recipe archetype.
+ */
+export type TransitionArchetypeDto = 
+/**
+ * Phrase-aligned low-band isolator swap with equal-power channel faders.
+ */
+"bass_swap" | 
+/**
+ * Mid-band scoop clearing vocal masking before handoff.
+ */
+"vocal_mid_scoop" | 
+/**
+ * Outgoing Active Loop holding a groove bed under the incoming intro.
+ */
+"outro_active_loop" | 
+/**
+ * High-pass filter washout clearing outgoing low/mid energy.
+ */
+"hpf_washout" | 
+/**
+ * Low-pass filter reveal opening the incoming track into the midpoint.
+ */
+"lpf_reveal" | 
+/**
+ * Tight build-to-drop atomic cut into the incoming drop downbeat.
+ */
+"drop_swap" | 
+/**
+ * Beatmatched overlap combined with a smooth phase-synced BPM glide ramp.
+ */
+"tempo_glide_blend" | 
+/**
+ * Clean phrase-boundary hard cut on a breakdown or beatless reset.
+ */
+"breakdown_cut" | 
+/**
+ * Simultaneous dual-drop alignment with strict sub-bass handoff.
+ */
+"double_drop" | 
+/**
+ * Crisp short-window quick-mix phrase cut.
+ */
+"quick_cut" | 
+/**
+ * User-authored or override-driven custom recipe.
+ */
+"custom"
+/**
+ * Transition lint diagnostic (`E001`–`W007`) with optional pre-computed 1-click `[Auto-Fix]` recipe.
+ */
+export type TransitionLintDto = { 
+/**
+ * Canonical rule code (`e001_vocal_clash..w007_tail_overrun`).
+ */
+code: LintCodeDto; 
+/**
+ * Effective severity (`off`, `info`, `warning`, `error`).
+ */
+severity: LintSeverityDto; 
+/**
+ * Concise DJ-actionable message.
+ */
+message: string; 
+/**
+ * First 0-based offending relative beat, if beat-localized.
+ */
+start_rel_beat: number | null; 
+/**
+ * Last inclusive 0-based offending relative beat, if beat-localized.
+ */
+end_rel_beat: number | null; 
+/**
+ * Total offending beat count.
+ */
+offending_beats: number; 
+/**
+ * Human-readable label for the 1-click `[Auto-Fix]` action, if recipe-repairable.
+ */
+auto_fix_label: string | null; 
+/**
+ * Pre-computed repaired recipe ready to submit to `update_audition_recipe` / preview.
+ */
+auto_fix_recipe: TransitionRecipeDto | null }
+/**
+ * Mechanical transition strategy supported by `opendj-planner`.
+ */
+export type TransitionModeDto = 
+/**
+ * Multi-bar locked-BPM beatmatched phrase overlap.
+ */
+"beatmatched_blend" | 
+/**
+ * Beatmatched overlap paired with a phase-synced `pitch_ratio` BPM glide ramp.
+ */
+"tempo_glide" | 
+/**
+ * Outgoing Active Loop holding a groove bed under the incoming intro.
+ */
+"loop_bridge" | 
+/**
+ * Phrase-boundary cut or drop swap with optional tempo reset.
+ */
+"breakdown_hard_cut" | 
+/**
+ * 2:1 or 1:2 tempo grid alignment.
+ */
+"half_double_time" | 
+/**
+ * Simultaneous dual-drop alignment on Beat 1.
+ */
+"double_drop" | 
+/**
+ * FX tail-out tempo or genre reset.
+ */
+"echo_out_cut" | 
+/**
+ * Vinyl spinback tempo or genre reset.
+ */
+"backspin_cut" | 
+/**
+ * Short 4–8 bar quick-mix phrase cut-in.
+ */
+"quick_phrase_cut" | 
+/**
+ * Tempo-decoupled vocal or acapella wordplay bridge.
+ */
+"wordplay_bridge"
+/**
+ * Full dual-mode compatibility, proposed recipes, compiled curves, and lint verdict returned by
+ * `compute_transition_preview`.
+ */
+export type TransitionPreviewDto = { 
+/**
+ * Style profile identifier used for scoring and linting.
+ */
+style_profile_id: string; 
+/**
+ * Effective target blend BPM.
+ */
+target_bpm: number; 
+/**
+ * Key Lock ON compatibility breakdown.
+ */
+compat_key_lock_on: ModeCompatDto; 
+/**
+ * Key Lock OFF (turntable repitch) compatibility breakdown.
+ */
+compat_key_lock_off: ModeCompatDto; 
+/**
+ * `true` if Key Lock ON is recommended over Key Lock OFF.
+ */
+recommended_key_lock: boolean; 
+/**
+ * Ranked contrasting default recipe proposals (2–3 items).
+ */
+recipes: TransitionRecipeDto[]; 
+/**
+ * Active recipe compiled and linted for `curves_a`, `curves_b`, and `diagnostics`.
+ */
+active_recipe: TransitionRecipeDto; 
+/**
+ * Resolved sample-accurate automation curves for Deck A (Outgoing).
+ */
+curves_a: AutomationCurveSegmentDto[]; 
+/**
+ * Resolved sample-accurate automation curves for Deck B (Incoming).
+ */
+curves_b: AutomationCurveSegmentDto[]; 
+/**
+ * Transition lint diagnostics (`E001`–`W007`) with optional 1-click `[Auto-Fix]`.
+ */
+diagnostics: TransitionLintDto[] }
+/**
+ * Request payload for `compute_transition_preview`.
+ */
+export type TransitionPreviewRequestDto = { 
+/**
+ * Outgoing Track A row ID (`tracks.id`).
+ */
+track_a_id: number; 
+/**
+ * Incoming Track B row ID (`tracks.id`).
+ */
+track_b_id: number; 
+/**
+ * Optional target blend BPM (defaults to Track A native BPM or `recipe_override.target_bpm`).
+ */
+target_bpm: number | null; 
+/**
+ * Optional built-in style profile ID (defaults to `"house_marathon"`).
+ */
+style_profile_id: string | null; 
+/**
+ * Optional custom recipe to compile and lint instead of the top ranked proposal.
+ */
+recipe_override: TransitionRecipeDto | null }
+/**
+ * Parameterized DJ transition recipe exchanged between UI, preview, audition, and cue bake.
+ */
+export type TransitionRecipeDto = { 
+/**
+ * Canonical transition archetype (`bass_swap`, `vocal_mid_scoop`, `outro_active_loop`, ...).
+ */
+archetype: TransitionArchetypeDto; 
+/**
+ * Mechanical transition mode (`beatmatched_blend`, `tempo_glide`, `loop_bridge`, ...).
+ */
+transition_mode: TransitionModeDto; 
+/**
+ * Zero-based mix-out starting bar on Deck A (UI displays `bar + 1`).
+ */
+mix_out_bar_a: number; 
+/**
+ * Zero-based mix-in starting bar on Deck B (UI displays `bar + 1`).
+ */
+mix_in_bar_b: number; 
+/**
+ * Total transition overlap length in 4/4 bars (`>= 1`).
+ */
+blend_bars: number; 
+/**
+ * Optional 0-based relative pivot bar inside the overlap for the bass/mid swap.
+ */
+bass_swap_offset_bars: number | null; 
+/**
+ * Whether Deck B runs with Key Lock ON (`true`) or Key Lock OFF repitch (`false`).
+ */
+key_lock_b: boolean; 
+/**
+ * Target blend BPM.
+ */
+target_bpm: number; 
+/**
+ * Phase-synced BPM glide span in bars (`0` = no glide).
+ */
+bpm_glide_bars: number; 
+/**
+ * Optional outgoing outro loop length in bars (`None` = off; e.g. `4`, `8`, `16`).
+ */
+outro_loop_a_bars: number | null; 
+/**
+ * Mid-band scoop in dB applied on Deck B (`0.0` = flat, e.g. `-12.0` = vocal scoop).
+ */
+eq_mid_scoop_b_db: number; 
+/**
+ * Bipolar filter sweep target on Deck A (`-1.0..=+1.0`, `0.0` = bypass, `+0.65` = HPF washout).
+ */
+filter_sweep_a: number; 
+/**
+ * Bipolar filter sweep starting value on Deck B (`-1.0..=+1.0`, `0.0` = bypass, `-0.65` = LPF reveal).
+ */
+filter_sweep_b: number; 
+/**
+ * Surgical bar-exact automation overrides layered over the archetype baseline.
+ */
+overrides: BarExactParamOverrideDto[]; 
+/**
+ * Optional human-readable preset label (e.g. `"Classic Phrase Bass Swap"`).
+ */
+label: string | null; 
+/**
+ * Optional one-sentence musical rationale.
+ */
+rationale: string | null }
+/**
+ * Result returned by `undo_last_automation` (`Cmd+Z`).
+ */
+export type UndoAutomationResultDto = { 
+/**
+ * `true` if an automation group snapshot was popped and restored.
+ */
+undone: boolean; 
+/**
+ * Label of the undone automation group, if any.
+ */
+label: string | null; 
+/**
+ * Remaining undo stack depth (`0..=32`).
+ */
+remaining_depth: number }
+/**
+ * Coarse vocal presence classification (`"instrumental"`, `"chops"`, `"lead"`).
+ */
+export type VocalClassDto = 
+/**
+ * Instrumental or percussion-only.
+ */
+"instrumental" | 
+/**
+ * Sparse vocal chops, stabs, or background hooks.
+ */
+"chops" | 
+/**
+ * Sustained or prominent lead vocal.
+ */
+"lead"
+/**
+ * Provenance of vocal-presence detection for a track.
+ */
+export type VocalSourceDto = 
+/**
+ * Vocal detection has not run.
+ */
+"none" | 
+/**
+ * Pure-Rust DSP fallback estimator.
+ */
+"dsp_fallback" | 
+/**
+ * Apache-2.0 `YAMNet` backbone ONNX inference.
+ */
+"onnx_yamnet" | 
+/**
+ * MIT Singing Voice Detection CRNN ONNX inference.
+ */
+"onnx_svd" | 
+/**
+ * Imported directly from an existing rekordbox ANLZ `PVDI` section.
+ */
+"imported_pvdi"
+/**
+ * Run-length compressed vocal presence span derived from ANLZ `.2EX` `PVDI` (`1..=4`) so IPC
+ * payloads stay compact (`< 4 KB` per track).
+ */
+export type VocalSpanDto = { 
+/**
+ * Span start timestamp in milliseconds.
+ */
+start_ms: number; 
+/**
+ * Span end timestamp in milliseconds.
+ */
+end_ms: number; 
+/**
+ * Peak `PVDI` intensity level within this span (`1..=4`).
+ */
+peak_level: number; 
+/**
+ * Coarse vocal classification for this span (`chops` or `lead`).
+ */
+vocal_class: VocalClassDto }
+/**
  * Mounted external drive / volume metadata returned by `list_mounted_volumes`.
  */
 export type VolumeInfoDto = { 
@@ -1847,7 +3623,7 @@ function __makeEvents__<T extends Record<string, any>>(
 	);
 }
 
-/** OpenDJ binary IPC protocol constants (deterministic order) **/
+/** OpenDJ binary IPC & MIR protocol constants (deterministic order) **/
 
 export const ODJW_VERSION = 1 as const;
 export const ODJW_HEADER_BYTES = 48 as const;
@@ -1857,4 +3633,8 @@ export const ODJW_FLAG_PWV6 = 4 as const;
 export const ODJW_FLAG_PWV7 = 8 as const;
 export const ODJW_FLAG_PWV4 = 16 as const;
 export const ODJW_FLAG_PWAV = 32 as const;
-export const TELEMETRY_FRAME_BYTES = 152 as const;
+export const ODJT_VERSION = 2 as const;
+export const TELEMETRY_V1_FRAME_BYTES = 152 as const;
+export const TELEMETRY_FRAME_BYTES = 280 as const;
+export const BAR_ONE_CHECK_CONFIDENCE_THRESHOLD = 650 as const;
+export const VOICE_DUCK_GROUP_ID = 4294967295 as const;

@@ -2918,6 +2918,7 @@ dependencies = [
  "opendj-core",
  "opendj-decode",
  "ringbuf",
+ "rustfft",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -2994,6 +2995,7 @@ dependencies = [
  "opendj-decode",
  "opendj-export",
  "opendj-formats",
+ "opendj-planner",
  "serde",
  "serde_json",
  "specta",
@@ -3006,6 +3008,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3046,6 +3049,12 @@ name = "opendj-planner"
 version = "0.1.0"
 dependencies = [
  "opendj-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

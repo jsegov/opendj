@@ -1,4 +1,5 @@
 import {
+  ODJT_VERSION,
   ODJW_FLAG_PWAV,
   ODJW_FLAG_PWV3,
   ODJW_FLAG_PWV4,
@@ -8,6 +9,7 @@ import {
   ODJW_HEADER_BYTES,
   ODJW_VERSION,
   TELEMETRY_FRAME_BYTES,
+  TELEMETRY_V1_FRAME_BYTES,
   type TelemetrySnapshotDto,
 } from "../bindings";
 
@@ -15,11 +17,14 @@ const ODJW_MAGIC_0 = 0x4f; // 'O'
 const ODJW_MAGIC_1 = 0x44; // 'D'
 const ODJW_MAGIC_2 = 0x4a; // 'J'
 const ODJW_MAGIC_3 = 0x57; // 'W'
+const ODJT_MAGIC_3 = 0x54; // 'T'
 
 const LOOP_MS_NONE = 0xffffffff;
 
 const TELEMETRY_HEADER_BYTES = 24;
 const TELEMETRY_DECK_BYTES = 64;
+const TELEMETRY_V2_HEADER_BYTES = 56;
+const TELEMETRY_V2_DECK_BYTES = 112;
 
 const FLAG_PLAYING = 1 << 0;
 const FLAG_LOOP_ACTIVE = 1 << 1;
@@ -373,8 +378,8 @@ function writeDeckTelemetry(view: DataView, base: number, deck: DeckTelemetryFra
 }
 
 /**
- * Zero-copy `DataView` parser for the 152-byte little-endian binary telemetry frame pushed over
- * `subscribe_playhead` at ~125 Hz (`header 24B + deck_a 64B + deck_b 64B`).
+ * Zero-copy `DataView` parser for binary telemetry frames pushed over `subscribe_playhead` at
+ * ~125 Hz, supporting both canonical 280-byte `ODJT` V2 and legacy 152-byte V1 frames.
  */
 export function parseTelemetryFrame(
   input: ArrayBuffer | ArrayBufferView,
@@ -382,9 +387,37 @@ export function parseTelemetryFrame(
 ): TelemetryFrame {
   const { byteLength, view } = toView(input);
 
-  if (byteLength !== TELEMETRY_FRAME_BYTES) {
+  if (
+    byteLength === TELEMETRY_FRAME_BYTES &&
+    view.getUint8(0) === ODJW_MAGIC_0 &&
+    view.getUint8(1) === ODJW_MAGIC_1 &&
+    view.getUint8(2) === ODJW_MAGIC_2 &&
+    view.getUint8(3) === ODJT_MAGIC_3 &&
+    view.getUint16(4, true) === ODJT_VERSION
+  ) {
+    const hostTimestampNs = view.getBigUint64(8, true);
+    const outputSampleRateHz = view.getUint32(16, true);
+    const crossfader = view.getFloat32(20, true);
+    const masterVuLeft = view.getFloat32(24, true);
+    const masterVuRight = view.getFloat32(28, true);
+    const deckA = readDeckTelemetry(view, TELEMETRY_V2_HEADER_BYTES);
+    const deckB = readDeckTelemetry(view, TELEMETRY_V2_HEADER_BYTES + TELEMETRY_V2_DECK_BYTES);
+
+    return {
+      hostTimestampNs,
+      outputSampleRateHz,
+      crossfader,
+      masterVuLeft,
+      masterVuRight,
+      deckA,
+      deckB,
+      receivedAtMs,
+    };
+  }
+
+  if (byteLength !== TELEMETRY_V1_FRAME_BYTES) {
     throw new Error(
-      `Invalid telemetry frame length: expected ${String(TELEMETRY_FRAME_BYTES)} bytes, got ${String(byteLength)}`,
+      `Invalid telemetry frame length: expected ${String(TELEMETRY_V1_FRAME_BYTES)} or ${String(TELEMETRY_FRAME_BYTES)} bytes, got ${String(byteLength)}`,
     );
   }
 
@@ -409,10 +442,10 @@ export function parseTelemetryFrame(
 }
 
 /**
- * Encodes a `TelemetryFrame` back into the exact 152-byte little-endian binary wire layout.
+ * Encodes a `TelemetryFrame` back into the 152-byte little-endian V1 binary wire layout.
  */
 export function encodeTelemetryFrame(frame: Omit<TelemetryFrame, "receivedAtMs">): ArrayBuffer {
-  const buffer = new ArrayBuffer(TELEMETRY_FRAME_BYTES);
+  const buffer = new ArrayBuffer(TELEMETRY_V1_FRAME_BYTES);
   const view = new DataView(buffer);
 
   view.setBigUint64(0, frame.hostTimestampNs, true);

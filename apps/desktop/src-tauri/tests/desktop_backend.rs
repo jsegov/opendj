@@ -16,9 +16,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use opendj_analyzer::{AnalysisConfig, analyze_decoder, write_anlz_cache};
-use opendj_audio::{DeckId, TELEMETRY_BINARY_FRAME_BYTES};
+use opendj_audio::{
+    DeckId, ODJT_VERSION, TELEMETRY_BINARY_FRAME_BYTES, TELEMETRY_BINARY_FRAME_V2_BYTES,
+    TELEMETRY_V1_FRAME_BYTES,
+};
 use opendj_core::{
     BeatAnalysisMode, BeatEntry, BeatGrid, MusicalKey, TrackFileFormat, TrackId, TrackMetadata,
+    VocalPresence,
 };
 use opendj_db::{ArtworkInput, LibraryDb, TrackUpsert, f32_to_x100};
 use opendj_decode::{MemoryPcmDecoder, decode_all_from_decoder};
@@ -31,9 +35,16 @@ use opendj_desktop::commands::audio::{
     deck_beat_jump_service, deck_cue_service, deck_delete_hot_cue_service, deck_exit_loop_service,
     deck_play_pause_service, deck_seek_service, deck_set_beat_loop_service,
     deck_set_hot_cue_service, deck_set_key_lock_service, deck_set_pitch_service,
-    deck_set_quantize_service, deck_sync_service, deck_trigger_hot_cue_service,
-    get_telemetry_snapshot_service, load_deck_service, mixer_set_crossfader_service,
-    mixer_set_eq_service, mixer_set_fader_service, mixer_set_master_service,
+    deck_set_quantize_service, deck_sync_phase_service, deck_sync_service,
+    deck_trigger_hot_cue_service, get_telemetry_snapshot_service, load_deck_service,
+    mixer_set_crossfader_service, mixer_set_eq_service, mixer_set_fader_service,
+    mixer_set_filter_service, mixer_set_master_service,
+};
+use opendj_desktop::commands::audition::{
+    abort_automation_service, compute_transition_preview_service, confirm_bake_cues_service,
+    exit_audition_blend_service, play_audition_blend_service, preview_bake_cues_service,
+    rewind_audition_blend_service, stage_audition_blend_service, undo_last_automation_service,
+    update_audition_recipe_service,
 };
 use opendj_desktop::commands::cues::{
     delete_cue_service, update_beat_grid_service, upsert_cue_service,
@@ -48,17 +59,27 @@ use opendj_desktop::commands::library::{
     import_paths_service, import_rekordbox_xml_service, list_playlists_service,
     list_tracks_service, remove_track_from_playlist_service,
 };
+use opendj_desktop::commands::mir::{get_track_mir_service, set_track_bar_one_service};
 use opendj_desktop::commands::waveforms::get_track_waveforms_bytes;
 use opendj_desktop::dto::{
-    AnalysisProgressEvent, BeatAnalysisModeDto, BeatGridEditOp, CueColorDto, CueInputDto,
-    CueSlotDto, DeckIdDto, ExportPhaseDto, ExportRequestDto, ExportWarningDto, FlashProfileDto,
-    LoopFractionDto, PlaylistLimitPolicyDto, QuantizeResolutionDto, ReconcilePolicyDto,
-    SortDirectionDto, SortSpecDto, TrackFileFormatDto, TrackQueryDto, TrackSortColumnDto,
+    AnalysisProgressEvent, AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto,
+    BakeCuesTargetDto, BakeItemDecisionDto, BakeItemStatusDto, BakeResolutionDto,
+    BeatAnalysisModeDto, BeatGridEditOp, ConfirmBakeCuesRequestDto, CueCapCategoryDto, CueColorDto,
+    CueInputDto, CueSlotDto, CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto,
+    ExportPhaseDto, ExportRequestDto, ExportWarningDto, FlashProfileDto, FunctionalRoleDto,
+    HardwareTargetProfileDto, HarmonicRelationDto, LintCodeDto, LintSeverityDto, LoopFractionDto,
+    OverrideSourceDto, PhraseLabelDto, PlaylistLimitPolicyDto, ProposedCueKindDto,
+    QuantizeResolutionDto, RampCurveDto, ReconcilePolicyDto, SortDirectionDto, SortSpecDto,
+    StageAuditionRequestDto, TrackBakeResolutionDto, TrackFileFormatDto, TrackQueryDto,
+    TrackSortColumnDto, TransitionArchetypeDto, TransitionModeDto, TransitionPreviewRequestDto,
+    TransitionRecipeDto, VocalClassDto, VocalSourceDto,
 };
 use opendj_desktop::logging::{
     LOG_BACKUP_FILE_NAME, LOG_FILE_NAME, TeeMakeWriter, prepare_log_file,
 };
-use opendj_desktop::state::{AppState, validate_existing_path, validate_export_target_path};
+use opendj_desktop::state::{
+    AppState, collect_audition_events_for_tick, validate_existing_path, validate_export_target_path,
+};
 use opendj_export::{ARTWORK_CACHE_MAX_DIM, prepare_artwork};
 use tempfile::tempdir;
 use tracing_subscriber::fmt::MakeWriter;
@@ -719,8 +740,27 @@ fn specta_bindings_export_is_deterministic_and_complete() -> TestResult {
         "runUsbExport(",
         "ODJW_HEADER_BYTES",
         "ODJW_FLAG_PWV7",
-        "TELEMETRY_FRAME_BYTES",
+        "ODJT_VERSION = 2",
+        "TELEMETRY_V1_FRAME_BYTES = 152",
+        "TELEMETRY_FRAME_BYTES = 280",
+        "BAR_ONE_CHECK_CONFIDENCE_THRESHOLD = 650",
+        "VOICE_DUCK_GROUP_ID = 4294967295",
         "analysisProgressEvent",
+        "auditionStateEvent",
+        "mixerSetFilter(",
+        "deckSyncPhase(",
+        "getTrackMir(",
+        "setTrackBarOne(",
+        "computeTransitionPreview(",
+        "stageAuditionBlend(",
+        "playAuditionBlend(",
+        "rewindAuditionBlend(",
+        "updateAuditionRecipe(",
+        "exitAuditionBlend(",
+        "previewBakeCues(",
+        "confirmBakeCues(",
+        "abortAutomation(",
+        "undoLastAutomation(",
     ] {
         assert!(
             s1.contains(required_symbol),
@@ -1201,4 +1241,927 @@ fn macos_diskutil_parser_rejects_disk_images_readonly_and_internal_volumes() {
    Removable Media:           Fixed
 ";
     assert!(parse_macos_diskutil_is_external_drive(thunderbolt_ssd));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn assert_serde_specta_enum_parity() -> TestResult {
+    let repo_bindings = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("src")
+        .join("bindings.ts");
+    let bindings = fs::read_to_string(&repo_bindings)?;
+
+    let check = |wire: String, label: &str| {
+        assert!(
+            bindings.contains(&wire),
+            "apps/desktop/src/bindings.ts missing serde wire literal {wire} for {label}"
+        );
+    };
+
+    for v in [
+        VocalClassDto::Instrumental,
+        VocalClassDto::Chops,
+        VocalClassDto::Lead,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        VocalSourceDto::None,
+        VocalSourceDto::DspFallback,
+        VocalSourceDto::OnnxYamnet,
+        VocalSourceDto::OnnxSvd,
+        VocalSourceDto::ImportedPvdi,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        PhraseLabelDto::Intro,
+        PhraseLabelDto::Groove,
+        PhraseLabelDto::Verse,
+        PhraseLabelDto::Breakdown,
+        PhraseLabelDto::Buildup,
+        PhraseLabelDto::Drop,
+        PhraseLabelDto::Outro,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        FunctionalRoleDto::Opener,
+        FunctionalRoleDto::Roller,
+        FunctionalRoleDto::Bridge,
+        FunctionalRoleDto::PeakWeapon,
+        FunctionalRoleDto::Breather,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        DeckAutomationParamDto::EqLow,
+        DeckAutomationParamDto::EqMid,
+        DeckAutomationParamDto::EqHigh,
+        DeckAutomationParamDto::Filter,
+        DeckAutomationParamDto::Fader,
+        DeckAutomationParamDto::TrimDb,
+        DeckAutomationParamDto::PitchRatio,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        RampCurveDto::Linear,
+        RampCurveDto::EaseIn,
+        RampCurveDto::EaseOut,
+        RampCurveDto::SCurve,
+        RampCurveDto::EqualPower,
+        RampCurveDto::ExponentialDb,
+        RampCurveDto::StepAtEnd,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        TransitionArchetypeDto::BassSwap,
+        TransitionArchetypeDto::VocalMidScoop,
+        TransitionArchetypeDto::OutroActiveLoop,
+        TransitionArchetypeDto::HpfWashout,
+        TransitionArchetypeDto::LpfReveal,
+        TransitionArchetypeDto::DropSwap,
+        TransitionArchetypeDto::TempoGlideBlend,
+        TransitionArchetypeDto::BreakdownCut,
+        TransitionArchetypeDto::DoubleDrop,
+        TransitionArchetypeDto::QuickCut,
+        TransitionArchetypeDto::Custom,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        TransitionModeDto::BeatmatchedBlend,
+        TransitionModeDto::TempoGlide,
+        TransitionModeDto::LoopBridge,
+        TransitionModeDto::BreakdownHardCut,
+        TransitionModeDto::HalfDoubleTime,
+        TransitionModeDto::DoubleDrop,
+        TransitionModeDto::EchoOutCut,
+        TransitionModeDto::BackspinCut,
+        TransitionModeDto::QuickPhraseCut,
+        TransitionModeDto::WordplayBridge,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        LintCodeDto::E001VocalClash,
+        LintCodeDto::E002SubBassOverlap,
+        LintCodeDto::E003PhraseMisalign,
+        LintCodeDto::E004HarmonicClash,
+        LintCodeDto::E005PitchOrDetuneLimit,
+        LintCodeDto::W006EnergyCliff,
+        LintCodeDto::W007TailOverrun,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        LintSeverityDto::Off,
+        LintSeverityDto::Info,
+        LintSeverityDto::Warning,
+        LintSeverityDto::Error,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        HarmonicRelationDto::SameKey,
+        HarmonicRelationDto::Relative,
+        HarmonicRelationDto::Adjacent,
+        HarmonicRelationDto::EnergyBoostPlus2,
+        HarmonicRelationDto::SemitoneLiftPlus7,
+        HarmonicRelationDto::DiagonalMoodShift,
+        HarmonicRelationDto::EnergyDropMinus2,
+        HarmonicRelationDto::ParallelMode,
+        HarmonicRelationDto::AtonalExempt,
+        HarmonicRelationDto::Unknown,
+        HarmonicRelationDto::Clash,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        CurveVisualStateDto::Planned,
+        CurveVisualStateDto::GhostPending,
+        CurveVisualStateDto::Active,
+        CurveVisualStateDto::Completed,
+        CurveVisualStateDto::PreemptedManual,
+        CurveVisualStateDto::Aborted,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AuditionStatusDto::Staged,
+        AuditionStatusDto::Playing,
+        AuditionStatusDto::Completed,
+        AuditionStatusDto::Aborted,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        HardwareTargetProfileDto::Cdj3000,
+        HardwareTargetProfileDto::Cdj2000Nxs2,
+        HardwareTargetProfileDto::RekordboxDesktop,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        BakeResolutionDto::Apply,
+        BakeResolutionDto::ReplaceExisting,
+        BakeResolutionDto::RelocateToNextFreeSlot,
+        BakeResolutionDto::DowngradeToMemoryLoop,
+        BakeResolutionDto::Skip,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        CueCapCategoryDto::ActiveLoop,
+        CueCapCategoryDto::MemoryCue,
+        CueCapCategoryDto::HotCue,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        ProposedCueKindDto::MixInMemory,
+        ProposedCueKindDto::MixOutMemory,
+        ProposedCueKindDto::OutroActiveLoop,
+        ProposedCueKindDto::DropHotCue,
+        ProposedCueKindDto::SwapHotCue,
+        ProposedCueKindDto::Custom,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        OverrideSourceDto::UserUi,
+        OverrideSourceDto::AgentChat,
+        OverrideSourceDto::VoiceCopilot,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+
+    // Verify internally-tagged enum discriminators (`kind`) match serde_json wire strings.
+    let tagged_samples = vec![
+        serde_json::to_value(BakeItemStatusDto::Ready)?,
+        serde_json::to_value(BakeItemStatusDto::ActiveLoopCollision {
+            existing_in_time_ms: 1000,
+            existing_comment: String::new(),
+        })?,
+        serde_json::to_value(BakeItemStatusDto::HotCueSlotOverwrite {
+            slot_index: 0,
+            existing_in_time_ms: 1000,
+            existing_comment: String::new(),
+        })?,
+        serde_json::to_value(BakeItemStatusDto::MemoryCueTimeCollision {
+            existing_in_time_ms: 1000,
+            existing_comment: String::new(),
+        })?,
+        serde_json::to_value(BakeItemStatusDto::SlotCapExceeded {
+            category: CueCapCategoryDto::HotCue,
+            existing_count: 8,
+            proposed_count: 9,
+            cap: 8,
+        })?,
+        serde_json::to_value(BakeItemStatusDto::CdjPadOutOfRange {
+            slot_index: 9,
+            max_hot_cues: 8,
+        })?,
+        serde_json::to_value(BakeCuesTargetDto::AuditionCurrent)?,
+        serde_json::to_value(AuditionStateEvent::ParamTakenOver {
+            automation_group_id: 1,
+            deck: DeckIdDto::A,
+            param: DeckAutomationParamDto::Filter,
+        })?,
+        serde_json::to_value(AuditionStateEvent::BlendCompleted {
+            session_id: "s".to_owned(),
+            automation_group_id: 1,
+        })?,
+        serde_json::to_value(AuditionStateEvent::AutomationAborted {
+            automation_group_id: 1,
+        })?,
+        serde_json::to_value(AuditionStateEvent::AutomationUndone {
+            remaining_depth: 0,
+            label: None,
+        })?,
+    ];
+    for val in tagged_samples {
+        let kind = val
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing tagged kind field")?;
+        check(format!("\"{kind}\""), kind);
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn set_track_bar_one_reanchors_phrases_patches_anlz_and_hot_swaps_live_deck() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    // Synthesize a 16-second stereo track (~34 beats at 128 BPM) and run full Pass-1 MIR analysis.
+    let pcm = synthetic_sine_pcm(44_100, 16.0, 110.0)?;
+    let mut decoder = MemoryPcmDecoder::new(44_100, pcm.left.clone(), pcm.right.clone())?;
+    let track_uuid = TrackId::new();
+    let mut bundle = analyze_decoder(
+        &mut decoder,
+        &AnalysisConfig {
+            track_id: Some(track_uuid),
+            audio_path: Some("?/bar_one_test.wav".to_owned()),
+            ..AnalysisConfig::default()
+        },
+    )?;
+
+    // Attach a dense synthetic PVDI curve (`21.53 fps` for 16s = ~345 frames) to test RLE spans.
+    let mut levels = vec![0_u8; 345];
+    for lvl in &mut levels[40..95] {
+        *lvl = 3;
+    }
+    for lvl in &mut levels[180..220] {
+        *lvl = 2;
+    }
+    bundle.vocal_presence = Some(VocalPresence {
+        hop_samples: 1_024,
+        sample_rate_hz: 22_050,
+        levels,
+    });
+
+    let anlz_paths = write_anlz_cache(state.anlz_cache_dir(), track_uuid, &bundle)?;
+    let audio_file = tmp.path().join("bar_one_test.wav");
+    fs::write(&audio_file, b"RIFF0000WAVE")?;
+
+    let mut meta = make_track_metadata(&audio_file, "Bar One Test", "House DJ", 12_800, 16_000);
+    meta.id = track_uuid;
+    let mut upsert = TrackUpsert::from_metadata(meta);
+    upsert.anlz_dir = Some(anlz_paths.dir.display().to_string());
+    upsert.analyzed_at = Some(1_700_000_000);
+    let track_id = state.db().upsert_track(upsert)?;
+
+    let grid = bundle
+        .beat_grid
+        .clone()
+        .unwrap_or(make_regular_grid(12_800, 32)?);
+    state.db().replace_beat_grid(track_id, Some(grid.clone()))?;
+    if let Some(mir) = bundle.mir_features.clone() {
+        state
+            .db()
+            .upsert_track_mir(track_id, mir, bundle.phrases.clone())?;
+    }
+
+    // Load track onto Deck A so we verify live zero-redecode hot-swap on Set Bar 1.
+    state.load_deck_with_pcm(DeckId::A, track_id, Arc::new(pcm))?;
+
+    let mir_before = get_track_mir_service(&state, track_id)?;
+    assert!(mir_before.has_mir);
+    assert!(!mir_before.has_clap_embedding);
+    assert!(!mir_before.bar_one_verified);
+    assert_eq!(mir_before.vocal_spans.len(), 2);
+    let spans_json = serde_json::to_string(&mir_before.vocal_spans)?;
+    assert!(
+        spans_json.len() < 4_096,
+        "vocal spans payload must remain <4 KB, got {} bytes",
+        spans_json.len()
+    );
+
+    // Anchor Bar 1 onto beat index 2.
+    let target_beat = grid.entries[2];
+    let reanchored =
+        set_track_bar_one_service(&state, track_id, target_beat.time_ms, target_beat.time_us)?;
+    assert_eq!(reanchored.beat_grid.beat_num_offset, 2);
+    assert_eq!(reanchored.beat_grid.entries[2].beat_num, 1);
+    assert!(reanchored.mir.bar_one_verified);
+    assert!(!reanchored.mir.needs_bar_one_check);
+    assert!(reanchored.anlz_patched);
+    assert_eq!(reanchored.synced_decks, 1);
+
+    // Verify live Deck A received the updated beatgrid immediately without PCM re-decode.
+    let live_deck = state
+        .get_loaded_deck(DeckId::A)?
+        .ok_or("Deck A should remain loaded after Bar 1 reanchor")?;
+    assert_eq!(
+        live_deck
+            .track_data
+            .beat_grid
+            .as_ref()
+            .map(|g| g.beat_num_offset),
+        Some(2)
+    );
+
+    // Verify un-analyzed track gracefully returns placeholder MIR detail without error.
+    let raw_file = tmp.path().join("unanalyzed_mir.wav");
+    fs::write(&raw_file, b"raw")?;
+    let raw_id = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &raw_file,
+            "Unanalyzed",
+            "Artist",
+            12_800,
+            10_000,
+        )))?;
+    let raw_mir = get_track_mir_service(&state, raw_id)?;
+    assert!(!raw_mir.has_mir);
+    assert!(!raw_mir.has_clap_embedding);
+    assert_eq!(raw_mir.phrases.len(), 0);
+
+    // Also verify startup MIR backfill bootstraps a legacy track with ANLZ cache while preserving
+    // its existing beatgrid.
+    let legacy_uuid = TrackId::new();
+    let legacy_anlz = write_anlz_cache(state.anlz_cache_dir(), legacy_uuid, &bundle)?;
+    let legacy_file = tmp.path().join("legacy_unmounted_missing.wav");
+    let mut legacy_meta = make_track_metadata(&legacy_file, "Legacy ANLZ", "DJ", 12_800, 16_000);
+    legacy_meta.id = legacy_uuid;
+    let mut legacy_upsert = TrackUpsert::from_metadata(legacy_meta);
+    legacy_upsert.anlz_dir = Some(legacy_anlz.dir.display().to_string());
+    legacy_upsert.analyzed_at = Some(1_700_000_000);
+    let legacy_id = state.db().upsert_track(legacy_upsert)?;
+    let mut custom_grid = make_regular_grid(12_800, 32)?;
+    custom_grid.beat_num_offset = 1;
+    state.db().replace_beat_grid(legacy_id, Some(custom_grid))?;
+
+    let (boot_summary, _audio_summary) = state.run_startup_mir_backfill_once()?;
+    assert_eq!(boot_summary.updated, 1);
+    let legacy_mir = get_track_mir_service(&state, legacy_id)?;
+    assert!(legacy_mir.has_mir);
+    assert_eq!(legacy_mir.mir_version, 0);
+    assert_eq!(
+        state
+            .db()
+            .get_beat_grid(legacy_id)?
+            .map(|g| g.beat_num_offset),
+        Some(1)
+    );
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn audition_blend_full_headless_e2e_v2_telemetry_rewind_update_undo_and_bookmark_restore()
+-> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let path_p = tmp.path().join("pre_audition.wav");
+    let path_a = tmp.path().join("track_a_128.wav");
+    let path_b = tmp.path().join("track_b_123.wav");
+    fs::write(&path_p, b"p")?;
+    fs::write(&path_a, b"a")?;
+    fs::write(&path_b, b"b")?;
+
+    let id_p = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &path_p,
+            "Pre-Audition Track",
+            "Warmup DJ",
+            12_600,
+            12_000,
+        )))?;
+
+    let mut meta_a = make_track_metadata(&path_a, "Peak Roller A", "DJ A", 12_800, 30_000);
+    meta_a.key = Some(MusicalKey::Eb); // 5B
+    let id_a = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(meta_a))?;
+
+    let mut meta_b = make_track_metadata(&path_b, "Angel Dust B", "PAWSA", 12_300, 30_000);
+    meta_b.key = Some(MusicalKey::D); // 10B -> +1 semitone at 130 BPM = 5B (-4.2c)!
+    let id_b = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(meta_b))?;
+
+    state
+        .db()
+        .replace_beat_grid(id_p, Some(make_regular_grid(12_600, 24)?))?;
+    state
+        .db()
+        .replace_beat_grid(id_a, Some(make_regular_grid(12_800, 64)?))?;
+    state
+        .db()
+        .replace_beat_grid(id_b, Some(make_regular_grid(12_300, 64)?))?;
+
+    // 1. Verify dual-mode Key Lock ON vs OFF preview (123 -> 130 BPM snaps 10B -> 5B!).
+    let preview = compute_transition_preview_service(
+        &state,
+        &TransitionPreviewRequestDto {
+            track_a_id: id_a,
+            track_b_id: id_b,
+            target_bpm: Some(130.0),
+            style_profile_id: Some("house_marathon".to_owned()),
+            recipe_override: None,
+        },
+    )?;
+    assert_eq!(
+        preview.compat_key_lock_on.effective_key_camelot.as_deref(),
+        Some("10B")
+    );
+    assert_eq!(
+        preview.compat_key_lock_off.effective_key_camelot.as_deref(),
+        Some("5B")
+    );
+    assert!(preview.compat_key_lock_off.feasible);
+    assert!(!preview.compat_key_lock_off.in_dead_zone);
+    assert_ne!(preview.recipes.len(), 0);
+    assert_ne!(preview.curves_a.len(), 0);
+    assert_ne!(preview.curves_b.len(), 0);
+
+    // 2. Load Pre-Audition Track P onto Deck A with distinctive playhead/EQ/filter state.
+    let pcm_p = Arc::new(synthetic_sine_pcm(44_100, 12.0, 150.0)?);
+    state.load_deck_with_pcm(DeckId::A, id_p, pcm_p)?;
+    deck_seek_service(&state, DeckIdDto::A, 22_050)?;
+    mixer_set_eq_service(&state, DeckIdDto::A, -4.0, 1.5, -2.0)?;
+    mixer_set_filter_service(&state, DeckIdDto::A, 0.35)?;
+    let _ = state.render_headless_block(256)?;
+    let pre_snap = get_telemetry_snapshot_service(&state);
+    assert_eq!(pre_snap.deck_a.sample_pos, 22_050);
+    assert!((pre_snap.deck_a.eq_low_db - (-4.0)).abs() < 1e-3);
+    assert!((pre_snap.deck_a.filter_position - 0.35).abs() < 1e-3);
+
+    // 3. Pre-load Track A/B PCMs for headless testing, then run full Audition Blend lifecycle!
+    // First stage audition while Track P is on Deck A -> Bookmark slot 0 captures Track P.
+    // To avoid file decode in synthetic test, write valid short WAVs for Track A and Track B.
+    write_valid_stereo_wav(&path_a, 44_100, 20.0)?;
+    write_valid_stereo_wav(&path_b, 44_100, 20.0)?;
+
+    let blend_recipe = TransitionRecipeDto {
+        archetype: TransitionArchetypeDto::HpfWashout,
+        transition_mode: TransitionModeDto::BeatmatchedBlend,
+        mix_out_bar_a: 2,
+        mix_in_bar_b: 0,
+        blend_bars: 4,
+        bass_swap_offset_bars: Some(2),
+        key_lock_b: true,
+        target_bpm: 128.0,
+        bpm_glide_bars: 0,
+        outro_loop_a_bars: None,
+        eq_mid_scoop_b_db: 0.0,
+        filter_sweep_a: 0.65,
+        filter_sweep_b: 0.0,
+        overrides: Vec::new(),
+        label: Some("HPF Washout Test".to_owned()),
+        rationale: None,
+    };
+
+    let staged = stage_audition_blend_service(
+        &state,
+        &StageAuditionRequestDto {
+            track_a_id: id_a,
+            track_b_id: id_b,
+            recipe: blend_recipe.clone(),
+            pre_roll_bars: 1,
+            style_profile_id: Some("house_marathon".to_owned()),
+        },
+    )?;
+    assert_eq!(staged.status, AuditionStatusDto::Staged);
+    assert!(staged.can_restore_previous);
+    assert!(staged.deck_a_pre_roll_frame < staged.deck_a_mix_out_frame);
+
+    let playing = play_audition_blend_service(&state)?;
+    assert_eq!(playing.status, AuditionStatusDto::Playing);
+    assert!(playing.automation_group_id >= 1);
+
+    // Pump headless blocks across the 1-bar pre-roll (~1.875s @ 128 BPM) and past the 2-bar
+    // midpoint (~3.75s) to verify Deck B entry, fader crossfade, HPF sweep, AND EQ low swap
+    // all animate in the canonical 280 B `ODJT` V2 wire frame!
+    let mut saw_animated_fader = false;
+    let mut saw_animated_filter = false;
+    let mut saw_animated_eq = false;
+    let mut saw_deck_b_playing = false;
+
+    for _ in 0..850 {
+        let _ = state.render_headless_block(512)?;
+        let v2 = state.telemetry_reader().binary_frame_v2();
+        assert_eq!(v2.len(), TELEMETRY_BINARY_FRAME_V2_BYTES);
+        assert_eq!(&v2[0..4], b"ODJT");
+        assert_eq!(u16::from_le_bytes([v2[4], v2[5]]), ODJT_VERSION);
+        assert_eq!(u16::from_le_bytes([v2[6], v2[7]]), 280);
+        let wire_filter_a = f32::from_le_bytes([v2[132], v2[133], v2[134], v2[135]]);
+        let wire_fader_b = f32::from_le_bytes([v2[248], v2[249], v2[250], v2[251]]);
+        let wire_eq_low_b = f32::from_le_bytes([v2[232], v2[233], v2[234], v2[235]]);
+
+        let snap = get_telemetry_snapshot_service(&state);
+        assert!((wire_filter_a - snap.deck_a.filter_position).abs() < 1e-6);
+        assert!((wire_fader_b - snap.deck_b.fader).abs() < 1e-6);
+        assert!((wire_eq_low_b - snap.deck_b.eq_low_db).abs() < 1e-6);
+
+        if snap.deck_b.playing {
+            saw_deck_b_playing = true;
+        }
+        if snap.deck_b.fader > 0.05 && snap.deck_a.fader < 0.98 {
+            saw_animated_fader = true;
+        }
+        if snap.deck_a.filter_position > 0.05 {
+            saw_animated_filter = true;
+        }
+        if snap.deck_b.eq_low_db > -10.0 && !snap.deck_b.eq_low_kill && saw_deck_b_playing {
+            saw_animated_eq = true;
+        }
+        if saw_deck_b_playing && saw_animated_fader && saw_animated_filter && saw_animated_eq {
+            break;
+        }
+    }
+
+    assert!(
+        saw_deck_b_playing,
+        "Deck B should start playing automatically at mix_out_frame"
+    );
+    assert!(
+        saw_animated_fader,
+        "Deck A/B channel faders should animate during Audition Blend"
+    );
+    assert!(
+        saw_animated_filter,
+        "Deck A HPF filter should animate during HpfWashout Audition Blend"
+    );
+    assert!(
+        saw_animated_eq,
+        "Deck B Low EQ should unkill/swap across the blend midpoint in 280 B V2 telemetry"
+    );
+
+    // Verify manual Take Over on Deck A filter emits ParamTakenOver and preempts filter ramp.
+    mixer_set_filter_service(&state, DeckIdDto::A, -0.4)?;
+    let _ = state.render_headless_block(256)?;
+    let takeover_events = state.drain_audition_events();
+    assert!(takeover_events.iter().any(|ev| matches!(
+        ev,
+        AuditionStateEvent::ParamTakenOver {
+            deck: DeckIdDto::A,
+            param: DeckAutomationParamDto::Filter,
+            ..
+        }
+    )));
+    let snap_after_takeover = get_telemetry_snapshot_service(&state);
+    assert!((snap_after_takeover.deck_a.filter_position - (-0.4)).abs() < 1e-3);
+
+    // Test deck_sync_phase_service command path cleanly.
+    deck_sync_phase_service(&state, DeckIdDto::B)?;
+    let _ = state.render_headless_block(128)?;
+    assert!(get_telemetry_snapshot_service(&state).deck_b.sync_locked);
+
+    // 4. Rewind audition blend back to pre-roll and replay.
+    let rewound = rewind_audition_blend_service(&state, Some(1))?;
+    assert_eq!(rewound.status, AuditionStatusDto::Playing);
+    assert!(rewound.automation_group_id > playing.automation_group_id);
+    let _ = state.render_headless_block(256)?;
+
+    // 5. Live-update audition recipe to VocalMidScoop without losing Bookmark slot 0, and drive
+    // it to natural completion to verify `AuditionStateEvent::BlendCompleted` on `automation_sequence` delta!
+    let mut updated_recipe = blend_recipe;
+    updated_recipe.archetype = TransitionArchetypeDto::VocalMidScoop;
+    updated_recipe.blend_bars = 2;
+    updated_recipe.bass_swap_offset_bars = Some(1);
+    updated_recipe.eq_mid_scoop_b_db = -12.0;
+    updated_recipe.filter_sweep_a = 0.0;
+    let updated_session = update_audition_recipe_service(&state, &updated_recipe)?;
+    assert_eq!(updated_session.status, AuditionStatusDto::Playing);
+    assert_eq!(
+        updated_session.recipe.archetype,
+        TransitionArchetypeDto::VocalMidScoop
+    );
+
+    let mut prev_rt_snap = state.telemetry_reader().snapshot();
+    let mut saw_completed_event = false;
+    for _ in 0..900 {
+        let _ = state.render_headless_block(512)?;
+        let curr_rt_snap = state.telemetry_reader().snapshot();
+        let events = collect_audition_events_for_tick(
+            &state.audition_arc(),
+            &state.pending_audition_events_arc(),
+            Some(&prev_rt_snap),
+            &curr_rt_snap,
+        );
+        if events.iter().any(|ev| {
+            matches!(
+                ev,
+                AuditionStateEvent::BlendCompleted {
+                    automation_group_id,
+                    ..
+                } if *automation_group_id == updated_session.automation_group_id
+            )
+        }) {
+            saw_completed_event = true;
+            break;
+        }
+        prev_rt_snap = curr_rt_snap;
+    }
+    assert!(
+        saw_completed_event,
+        "expected BlendCompleted event once all ramps finish on RT thread"
+    );
+
+    // Re-arm once more so we also verify Esc abort on an active group.
+    let rearmed = rewind_audition_blend_service(&state, Some(1))?;
+    assert_eq!(rearmed.status, AuditionStatusDto::Playing);
+    let _ = state.render_headless_block(256)?;
+
+    // 6. Esc abort cancels active automation while preserving monitor duck.
+    let cancelled = abort_automation_service(&state, None)?;
+    assert!(cancelled >= 1);
+    let _ = state.render_headless_block(256)?;
+    assert_eq!(
+        get_telemetry_snapshot_service(&state).active_automation_group,
+        0
+    );
+
+    // 7. Cmd+Z undo pops UI metadata + RT 32-slot undo ring.
+    let undo_res = undo_last_automation_service(&state)?;
+    assert!(undo_res.undone);
+    assert!(undo_res.label.is_some());
+    let _ = state.render_headless_block(256)?;
+
+    // 8. Exit audition with restore_decks = true -> restores Track P & Bookmark slot 0!
+    exit_audition_blend_service(&state, true)?;
+    let _ = state.render_headless_block(256)?;
+
+    let restored_a = state
+        .get_loaded_deck(DeckId::A)?
+        .ok_or("Track P should be restored on Deck A")?;
+    assert_eq!(restored_a.db_track_id, id_p);
+    assert!(state.get_loaded_deck(DeckId::B)?.is_none());
+
+    let restored_snap = get_telemetry_snapshot_service(&state);
+    assert_eq!(restored_snap.deck_a.sample_pos, 22_050);
+    assert!((restored_snap.deck_a.eq_low_db - (-4.0)).abs() < 1e-3);
+    assert!((restored_snap.deck_a.filter_position - 0.35).abs() < 1e-3);
+
+    // Confirm V1 fallback frame constant still matches 152 B.
+    assert_eq!(
+        state.telemetry_reader().binary_frame().len(),
+        TELEMETRY_V1_FRAME_BYTES
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn preview_and_confirm_bake_cues_enforces_active_loop_collision_and_cdj3000_caps() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let path_a = tmp.path().join("bake_a.wav");
+    let path_b = tmp.path().join("bake_b.wav");
+    fs::write(&path_a, b"a")?;
+    fs::write(&path_b, b"b")?;
+
+    let id_a = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &path_a,
+            "Bake Track A",
+            "DJ A",
+            12_800,
+            60_000,
+        )))?;
+    let id_b = state
+        .db()
+        .upsert_track(TrackUpsert::from_metadata(make_track_metadata(
+            &path_b,
+            "Bake Track B",
+            "DJ B",
+            12_800,
+            60_000,
+        )))?;
+    state
+        .db()
+        .replace_beat_grid(id_a, Some(make_regular_grid(12_800, 128)?))?;
+    state
+        .db()
+        .replace_beat_grid(id_b, Some(make_regular_grid(12_800, 128)?))?;
+
+    // Seed an existing Active Loop on Track A so baking an OutroActiveLoop triggers a collision!
+    let _ = upsert_cue_service(
+        &state,
+        id_a,
+        CueInputDto {
+            slot: CueSlotDto::Memory,
+            is_active_loop: true,
+            in_time_ms: 40_000,
+            in_time_us: 0,
+            out_time_ms: Some(44_000),
+            out_time_us: 0,
+            color: None,
+            comment: "Existing Active Loop".to_owned(),
+            loop_fraction: Some(LoopFractionDto {
+                numerator: 8,
+                denominator: 1,
+            }),
+        },
+    )?;
+
+    // Seed Hot Cue Pad A (0) on Track B to trigger HotCueSlotOverwrite + relocation to Pad B (1).
+    let _ = upsert_cue_service(
+        &state,
+        id_b,
+        CueInputDto {
+            slot: CueSlotDto::Hot { index: 0 },
+            is_active_loop: false,
+            in_time_ms: 1_000,
+            in_time_us: 0,
+            out_time_ms: None,
+            out_time_us: 0,
+            color: None,
+            comment: "Existing Pad A".to_owned(),
+            loop_fraction: None,
+        },
+    )?;
+
+    // Load both tracks onto Decks A & B to confirm live hot-swap after bake.
+    let pcm = Arc::new(synthetic_sine_pcm(44_100, 4.0, 220.0)?);
+    state.load_deck_with_pcm(DeckId::A, id_a, Arc::clone(&pcm))?;
+    state.load_deck_with_pcm(DeckId::B, id_b, pcm)?;
+
+    let recipe = TransitionRecipeDto {
+        archetype: TransitionArchetypeDto::OutroActiveLoop,
+        transition_mode: TransitionModeDto::LoopBridge,
+        mix_out_bar_a: 8,
+        mix_in_bar_b: 0,
+        blend_bars: 8,
+        bass_swap_offset_bars: Some(4),
+        key_lock_b: true,
+        target_bpm: 128.0,
+        bpm_glide_bars: 0,
+        outro_loop_a_bars: Some(4),
+        eq_mid_scoop_b_db: 0.0,
+        filter_sweep_a: 0.0,
+        filter_sweep_b: 0.0,
+        overrides: Vec::new(),
+        label: None,
+        rationale: None,
+    };
+
+    let preview = preview_bake_cues_service(
+        &state,
+        &BakeCuesRequestDto {
+            target: BakeCuesTargetDto::TransitionPair {
+                track_a_id: id_a,
+                track_b_id: id_b,
+                recipe: recipe.clone(),
+            },
+            hardware_profile: HardwareTargetProfileDto::Cdj3000,
+        },
+    )?;
+
+    assert_eq!(preview.hardware_profile, HardwareTargetProfileDto::Cdj3000);
+    assert_eq!(preview.tracks.len(), 2);
+
+    let plan_a = &preview.tracks[0];
+    assert_eq!(plan_a.track_id, id_a);
+    assert_eq!(plan_a.active_loop_used, 1);
+    assert_eq!(plan_a.active_loop_cap, 1);
+    assert_eq!(plan_a.memory_cap, 10);
+    assert_eq!(plan_a.hot_cap, 8);
+    assert!(plan_a.existing_active_loop.is_some());
+    assert!(plan_a.has_conflicts);
+
+    let active_collision = plan_a
+        .items
+        .iter()
+        .find(|i| matches!(i.status, BakeItemStatusDto::ActiveLoopCollision { .. }))
+        .ok_or("expected ActiveLoopCollision on Track A")?;
+    assert!(
+        active_collision
+            .allowed_resolutions
+            .contains(&BakeResolutionDto::DowngradeToMemoryLoop)
+    );
+    assert!(
+        active_collision
+            .allowed_resolutions
+            .contains(&BakeResolutionDto::ReplaceExisting)
+    );
+
+    // Confirm baking with DowngradeToMemoryLoop on Track A (preserves existing Active Loop).
+    let commit = confirm_bake_cues_service(
+        &state,
+        &ConfirmBakeCuesRequestDto {
+            preview_id: preview.preview_id,
+            resolutions: vec![TrackBakeResolutionDto {
+                track_id: id_a,
+                item_decisions: vec![BakeItemDecisionDto {
+                    item_id: active_collision.item_id.clone(),
+                    resolution: BakeResolutionDto::DowngradeToMemoryLoop,
+                }],
+            }],
+        },
+    )?;
+
+    assert!(commit.cues_written >= 2);
+    assert_eq!(commit.cues_downgraded, 1);
+    assert!(commit.updated_track_ids.contains(&id_a));
+    assert!(commit.updated_track_ids.contains(&id_b));
+
+    // Verify Track A still obeys CDJ-3000 hard invariant: <= 1 Active Loop!
+    let cues_a = state.db().get_track_cues(id_a)?;
+    assert_eq!(cues_a.iter().filter(|c| c.cue.is_active_loop).count(), 1);
+    assert_eq!(cues_a.len(), 2);
+
+    // Verify live Deck A received the newly baked cue!
+    let live_a = state
+        .get_loaded_deck(DeckId::A)?
+        .ok_or("Deck A should remain loaded")?;
+    assert_eq!(live_a.track_data.cues.len(), 2);
+
+    // Now test CDJ-3000 8-Hot-Cue cap: fill all 8 pads (0..8) on Track B and preview BassSwap
+    // (which proposes Hot Cue Pad A for the swap pivot).
+    for pad in 1..8_u8 {
+        let _ = upsert_cue_service(
+            &state,
+            id_b,
+            CueInputDto {
+                slot: CueSlotDto::Hot { index: pad },
+                is_active_loop: false,
+                in_time_ms: 2_000 + u32::from(pad) * 1_000,
+                in_time_us: 0,
+                out_time_ms: None,
+                out_time_us: 0,
+                color: None,
+                comment: format!("Pad {pad}"),
+                loop_fraction: None,
+            },
+        )?;
+    }
+
+    let mut bass_swap = recipe;
+    bass_swap.archetype = TransitionArchetypeDto::BassSwap;
+    bass_swap.outro_loop_a_bars = None;
+    let cap_preview = preview_bake_cues_service(
+        &state,
+        &BakeCuesRequestDto {
+            target: BakeCuesTargetDto::TransitionPair {
+                track_a_id: id_a,
+                track_b_id: id_b,
+                recipe: bass_swap,
+            },
+            hardware_profile: HardwareTargetProfileDto::Cdj3000,
+        },
+    )?;
+    let plan_b_full = &cap_preview.tracks[1];
+    assert_eq!(plan_b_full.hot_used, 8);
+    assert_eq!(plan_b_full.hot_cap, 8);
+    let hot_conflict = plan_b_full
+        .items
+        .iter()
+        .find(|i| matches!(i.status, BakeItemStatusDto::HotCueSlotOverwrite { .. }))
+        .ok_or("expected HotCueSlotOverwrite when all 8 CDJ-3000 pads are full")?;
+    assert_eq!(hot_conflict.suggested_free_hot_slot, None);
+    assert_eq!(hot_conflict.default_resolution, BakeResolutionDto::Skip);
+
+    // Attempting `Apply` on a conflicting item must fail cleanly without mutating DB.
+    let bad_commit = confirm_bake_cues_service(
+        &state,
+        &ConfirmBakeCuesRequestDto {
+            preview_id: cap_preview.preview_id,
+            resolutions: vec![TrackBakeResolutionDto {
+                track_id: id_b,
+                item_decisions: vec![BakeItemDecisionDto {
+                    item_id: hot_conflict.item_id.clone(),
+                    resolution: BakeResolutionDto::Apply,
+                }],
+            }],
+        },
+    );
+    assert!(bad_commit.is_err());
+
+    Ok(())
 }

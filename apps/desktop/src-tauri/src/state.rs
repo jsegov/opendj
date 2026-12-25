@@ -2,23 +2,49 @@
 //! dual-deck `opendj-audio` engine (with graceful headless fallback), `DeckLoader`, background
 //! folder analysis tracking, and USB sync coordination.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use opendj_audio::{
-    AudioEngineHandle, AudioOutputConfig, AudioOutputStream, AudioRenderer, AutoCueMode, DeckId,
-    DeckLoader, DeckTrackData, DeckTrackOptions, EngineConfig, TelemetryReader, create_engine,
+use opendj_analyzer::{
+    AnalysisConfig, DspBeatTracker, DspVocalFallback, FourOnTheFloorSegmenter,
+    analyze_decoder_for_mir_backfill,
 };
-use opendj_core::TrackId;
-use opendj_db::LibraryDb;
-use opendj_decode::DecodedTrackPcm;
+use opendj_audio::{
+    AudioEngineHandle, AudioOutputConfig, AudioOutputStream, AudioRenderer, AutoCueMode,
+    AutomationGroupId, DeckId, DeckLoader, DeckTrackData, DeckTrackOptions, EngineConfig,
+    EngineTelemetrySnapshot, TelemetryReader, UNDO_STACK_CAPACITY, UndoPlayheadMode,
+    VOICE_DUCK_GROUP_ID, create_engine,
+};
+use opendj_core::{CURRENT_MIR_VERSION, TrackId};
+use opendj_db::{
+    AudioBackfillPayload, LibraryDb, MirBackfillSummary, TrackRecord, backfill_library_mir_with,
+    bootstrap_library_mir_from_anlz,
+};
+use opendj_decode::{DecodeOptions, DecodedTrackPcm, FfmpegDecoder};
 use opendj_export::{ARTWORK_CACHE_DIR_NAME, cache_artwork_thumbnail};
+use opendj_planner::{HardwareTargetProfile, TrackBakePreview};
 
+use crate::dto::{
+    AuditionSessionDto, AuditionStateEvent, AuditionStatusDto, AutomationCurveSegmentDto,
+    CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto, ModeCompatDto, TransitionLintDto,
+    TransitionRecipeDto,
+};
 use crate::error::{BackendError, Result};
+
+/// Maximum UI metadata entries retained in `AppState.automation_undo_stack` (matches
+/// `opendj-audio`'s 32-slot RT inline undo ring 1:1).
+pub const AUTOMATION_UNDO_UI_CAP: usize = UNDO_STACK_CAPACITY;
+
+/// Maximum pending CDJ cue-bake previews retained in memory for `confirm_bake_cues`.
+const MAX_PENDING_BAKE_PREVIEWS: usize = 8;
+
+/// Maximum pending `AuditionStateEvent` messages buffered for telemetry stream delivery.
+const MAX_PENDING_AUDITION_EVENTS: usize = 64;
 
 /// Keeps a platform `cpal` [`AudioOutputStream`] alive on a dedicated owner thread so [`AppState`]
 /// remains strictly `Send + Sync + 'static` across macOS, Linux, and Windows.
@@ -165,6 +191,137 @@ impl AnalysisCoordinator {
     }
 }
 
+/// Pre-audition deck snapshots preserved on first Audition Blend entry so `[Exit & Restore]`
+/// returns both decks without audio re-decoding alongside RT Bookmark slot `0`.
+#[derive(Debug, Clone, Default)]
+pub struct PreAuditionDeckSnapshot {
+    /// Track previously loaded on Deck A (`None` if Deck A was unloaded).
+    pub deck_a: Option<LoadedDeckEntry>,
+    /// Track previously loaded on Deck B (`None` if Deck B was unloaded).
+    pub deck_b: Option<LoadedDeckEntry>,
+}
+
+/// Active Phase-1 Audition Blend sandbox session stored inside [`AppState`].
+#[derive(Debug, Clone)]
+pub struct AuditionSessionState {
+    /// Unique session UUID string.
+    pub session_id: String,
+    /// Active automation group ID (`0` while staged before firing).
+    pub automation_group_id: AutomationGroupId,
+    /// Current lifecycle status.
+    pub status: AuditionStatusDto,
+    /// Outgoing Track A row ID (`tracks.id`).
+    pub track_a_id: i64,
+    /// Incoming Track B row ID (`tracks.id`).
+    pub track_b_id: i64,
+    /// Pre-roll length in 4/4 bars before `mix_out_bar_a`.
+    pub pre_roll_bars: u16,
+    /// Built-in style profile identifier.
+    pub style_profile_id: String,
+    /// Deck A staged pre-roll PCM frame.
+    pub deck_a_pre_roll_frame: u64,
+    /// Deck A exact mix-out trigger PCM frame.
+    pub deck_a_mix_out_frame: u64,
+    /// Deck B exact mix-in cue PCM frame.
+    pub deck_b_mix_in_frame: u64,
+    /// Active transition recipe.
+    pub recipe: TransitionRecipeDto,
+    /// Key Lock ON compatibility summary.
+    pub compat_key_lock_on: ModeCompatDto,
+    /// Key Lock OFF compatibility summary.
+    pub compat_key_lock_off: ModeCompatDto,
+    /// Resolved sample-accurate Deck A automation curve segments.
+    pub curves_a: Vec<AutomationCurveSegmentDto>,
+    /// Resolved sample-accurate Deck B automation curve segments.
+    pub curves_b: Vec<AutomationCurveSegmentDto>,
+    /// Lint diagnostics for the active recipe.
+    pub diagnostics: Vec<TransitionLintDto>,
+    /// Pre-audition Deck A/B tracks restored when exiting with `restore_decks = true`.
+    pub pre_audition_decks: PreAuditionDeckSnapshot,
+}
+
+impl AuditionSessionState {
+    /// Converts this internal session state into the wire [`AuditionSessionDto`].
+    #[must_use]
+    pub fn to_dto(&self) -> AuditionSessionDto {
+        AuditionSessionDto {
+            session_id: self.session_id.clone(),
+            automation_group_id: self.automation_group_id,
+            status: self.status,
+            track_a_id: self.track_a_id,
+            track_b_id: self.track_b_id,
+            pre_roll_bars: self.pre_roll_bars,
+            style_profile_id: self.style_profile_id.clone(),
+            deck_a_pre_roll_frame: self.deck_a_pre_roll_frame,
+            deck_a_mix_out_frame: self.deck_a_mix_out_frame,
+            deck_b_mix_in_frame: self.deck_b_mix_in_frame,
+            recipe: self.recipe.clone(),
+            compat_key_lock_on: self.compat_key_lock_on.clone(),
+            compat_key_lock_off: self.compat_key_lock_off.clone(),
+            curves_a: self.curves_a.clone(),
+            curves_b: self.curves_b.clone(),
+            diagnostics: self.diagnostics.clone(),
+            can_restore_previous: true,
+        }
+    }
+}
+
+/// UI-side undo metadata entry paired 1:1 with `opendj-audio`'s 32-slot RT undo ring.
+///
+/// DSP/transport state lives solely on the RT audio thread (single source of truth).
+#[derive(Debug, Clone)]
+pub struct AutomationUndoUiEntry {
+    /// Automation group ID pushed to the RT undo ring.
+    pub group_id: AutomationGroupId,
+    /// Human-readable label returned to the UI on `Cmd+Z`.
+    pub label: String,
+    /// Audition session snapshot active immediately prior to firing `group_id`.
+    pub prev_audition_session: Option<AuditionSessionState>,
+    /// Playhead restoration policy forwarded to `UndoLastAutomationGroup`.
+    pub playhead_mode: UndoPlayheadMode,
+}
+
+/// Cached CDJ cue-bake preview awaiting user confirmation via `confirm_bake_cues`.
+#[derive(Debug, Clone)]
+pub struct PendingBakePreview {
+    /// Unique preview token.
+    pub preview_id: String,
+    /// Hardware profile evaluated during preview.
+    pub hardware_profile: HardwareTargetProfile,
+    /// Ordered `(track_id, TrackBakePreview)` pairs matching `preview_bake_cues`.
+    pub tracks: Vec<(i64, TrackBakePreview)>,
+}
+
+/// Lightweight background coordinator for startup MIR bootstrap & audio-pass backfill.
+#[derive(Debug, Default)]
+pub struct MirBackfillCoordinator {
+    cancel_requested: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MirBackfillCoordinator {
+    fn set_worker(&self, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(prev) = guard.take()
+                && prev.is_finished()
+            {
+                let _ = prev.join();
+            }
+            *guard = Some(handle);
+        }
+    }
+
+    /// Signals cooperative cancellation and waits for the background MIR backfill thread to exit.
+    pub fn cancel_and_join(&self) {
+        self.cancel_requested.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Shared application state managed by Tauri (`app.manage(AppState)`).
 pub struct AppState {
     db: Arc<LibraryDb>,
@@ -177,7 +334,13 @@ pub struct AppState {
     loaded_decks: Arc<Mutex<[Option<LoadedDeckEntry>; 2]>>,
     playhead_sub_gen: Arc<AtomicU64>,
     analysis: Arc<AnalysisCoordinator>,
+    mir_backfill: Arc<MirBackfillCoordinator>,
     export_running: Arc<AtomicBool>,
+    audition: Arc<Mutex<Option<AuditionSessionState>>>,
+    automation_undo_stack: Mutex<VecDeque<AutomationUndoUiEntry>>,
+    next_automation_group: AtomicU32,
+    pending_audition_events: Arc<Mutex<VecDeque<AuditionStateEvent>>>,
+    pending_bake_previews: Mutex<VecDeque<PendingBakePreview>>,
     audio_output: Option<AudioOutputOwner>,
     headless_renderer: Option<Arc<Mutex<AudioRenderer>>>,
     headless_clock_ns: AtomicU64,
@@ -196,8 +359,9 @@ impl fmt::Debug for AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        // Stop any active playhead streaming loop and background analysis worker cleanly.
+        // Stop any active playhead streaming loop, MIR backfill, and background analysis cleanly.
         self.playhead_sub_gen.fetch_add(1, Ordering::AcqRel);
+        self.mir_backfill.cancel_and_join();
         self.analysis.request_cancel();
         self.analysis.join_worker();
     }
@@ -256,8 +420,9 @@ impl AppState {
         };
 
         let telemetry_reader = handle.telemetry_reader();
+        let mir_backfill = Arc::new(MirBackfillCoordinator::default());
 
-        Ok(Self {
+        let state = Self {
             db,
             data_dir,
             anlz_cache_dir,
@@ -268,11 +433,26 @@ impl AppState {
             loaded_decks: Arc::new(Mutex::new([None, None])),
             playhead_sub_gen: Arc::new(AtomicU64::new(0)),
             analysis: Arc::new(AnalysisCoordinator::default()),
+            mir_backfill,
             export_running: Arc::new(AtomicBool::new(false)),
+            audition: Arc::new(Mutex::new(None)),
+            automation_undo_stack: Mutex::new(VecDeque::with_capacity(AUTOMATION_UNDO_UI_CAP)),
+            next_automation_group: AtomicU32::new(1),
+            pending_audition_events: Arc::new(Mutex::new(VecDeque::new())),
+            pending_bake_previews: Mutex::new(VecDeque::with_capacity(MAX_PENDING_BAKE_PREVIEWS)),
             audio_output,
             headless_renderer,
             headless_clock_ns: AtomicU64::new(0),
-        })
+        };
+
+        // Keep desktop startup instant (<50 ms): spawn lightweight async MIR bootstrap/backfill
+        // only in live desktop launches (headless tests invoke `run_startup_mir_backfill_once`
+        // deterministically).
+        if try_live_audio {
+            state.spawn_startup_mir_backfill();
+        }
+
+        Ok(state)
     }
 
     /// Returns a reference to the local `SQLite` 3 WAL library database.
@@ -339,6 +519,277 @@ impl AppState {
     #[must_use]
     pub fn playhead_sub_gen(&self) -> &Arc<AtomicU64> {
         &self.playhead_sub_gen
+    }
+
+    /// Returns a cloned handle to the shared Phase-1 Audition session mutex for telemetry watchers.
+    #[must_use]
+    pub fn audition_arc(&self) -> Arc<Mutex<Option<AuditionSessionState>>> {
+        Arc::clone(&self.audition)
+    }
+
+    /// Returns a cloned handle to the pending [`AuditionStateEvent`] queue for telemetry watchers.
+    #[must_use]
+    pub fn pending_audition_events_arc(&self) -> Arc<Mutex<VecDeque<AuditionStateEvent>>> {
+        Arc::clone(&self.pending_audition_events)
+    }
+
+    /// Allocates the next non-zero [`AutomationGroupId`] (`1..=u32::MAX - 1`), skipping `0` and
+    /// [`VOICE_DUCK_GROUP_ID`] cleanly on wraparound.
+    #[must_use]
+    pub fn allocate_automation_group_id(&self) -> AutomationGroupId {
+        loop {
+            let id = self.next_automation_group.fetch_add(1, Ordering::AcqRel);
+            if id != 0 && id != VOICE_DUCK_GROUP_ID {
+                return id;
+            }
+        }
+    }
+
+    /// Returns a clone of the current Phase-1 Audition session, if active.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the audition mutex is poisoned.
+    pub fn get_audition_session(&self) -> Result<Option<AuditionSessionState>> {
+        let guard = self
+            .audition
+            .lock()
+            .map_err(|_| BackendError::Internal("audition session mutex poisoned".to_owned()))?;
+        Ok(guard.clone())
+    }
+
+    /// Replaces the active Phase-1 Audition session state.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the audition mutex is poisoned.
+    pub fn set_audition_session(&self, session: Option<AuditionSessionState>) -> Result<()> {
+        let mut guard = self
+            .audition
+            .lock()
+            .map_err(|_| BackendError::Internal("audition session mutex poisoned".to_owned()))?;
+        *guard = session;
+        Ok(())
+    }
+
+    /// Takes and clears the active Phase-1 Audition session state.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the audition mutex is poisoned.
+    pub fn take_audition_session(&self) -> Result<Option<AuditionSessionState>> {
+        let mut guard = self
+            .audition
+            .lock()
+            .map_err(|_| BackendError::Internal("audition session mutex poisoned".to_owned()))?;
+        Ok(guard.take())
+    }
+
+    /// Pushes a UI undo metadata entry onto the bounded 32-slot `automation_undo_stack`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the undo stack mutex is poisoned.
+    pub fn push_automation_undo_entry(&self, entry: AutomationUndoUiEntry) -> Result<usize> {
+        let mut guard = self.automation_undo_stack.lock().map_err(|_| {
+            BackendError::Internal("automation undo stack mutex poisoned".to_owned())
+        })?;
+        if guard.len() >= AUTOMATION_UNDO_UI_CAP {
+            let _ = guard.pop_front();
+        }
+        guard.push_back(entry);
+        Ok(guard.len())
+    }
+
+    /// Pops the most recent UI undo metadata entry and returns `(entry, remaining_depth)`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the undo stack mutex is poisoned.
+    pub fn pop_automation_undo_entry(&self) -> Result<(Option<AutomationUndoUiEntry>, usize)> {
+        let mut guard = self.automation_undo_stack.lock().map_err(|_| {
+            BackendError::Internal("automation undo stack mutex poisoned".to_owned())
+        })?;
+        let popped = guard.pop_back();
+        Ok((popped, guard.len()))
+    }
+
+    /// Queues an [`AuditionStateEvent`] for delivery on the playhead telemetry stream (and direct
+    /// inspection in headless tests).
+    pub fn push_audition_event(&self, event: AuditionStateEvent) {
+        if let Ok(mut guard) = self.pending_audition_events.lock() {
+            if guard.len() >= MAX_PENDING_AUDITION_EVENTS {
+                let _ = guard.pop_front();
+            }
+            guard.push_back(event);
+        }
+    }
+
+    /// Drains all currently queued [`AuditionStateEvent`]s in FIFO order.
+    #[must_use]
+    pub fn drain_audition_events(&self) -> Vec<AuditionStateEvent> {
+        self.pending_audition_events
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut guard| guard.drain(..).collect())
+    }
+
+    /// Records a manual slider/knob Take Over on `(deck, param)` when an audition group is
+    /// actively driving that parameter, dimming matching curves and queuing
+    /// [`AuditionStateEvent::ParamTakenOver`].
+    pub fn record_manual_take_over(
+        &self,
+        deck: DeckIdDto,
+        param: DeckAutomationParamDto,
+        snapshot: &EngineTelemetrySnapshot,
+    ) {
+        let deck_tel = match deck {
+            DeckIdDto::A => snapshot.deck_a,
+            DeckIdDto::B => snapshot.deck_b,
+        };
+        let core_param: opendj_core::DeckAutomationParam = param.into();
+        let bit = core_param.telemetry_mask_bit();
+        let group_id = if deck_tel.active_automation_group != 0 {
+            deck_tel.active_automation_group
+        } else {
+            snapshot.active_automation_group
+        };
+        let rt_automated = group_id != 0 && (deck_tel.automated_param_mask & bit) != 0;
+
+        let mut session_group = 0_u32;
+        if let Ok(mut guard) = self.audition.lock()
+            && let Some(session) = guard.as_mut()
+            && session.status == AuditionStatusDto::Playing
+        {
+            let curves = match deck {
+                DeckIdDto::A => &mut session.curves_a,
+                DeckIdDto::B => &mut session.curves_b,
+            };
+            let mut matched = false;
+            for seg in curves.iter_mut() {
+                if seg.param == param
+                    && matches!(
+                        seg.visual_state,
+                        CurveVisualStateDto::Active | CurveVisualStateDto::GhostPending
+                    )
+                {
+                    seg.visual_state = CurveVisualStateDto::PreemptedManual;
+                    matched = true;
+                }
+            }
+            if matched {
+                session_group = session.automation_group_id;
+            }
+        }
+
+        let effective_group = if group_id != 0 {
+            group_id
+        } else {
+            session_group
+        };
+        if (rt_automated || session_group != 0) && effective_group != 0 {
+            tracing::info!(
+                automation_group_id = effective_group,
+                ?deck,
+                ?param,
+                "manual Take Over preempted automated parameter"
+            );
+            self.push_audition_event(AuditionStateEvent::ParamTakenOver {
+                automation_group_id: effective_group,
+                deck,
+                param,
+            });
+        }
+    }
+
+    /// Stores a pending CDJ cue-bake preview for subsequent `confirm_bake_cues`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the preview cache mutex is poisoned.
+    pub fn store_bake_preview(&self, preview: PendingBakePreview) -> Result<()> {
+        let mut guard = self
+            .pending_bake_previews
+            .lock()
+            .map_err(|_| BackendError::Internal("bake preview cache mutex poisoned".to_owned()))?;
+        if guard.len() >= MAX_PENDING_BAKE_PREVIEWS {
+            let _ = guard.pop_front();
+        }
+        guard.push_back(preview);
+        Ok(())
+    }
+
+    /// Looks up a pending CDJ cue-bake preview by `preview_id` without removing it.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the preview cache mutex is poisoned.
+    pub fn get_bake_preview(&self, preview_id: &str) -> Result<Option<PendingBakePreview>> {
+        let guard = self
+            .pending_bake_previews
+            .lock()
+            .map_err(|_| BackendError::Internal("bake preview cache mutex poisoned".to_owned()))?;
+        Ok(guard.iter().find(|p| p.preview_id == preview_id).cloned())
+    }
+
+    /// Removes a committed CDJ cue-bake preview by `preview_id`.
+    pub fn remove_bake_preview(&self, preview_id: &str) {
+        if let Ok(mut guard) = self.pending_bake_previews.lock() {
+            guard.retain(|p| p.preview_id != preview_id);
+        }
+    }
+
+    /// Resolves the canonical local ANLZ cache directory for `track`, preferring `track.anlz_dir`
+    /// when it contains an ANLZ file and falling back to `<anlz_cache_dir>/<uuid shard>`.
+    #[must_use]
+    pub fn resolve_track_anlz_dir(&self, track: &TrackRecord) -> PathBuf {
+        let (prefix, rest) = track.metadata.id.local_anlz_shard();
+        let default_dir = self.anlz_cache_dir.join(prefix).join(rest);
+        track
+            .anlz_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.join("ANLZ0000.DAT").is_file()
+                    || p.join("ANLZ0000.EXT").is_file()
+                    || p.join("ANLZ0000.2EX").is_file()
+            })
+            .unwrap_or(default_dir)
+    }
+
+    /// Runs a single bounded startup MIR backfill pass (Path B offline ANLZ bootstrap +
+    /// cooperative Path A audio-pass backfill for mounted files, strictly preserving existing
+    /// user beatgrids).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Db`] if querying the backfill queue fails.
+    pub fn run_startup_mir_backfill_once(
+        &self,
+    ) -> Result<(MirBackfillSummary, MirBackfillSummary)> {
+        run_startup_mir_backfill_pass(&self.db, &self.mir_backfill.cancel_requested)
+    }
+
+    /// Spawns the lightweight background startup MIR bootstrap/backfill worker thread so app
+    /// startup stays instant (`<50 ms`).
+    pub fn spawn_startup_mir_backfill(&self) {
+        let db = Arc::clone(&self.db);
+        let coordinator = Arc::clone(&self.mir_backfill);
+        let cancel = Arc::clone(&self.mir_backfill);
+        if let Ok(handle) = thread::Builder::new()
+            .name("opendj-mir-backfill".to_owned())
+            .spawn(
+                move || match run_startup_mir_backfill_pass(&db, &cancel.cancel_requested) {
+                    Ok((boot, audio)) => {
+                        if boot.updated > 0 || audio.updated > 0 {
+                            tracing::info!(
+                                anlz_bootstrapped = boot.updated,
+                                audio_backfilled = audio.updated,
+                                audio_patched = audio.anlz_patched,
+                                "background startup MIR backfill finished"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "background startup MIR backfill failed");
+                    }
+                },
+            )
+        {
+            coordinator.set_worker(handle);
+        }
     }
 
     /// Returns `true` if a live `cpal` host audio output stream is active.
@@ -697,4 +1148,125 @@ fn migrate_inline_artwork_if_needed(db: &LibraryDb, db_path: &Path, artwork_cach
             "externalized legacy inline artwork blobs to artwork_cache and compacted opendj.db"
         );
     }
+}
+
+/// Inspects consecutive lock-free telemetry snapshots for `automation_sequence` deltas, updating
+/// [`AuditionSessionState`] on natural RT end-of-blend completion and draining all queued
+/// [`AuditionStateEvent`] notifications.
+#[must_use]
+pub fn collect_audition_events_for_tick(
+    audition_lock: &Mutex<Option<AuditionSessionState>>,
+    pending_events_lock: &Mutex<VecDeque<AuditionStateEvent>>,
+    prev: Option<&EngineTelemetrySnapshot>,
+    curr: &EngineTelemetrySnapshot,
+) -> Vec<AuditionStateEvent> {
+    let mut out = pending_events_lock
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut q| q.drain(..).collect());
+
+    if let Some(prev_snap) = prev
+        && curr.automation_sequence != prev_snap.automation_sequence
+        && prev_snap.active_automation_group != 0
+        && curr.active_automation_group == 0
+        && let Ok(mut guard) = audition_lock.lock()
+        && let Some(session) = guard.as_mut()
+        && session.status == AuditionStatusDto::Playing
+        && session.automation_group_id == prev_snap.active_automation_group
+    {
+        session.status = AuditionStatusDto::Completed;
+        for seg in session
+            .curves_a
+            .iter_mut()
+            .chain(session.curves_b.iter_mut())
+        {
+            if matches!(
+                seg.visual_state,
+                CurveVisualStateDto::Active | CurveVisualStateDto::GhostPending
+            ) {
+                seg.visual_state = CurveVisualStateDto::Completed;
+            }
+        }
+        tracing::info!(
+            session_id = %session.session_id,
+            automation_group_id = prev_snap.active_automation_group,
+            "audition blend completed on RT audio engine"
+        );
+        out.push(AuditionStateEvent::BlendCompleted {
+            session_id: session.session_id.clone(),
+            automation_group_id: prev_snap.active_automation_group,
+        });
+    }
+
+    out
+}
+
+/// Runs Path B offline ANLZ-only bootstrap (`mir_version = 0`) followed by cooperative Path A
+/// audio-pass MIR backfill on mounted audio files (strictly preserving existing user beatgrids).
+fn run_startup_mir_backfill_pass(
+    db: &LibraryDb,
+    cancel_requested: &AtomicBool,
+) -> Result<(MirBackfillSummary, MirBackfillSummary)> {
+    if cancel_requested.load(Ordering::Acquire) {
+        return Ok((MirBackfillSummary::default(), MirBackfillSummary::default()));
+    }
+
+    let bootstrap_summary = bootstrap_library_mir_from_anlz(db, 500)?;
+    if cancel_requested.load(Ordering::Acquire) {
+        return Ok((bootstrap_summary, MirBackfillSummary::default()));
+    }
+
+    let cfg = AnalysisConfig::default();
+    let beat_tracker = DspBeatTracker;
+    let vocal_detector = DspVocalFallback;
+    let segmenter = FourOnTheFloorSegmenter;
+
+    let audio_summary =
+        backfill_library_mir_with(db, CURRENT_MIR_VERSION, 64, |track_ref, existing_grid| {
+            if cancel_requested.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let audio_path = Path::new(&track_ref.file_path);
+            if !audio_path.is_file() {
+                // Skip unmounted drives cleanly without failing.
+                return Ok(None);
+            }
+            let mut decoder = match FfmpegDecoder::open_with_options(
+                audio_path,
+                DecodeOptions {
+                    target_sample_rate: Some(44_100),
+                    compute_hash: false,
+                    capture_seek_index: false,
+                },
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    tracing::debug!(
+                        track_id = track_ref.track_id,
+                        path = %audio_path.display(),
+                        %err,
+                        "skipping audio MIR backfill for unreadable track"
+                    );
+                    return Ok(None);
+                }
+            };
+
+            let out = analyze_decoder_for_mir_backfill(
+                &mut decoder,
+                &cfg,
+                existing_grid,
+                &beat_tracker,
+                &vocal_detector,
+                &segmenter,
+            )
+            .map_err(|err| opendj_db::DbError::InvalidArgument(err.to_string()))?;
+
+            Ok(Some(AudioBackfillPayload {
+                mir_features: out.mir_features,
+                phrases: out.phrases,
+                song_structure: out.song_structure,
+                vocal_presence: out.vocal_presence,
+            }))
+        })?;
+
+    Ok((bootstrap_summary, audio_summary))
 }

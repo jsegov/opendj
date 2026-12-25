@@ -7,6 +7,7 @@ use opendj_db::DbError;
 use opendj_decode::DecodeError;
 use opendj_export::ExportError;
 use opendj_formats::FormatError;
+use opendj_planner::PlannerError;
 use thiserror::Error;
 
 /// Convenience result alias for desktop backend operations.
@@ -46,6 +47,10 @@ pub enum BackendError {
     /// USB export / incremental sync failure.
     #[error("export error: {0}")]
     Export(#[from] ExportError),
+
+    /// Deterministic transition planner, linter, or cue-baking failure.
+    #[error("planner error: {0}")]
+    Planner(#[from] PlannerError),
 
     /// Requested entity (track, playlist, cue, beatgrid) does not exist.
     #[error("not found: {0}")]

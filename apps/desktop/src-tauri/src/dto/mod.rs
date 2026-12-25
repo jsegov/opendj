@@ -1,6 +1,12 @@
 //! Typed IPC Data Transfer Objects (DTOs) and Tauri events annotated with `specta::Type` for
 //! zero-drift TypeScript binding generation (`apps/desktop/src/bindings.ts`).
 
+pub mod audition;
+pub mod mir;
+
+pub use audition::*;
+pub use mir::*;
+
 use opendj_audio::{
     DeckId, DeckPlaybackFlags, DeckTelemetry, EngineTelemetrySnapshot, QuantizeResolution,
 };
@@ -880,8 +886,9 @@ impl From<DeckPlaybackFlags> for DeckPlaybackFlagsDto {
     }
 }
 
-/// Real-time per-deck telemetry snapshot.
+/// Real-time per-deck telemetry snapshot (`ODJT` V2 fields included alongside V1 prefix).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DeckTelemetryDto {
     /// Current playhead sample frame index.
     pub sample_pos: u64,
@@ -915,6 +922,48 @@ pub struct DeckTelemetryDto {
     pub flags: DeckPlaybackFlagsDto,
     /// Monotonic host/audio output timestamp in nanoseconds.
     pub host_timestamp_ns: u64,
+    /// Low EQ band kill switch active (`ODJT` V2 `flags` bit 6).
+    pub eq_low_kill: bool,
+    /// Mid EQ band kill switch active (`ODJT` V2 `flags` bit 7).
+    pub eq_mid_kill: bool,
+    /// High EQ band kill switch active (`ODJT` V2 `flags` bit 8).
+    pub eq_high_kill: bool,
+    /// Continuous BPM/phase sync locked to the opposite deck (`ODJT` V2 `flags` bit 9).
+    pub sync_locked: bool,
+    /// Continuous sync aligns 4-beat downbeat phase (`ODJT` V2 `flags` bit 10).
+    pub sync_align_downbeat: bool,
+    /// Per-deck `AutoGain` enabled (`ODJT` V2 `flags` bit 11).
+    pub auto_gain_enabled: bool,
+    /// Bitmask of currently automated deck parameters (`b0..6`: `eq_low..pitch_ratio`).
+    pub automated_param_mask: u32,
+    /// Live post-automation Low isolator EQ gain in dB.
+    pub eq_low_db: f32,
+    /// Live post-automation Mid isolator EQ gain in dB.
+    pub eq_mid_db: f32,
+    /// Live post-automation High isolator EQ gain in dB.
+    pub eq_high_db: f32,
+    /// Live post-automation bipolar ZDF-SVF filter position (`[-1.0, +1.0]`).
+    pub filter_position: f32,
+    /// Live filter resonance `Q * 100` (e.g. `141` for `sqrt(2)`).
+    pub filter_q_x100: u16,
+    /// Live post-automation channel fader (`[0.0, 1.0]`).
+    pub fader: f32,
+    /// Live post-automation input trim in dB (`[-24.0, +12.0]`).
+    pub trim_db: f32,
+    /// Fractional beat phase in `[0.0, 1.0)`.
+    pub beat_phase: f32,
+    /// Zero-based beatgrid index (`null` if no beatgrid).
+    pub beat_index: Option<u32>,
+    /// 1-based beat within the bar (`1..=4`, `0` if no beatgrid).
+    pub beat_in_bar: u8,
+    /// Beats per bar (`4` when beatgrid present, `0` if none).
+    pub bar_beats: u8,
+    /// Number of armed pending actions/ramps on this deck (`0..=64`).
+    pub pending_action_count: u8,
+    /// Active DJ automation group driving this deck (`0` = none).
+    pub active_automation_group: u32,
+    /// Earliest armed `AtDeckFrame` on this deck (`null` if none).
+    pub next_scheduled_frame: Option<u64>,
 }
 
 impl From<DeckTelemetry> for DeckTelemetryDto {
@@ -936,12 +985,34 @@ impl From<DeckTelemetry> for DeckTelemetryDto {
             track_loaded: t.track_loaded,
             flags: t.flags.into(),
             host_timestamp_ns: t.host_timestamp_ns,
+            eq_low_kill: t.eq_low_kill,
+            eq_mid_kill: t.eq_mid_kill,
+            eq_high_kill: t.eq_high_kill,
+            sync_locked: t.sync_locked,
+            sync_align_downbeat: t.sync_align_downbeat,
+            auto_gain_enabled: t.auto_gain_enabled,
+            automated_param_mask: t.automated_param_mask,
+            eq_low_db: t.eq_low_db,
+            eq_mid_db: t.eq_mid_db,
+            eq_high_db: t.eq_high_db,
+            filter_position: t.filter_position,
+            filter_q_x100: t.filter_q_x100,
+            fader: t.fader,
+            trim_db: t.trim_db,
+            beat_phase: t.beat_phase,
+            beat_index: t.beat_index,
+            beat_in_bar: t.beat_in_bar,
+            bar_beats: t.bar_beats,
+            pending_action_count: t.pending_action_count,
+            active_automation_group: t.active_automation_group,
+            next_scheduled_frame: t.next_scheduled_frame,
         }
     }
 }
 
 /// Complete dual-deck + master telemetry snapshot returned by `get_telemetry_snapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TelemetrySnapshotDto {
     /// Deck A telemetry.
     pub deck_a: DeckTelemetryDto,
@@ -959,6 +1030,26 @@ pub struct TelemetrySnapshotDto {
     pub host_timestamp_ns: u64,
     /// Monotonic publish sequence counter.
     pub sequence: u64,
+    /// Master output gain in dB (`[-60.0, +6.0]`).
+    pub master_gain_db: f32,
+    /// Monitor ducking attenuation in dB (`[-60.0, 0.0]`).
+    pub master_monitor_duck_db: f32,
+    /// Active DJ automation group (`0` = none; excludes `VOICE_DUCK_GROUP_ID`).
+    pub active_automation_group: u32,
+    /// Count of active/armed non-voice ramps (`0..=32`).
+    pub active_ramp_count: u8,
+    /// Count of pending scheduled actions (`0..=32`).
+    pub pending_action_count: u8,
+    /// Whether the crossfader is currently driven by automation.
+    pub crossfader_automated: bool,
+    /// Whether master gain is currently driven by automation.
+    pub master_gain_automated: bool,
+    /// Whether monitor ducking is currently active.
+    pub monitor_duck_active: bool,
+    /// Whether at least one undo snapshot is available in the 32-slot RT undo ring.
+    pub undo_available: bool,
+    /// Monotonic automation state-change counter (trigger/complete/cancel/take-over/undo).
+    pub automation_sequence: u32,
 }
 
 impl From<EngineTelemetrySnapshot> for TelemetrySnapshotDto {
@@ -972,6 +1063,16 @@ impl From<EngineTelemetrySnapshot> for TelemetrySnapshotDto {
             output_sample_rate_hz: s.output_sample_rate_hz,
             host_timestamp_ns: s.host_timestamp_ns,
             sequence: s.sequence,
+            master_gain_db: s.master_gain_db,
+            master_monitor_duck_db: s.master_monitor_duck_db,
+            active_automation_group: s.active_automation_group,
+            active_ramp_count: s.active_ramp_count,
+            pending_action_count: s.pending_action_count,
+            crossfader_automated: s.crossfader_automated,
+            master_gain_automated: s.master_gain_automated,
+            monitor_duck_active: s.monitor_duck_active,
+            undo_available: s.undo_available,
+            automation_sequence: s.automation_sequence,
         }
     }
 }

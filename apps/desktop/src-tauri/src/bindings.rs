@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use opendj_audio::TELEMETRY_BINARY_FRAME_BYTES;
+use opendj_audio::{ODJT_VERSION, TELEMETRY_FRAME_BYTES, TELEMETRY_V1_FRAME_BYTES};
+use opendj_core::{BAR_ONE_CHECK_CONFIDENCE_THRESHOLD, VOICE_DUCK_GROUP_ID};
 use specta_typescript::{BigIntExportBehavior, Typescript};
 use tauri_specta::{Builder, collect_commands, collect_events};
 
@@ -13,8 +14,8 @@ use crate::binary::{
     ODJW_FLAG_PWAV, ODJW_FLAG_PWV3, ODJW_FLAG_PWV4, ODJW_FLAG_PWV5, ODJW_FLAG_PWV6, ODJW_FLAG_PWV7,
     ODJW_HEADER_BYTES, ODJW_VERSION,
 };
-use crate::commands::{audio, cues, export, library, waveforms};
-use crate::dto::AnalysisProgressEvent;
+use crate::commands::{audio, audition, cues, export, library, mir, waveforms};
+use crate::dto::{AnalysisProgressEvent, AuditionStateEvent};
 use crate::error::{BackendError, Result};
 
 /// File header prepended to generated `apps/desktop/src/bindings.ts` so Biome and `ESLint` ignore
@@ -48,7 +49,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             library::import_rekordbox_xml,
             // Raw Binary Waveform IPC
             waveforms::get_track_waveforms,
-            // Dual-Deck Audio & Telemetry
+            // Dual-Deck Audio & 280B V2 Telemetry
             audio::load_deck,
             audio::deck_play_pause,
             audio::deck_cue,
@@ -56,6 +57,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             audio::deck_set_pitch,
             audio::deck_set_key_lock,
             audio::deck_sync,
+            audio::deck_sync_phase,
             audio::deck_beat_jump,
             audio::deck_trigger_hot_cue,
             audio::deck_set_hot_cue,
@@ -64,6 +66,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             audio::deck_exit_loop,
             audio::deck_set_quantize,
             audio::mixer_set_eq,
+            audio::mixer_set_filter,
             audio::mixer_set_fader,
             audio::mixer_set_crossfader,
             audio::mixer_set_master,
@@ -73,12 +76,26 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             cues::upsert_cue,
             cues::delete_cue,
             cues::update_beat_grid,
+            // Phase 1 MIR & Bar-1 Re-Anchoring
+            mir::get_track_mir,
+            mir::set_track_bar_one,
+            // Phase 1 Audition Blend, Transition Preview, CDJ Cue Bake & Safety Undo/Abort
+            audition::compute_transition_preview,
+            audition::stage_audition_blend,
+            audition::play_audition_blend,
+            audition::rewind_audition_blend,
+            audition::update_audition_recipe,
+            audition::exit_audition_blend,
+            audition::preview_bake_cues,
+            audition::confirm_bake_cues,
+            audition::abort_automation,
+            audition::undo_last_automation,
             // USB Sync Manager
             export::list_mounted_volumes,
             export::preview_usb_export,
             export::run_usb_export,
         ])
-        .events(collect_events![AnalysisProgressEvent])
+        .events(collect_events![AnalysisProgressEvent, AuditionStateEvent])
 }
 
 /// Renders deterministic TypeScript IPC bindings (`apps/desktop/src/bindings.ts`) and writes them
@@ -104,7 +121,7 @@ pub fn export_typescript_bindings(output_path: impl AsRef<Path>) -> Result<()> {
     }
     let _ = writeln!(
         rendered,
-        "\n/** OpenDJ binary IPC protocol constants (deterministic order) **/\n"
+        "\n/** OpenDJ binary IPC & MIR protocol constants (deterministic order) **/\n"
     );
     let _ = writeln!(
         rendered,
@@ -140,7 +157,23 @@ pub fn export_typescript_bindings(output_path: impl AsRef<Path>) -> Result<()> {
     );
     let _ = writeln!(
         rendered,
-        "export const TELEMETRY_FRAME_BYTES = {TELEMETRY_BINARY_FRAME_BYTES} as const;"
+        "export const ODJT_VERSION = {ODJT_VERSION} as const;"
+    );
+    let _ = writeln!(
+        rendered,
+        "export const TELEMETRY_V1_FRAME_BYTES = {TELEMETRY_V1_FRAME_BYTES} as const;"
+    );
+    let _ = writeln!(
+        rendered,
+        "export const TELEMETRY_FRAME_BYTES = {TELEMETRY_FRAME_BYTES} as const;"
+    );
+    let _ = writeln!(
+        rendered,
+        "export const BAR_ONE_CHECK_CONFIDENCE_THRESHOLD = {BAR_ONE_CHECK_CONFIDENCE_THRESHOLD} as const;"
+    );
+    let _ = writeln!(
+        rendered,
+        "export const VOICE_DUCK_GROUP_ID = {VOICE_DUCK_GROUP_ID} as const;"
     );
 
     let path = output_path.as_ref();
