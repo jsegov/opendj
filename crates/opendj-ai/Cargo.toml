@@ -1,0 +1,47 @@
+[package]
+name = "opendj-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rig-based AI Set IDE orchestrator, toolset, keychain secrets, observability hooks, and eval harness for open-dj."
+
+[features]
+default = []
+otel = [
+  "dep:opentelemetry",
+  "dep:opentelemetry_sdk",
+  "dep:opentelemetry-otlp",
+  "dep:tracing-opentelemetry",
+]
+
+[dependencies]
+futures.workspace = true
+hex.workspace = true
+json-patch.workspace = true
+keyring-core.workspace = true
+opendj-core.workspace = true
+opendj-db.workspace = true
+opendj-planner.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+rig-agent.workspace = true
+rig-core.workspace = true
+schemars.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[lints]
+workspace = true
