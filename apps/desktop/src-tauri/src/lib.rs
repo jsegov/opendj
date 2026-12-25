@@ -1,8 +1,10 @@
-//! Tauri v2 desktop backend for `open-dj` (Phase 5A).
+//! Tauri v2 desktop backend for `open-dj`.
 //!
 //! Provides:
 //! - Zero-drift `tauri-specta` typed IPC commands & events (`apps/desktop/src/bindings.ts`)
-//! - Raw binary `ArrayBuffer` waveform (`ODJW`) and 152-byte 120 fps playhead telemetry streams
+//! - Raw binary `ArrayBuffer` waveform (`ODJW`) and 280-byte `ODJT` V2 120 fps playhead telemetry
+//! - Phase-1 MIR / Bar-1 re-anchoring, dual-mode transition preview/linting, Audition Blend
+//!   sandbox, and direct global CDJ hardware cue baking
 //! - Least-privilege Tauri v2 capabilities (`capabilities/main.json`) and strict CSP
 //! - Offline `naga` GLSL ES 3.00 shader validation gate (`tests/shader_validation.rs`)
 

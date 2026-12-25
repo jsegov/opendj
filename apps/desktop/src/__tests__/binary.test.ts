@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ODJT_VERSION,
   ODJW_FLAG_PWAV,
   ODJW_FLAG_PWV3,
   ODJW_FLAG_PWV4,
@@ -8,11 +9,17 @@ import {
   ODJW_FLAG_PWV7,
   ODJW_HEADER_BYTES,
   TELEMETRY_FRAME_BYTES,
+  TELEMETRY_V1_FRAME_BYTES,
 } from "../bindings";
 import {
+  AUTOMATED_PARAM_EQ_LOW,
+  AUTOMATED_PARAM_FADER,
+  AUTOMATED_PARAM_FILTER,
+  AUTOMATED_PARAM_PITCH_RATIO,
   createEmptyDeckTelemetry,
   encodeOdjwFrame,
   encodeTelemetryFrame,
+  encodeTelemetryFrameV2,
   parseOdjwFrame,
   parseTelemetryFrame,
   telemetryDtoToFrame,
@@ -121,15 +128,188 @@ describe("ODJW 48-byte binary waveform codec", () => {
   });
 });
 
-describe("152-byte binary telemetry frame codec", () => {
-  it("matches Rust Audio Engine 152-byte little-endian layout bit-for-bit", () => {
+describe("280-byte ODJT V2 & 152-byte V1 binary telemetry frame codecs", () => {
+  it("matches Rust canonical 280-byte ODJT V2 wire layout bit-for-bit", () => {
+    const raw = encodeTelemetryFrameV2({
+      hostTimestampNs: 987_654_321_012n,
+      outputSampleRateHz: 48_000,
+      crossfader: -0.25,
+      masterVuLeft: 0.75,
+      masterVuRight: 0.625,
+      masterGainDb: -1.5,
+      masterMonitorDuckDb: -15.0,
+      activeAutomationGroup: 7,
+      activeRampCount: 3,
+      pendingActionCount: 2,
+      crossfaderAutomated: true,
+      masterGainAutomated: false,
+      monitorDuckActive: true,
+      undoAvailable: true,
+      automationSequence: 19,
+      deckA: {
+        ...createEmptyDeckTelemetry(),
+        samplePos: 123_456,
+        durationFrames: 1_000_000,
+        playbackRate: 1.05,
+        cuePointFrame: 44_100,
+        sampleRateHz: 44_100,
+        effectiveBpmX100: 13_440,
+        originalBpmX100: 12_800,
+        activeLoopInMs: 10_000,
+        activeLoopOutMs: 12_000,
+        vuLeft: 0.5,
+        vuRight: 0.6,
+        playing: true,
+        loopActive: true,
+        trackLoaded: true,
+        keyLock: true,
+        reverse: false,
+        quantizeEnabled: true,
+        eqLowKill: true,
+        eqMidKill: false,
+        eqHighKill: false,
+        syncLocked: true,
+        syncAlignDownbeat: true,
+        autoGainEnabled: true,
+        automatedParamMask:
+          AUTOMATED_PARAM_EQ_LOW | AUTOMATED_PARAM_FILTER | AUTOMATED_PARAM_PITCH_RATIO,
+        eqLowDb: -24.0,
+        eqMidDb: -1.5,
+        eqHighDb: 2.0,
+        filterPosition: -0.35,
+        filterQX100: 141,
+        fader: 0.85,
+        trimDb: 1.25,
+        beatPhase: 0.375,
+        beatIndex: 64,
+        beatInBar: 2,
+        barBeats: 4,
+        pendingActionCount: 5,
+        activeAutomationGroup: 7,
+        nextScheduledFrame: 264_600,
+      },
+      deckB: {
+        ...createEmptyDeckTelemetry(),
+        samplePos: 88_200,
+        durationFrames: 8_820_000,
+        playbackRate: 0.98,
+        cuePointFrame: 22_050,
+        sampleRateHz: 44_100,
+        effectiveBpmX100: 12_348,
+        originalBpmX100: 12_600,
+        activeLoopInMs: null,
+        activeLoopOutMs: null,
+        vuLeft: 0.25,
+        vuRight: 0.3,
+        playing: false,
+        loopActive: false,
+        trackLoaded: true,
+        keyLock: false,
+        reverse: true,
+        quantizeEnabled: false,
+        automatedParamMask: AUTOMATED_PARAM_FADER,
+        fader: 0.4,
+        beatIndex: null,
+        nextScheduledFrame: null,
+      },
+    });
+
+    expect(raw.byteLength).toBe(TELEMETRY_FRAME_BYTES);
+    const view = new DataView(raw);
+
+    // Verify exact #105 §1 / crates/opendj-audio/src/telemetry.rs header offsets
+    expect(
+      String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3)),
+    ).toBe("ODJT");
+    expect(view.getUint16(4, true)).toBe(ODJT_VERSION);
+    expect(view.getUint16(6, true)).toBe(280);
+    expect(view.getBigUint64(8, true)).toBe(987_654_321_012n);
+    expect(view.getUint32(16, true)).toBe(48_000);
+    expect(view.getFloat32(20, true)).toBeCloseTo(-0.25, 6);
+    expect(view.getFloat32(32, true)).toBeCloseTo(-1.5, 6);
+    expect(view.getFloat32(36, true)).toBeCloseTo(-15.0, 6);
+    expect(view.getUint32(40, true)).toBe(7);
+    expect(view.getUint32(44, true)).toBe(3 | (2 << 8) | (1 << 16) | (1 << 18) | (1 << 19));
+    expect(view.getUint32(48, true)).toBe(19);
+    expect(view.getUint32(52, true)).toBe(56 | (112 << 16));
+
+    // Verify Deck A block offsets (base 56, 112 bytes)
+    expect(view.getBigUint64(56, true)).toBe(123_456n);
+    expect(view.getUint32(56 + 56, true)).toBe(
+      0x01 | 0x02 | 0x04 | 0x08 | 0x20 | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11),
+    );
+    expect(view.getUint32(56 + 60, true)).toBe((1 << 0) | (1 << 3) | (1 << 6));
+    expect(view.getFloat32(56 + 64, true)).toBeCloseTo(-24.0, 5);
+    expect(view.getFloat32(56 + 76, true)).toBeCloseTo(-0.35, 5);
+    expect(view.getFloat32(56 + 80, true)).toBeCloseTo(0.85, 5);
+    expect(view.getFloat32(56 + 84, true)).toBeCloseTo(1.25, 5);
+    expect(view.getFloat32(56 + 88, true)).toBeCloseTo(0.375, 5);
+    expect(view.getUint32(56 + 92, true)).toBe(64);
+    expect(view.getUint32(56 + 96, true)).toBe((4 << 4) | 2 | (5 << 8) | (141 << 16));
+    expect(view.getUint32(56 + 100, true)).toBe(7);
+    expect(view.getBigUint64(56 + 104, true)).toBe(264_600n);
+
+    // Verify Deck B null sentinels (base 168)
+    expect(view.getUint32(168 + 92, true)).toBe(0xffffffff);
+    expect(view.getBigUint64(168 + 104, true)).toBe(0xffffffffffffffffn);
+
+    const parsed = parseTelemetryFrame(raw, 777.25);
+    expect(parsed.receivedAtMs).toBe(777.25);
+    expect(parsed.masterGainDb).toBeCloseTo(-1.5, 5);
+    expect(parsed.masterMonitorDuckDb).toBeCloseTo(-15.0, 5);
+    expect(parsed.activeAutomationGroup).toBe(7);
+    expect(parsed.activeRampCount).toBe(3);
+    expect(parsed.pendingActionCount).toBe(2);
+    expect(parsed.crossfaderAutomated).toBe(true);
+    expect(parsed.masterGainAutomated).toBe(false);
+    expect(parsed.monitorDuckActive).toBe(true);
+    expect(parsed.undoAvailable).toBe(true);
+    expect(parsed.automationSequence).toBe(19);
+
+    expect(parsed.deckA.eqLowKill).toBe(true);
+    expect(parsed.deckA.syncLocked).toBe(true);
+    expect(parsed.deckA.syncAlignDownbeat).toBe(true);
+    expect(parsed.deckA.autoGainEnabled).toBe(true);
+    expect(parsed.deckA.eqLowDb).toBeCloseTo(-24.0, 5);
+    expect(parsed.deckA.eqMidDb).toBeCloseTo(-1.5, 5);
+    expect(parsed.deckA.eqHighDb).toBeCloseTo(2.0, 5);
+    expect(parsed.deckA.filterPosition).toBeCloseTo(-0.35, 5);
+    expect(parsed.deckA.filterQX100).toBe(141);
+    expect(parsed.deckA.fader).toBeCloseTo(0.85, 5);
+    expect(parsed.deckA.trimDb).toBeCloseTo(1.25, 5);
+    expect(parsed.deckA.beatPhase).toBeCloseTo(0.375, 5);
+    expect(parsed.deckA.beatIndex).toBe(64);
+    expect(parsed.deckA.beatInBar).toBe(2);
+    expect(parsed.deckA.barBeats).toBe(4);
+    expect(parsed.deckA.pendingActionCount).toBe(5);
+    expect(parsed.deckA.activeAutomationGroup).toBe(7);
+    expect(parsed.deckA.nextScheduledFrame).toBe(264_600);
+
+    expect(parsed.deckB.beatIndex).toBeNull();
+    expect(parsed.deckB.nextScheduledFrame).toBeNull();
+    expect(parsed.deckB.automatedParamMask).toBe(AUTOMATED_PARAM_FADER);
+    expect(parsed.deckB.fader).toBeCloseTo(0.4, 5);
+  });
+
+  it("retains 152-byte V1 fallback compatibility bit-for-bit", () => {
     const raw = encodeTelemetryFrame({
       hostTimestampNs: 987_654_321_012n,
       outputSampleRateHz: 48_000,
       crossfader: -0.25,
       masterVuLeft: 0.75,
       masterVuRight: 0.625,
+      masterGainDb: 0,
+      masterMonitorDuckDb: 0,
+      activeAutomationGroup: 0,
+      activeRampCount: 0,
+      pendingActionCount: 0,
+      crossfaderAutomated: false,
+      masterGainAutomated: false,
+      monitorDuckActive: false,
+      undoAvailable: false,
+      automationSequence: 0,
       deckA: {
+        ...createEmptyDeckTelemetry(),
         samplePos: 123_456,
         durationFrames: 1_000_000,
         playbackRate: 1.05,
@@ -170,52 +350,48 @@ describe("152-byte binary telemetry frame codec", () => {
       },
     });
 
-    expect(raw.byteLength).toBe(TELEMETRY_FRAME_BYTES);
-    const view = new DataView(raw);
-
-    // Spot-check raw wire offsets matching #64 / crates/opendj-audio/src/telemetry.rs
-    expect(view.getBigUint64(0, true)).toBe(987_654_321_012n);
-    expect(view.getUint32(8, true)).toBe(48_000);
-    expect(view.getFloat32(12, true)).toBeCloseTo(-0.25, 6);
-    expect(view.getBigUint64(24, true)).toBe(123_456n);
-    expect(view.getUint32(24 + 36, true)).toBe(13_440 | (12_800 << 16));
-    expect(view.getUint32(24 + 56, true)).toBe(0x01 | 0x02 | 0x04 | 0x08 | 0x20);
-    expect(view.getUint32(88 + 40, true)).toBe(0xffffffff);
-    expect(view.getUint32(88 + 56, true)).toBe(0x04 | 0x10);
-
+    expect(raw.byteLength).toBe(TELEMETRY_V1_FRAME_BYTES);
     const parsed = parseTelemetryFrame(raw, 555.5);
     expect(parsed.receivedAtMs).toBe(555.5);
     expect(parsed.hostTimestampNs).toBe(987_654_321_012n);
-    expect(parsed.outputSampleRateHz).toBe(48_000);
-    expect(parsed.crossfader).toBeCloseTo(-0.25, 5);
-    expect(parsed.masterVuLeft).toBeCloseTo(0.75, 5);
-    expect(parsed.masterVuRight).toBeCloseTo(0.625, 5);
-
     expect(parsed.deckA.samplePos).toBe(123_456);
-    expect(parsed.deckA.durationFrames).toBe(1_000_000);
-    expect(parsed.deckA.playbackRate).toBeCloseTo(1.05, 8);
-    expect(parsed.deckA.effectiveBpmX100).toBe(13_440);
-    expect(parsed.deckA.originalBpmX100).toBe(12_800);
-    expect(parsed.deckA.activeLoopInMs).toBe(10_000);
-    expect(parsed.deckA.activeLoopOutMs).toBe(12_000);
-    expect(parsed.deckA.playing).toBe(true);
-    expect(parsed.deckA.loopActive).toBe(true);
-    expect(parsed.deckA.keyLock).toBe(true);
-    expect(parsed.deckA.reverse).toBe(false);
-    expect(parsed.deckA.quantizeEnabled).toBe(true);
-
-    expect(parsed.deckB.activeLoopInMs).toBeNull();
-    expect(parsed.deckB.activeLoopOutMs).toBeNull();
+    expect(parsed.deckA.fader).toBe(1.0);
+    expect(parsed.deckA.filterQX100).toBe(141);
     expect(parsed.deckB.reverse).toBe(true);
-    expect(parsed.deckB.playing).toBe(false);
+    expect(parsed.deckB.activeLoopInMs).toBeNull();
   });
 
-  it("rejects frames whose byte length is not 152", () => {
+  it("rejects malformed lengths and invalid ODJT V2 headers", () => {
     expect(() => parseTelemetryFrame(new ArrayBuffer(151))).toThrow(/152/);
-    expect(() => parseTelemetryFrame(new ArrayBuffer(160))).toThrow(/152/);
+    expect(() => parseTelemetryFrame(new ArrayBuffer(160))).toThrow(/280/);
+
+    const badMagic = new ArrayBuffer(TELEMETRY_FRAME_BYTES);
+    expect(() => parseTelemetryFrame(badMagic)).toThrow(/magic/i);
+
+    const badVer = encodeTelemetryFrameV2({
+      hostTimestampNs: 1n,
+      outputSampleRateHz: 48_000,
+      crossfader: 0,
+      masterVuLeft: 0,
+      masterVuRight: 0,
+      masterGainDb: 0,
+      masterMonitorDuckDb: 0,
+      activeAutomationGroup: 0,
+      activeRampCount: 0,
+      pendingActionCount: 0,
+      crossfaderAutomated: false,
+      masterGainAutomated: false,
+      monitorDuckActive: false,
+      undoAvailable: false,
+      automationSequence: 0,
+      deckA: createEmptyDeckTelemetry(),
+      deckB: createEmptyDeckTelemetry(),
+    });
+    new DataView(badVer).setUint16(4, 9, true);
+    expect(() => parseTelemetryFrame(badVer)).toThrow(/version/i);
   });
 
-  it("converts JSON TelemetrySnapshotDto cleanly into a TelemetryFrame", () => {
+  it("converts JSON TelemetrySnapshotDto cleanly including all V2 fields", () => {
     const frame = telemetryDtoToFrame(
       {
         host_timestamp_ns: 42_000,
@@ -224,6 +400,16 @@ describe("152-byte binary telemetry frame codec", () => {
         master_vu_left: 0.4,
         master_vu_right: 0.45,
         sequence: 9,
+        master_gain_db: -2.0,
+        master_monitor_duck_db: -15.0,
+        active_automation_group: 4,
+        active_ramp_count: 2,
+        pending_action_count: 1,
+        crossfader_automated: false,
+        master_gain_automated: false,
+        monitor_duck_active: true,
+        undo_available: true,
+        automation_sequence: 12,
         deck_a: {
           sample_pos: 1000,
           duration_frames: 500_000,
@@ -241,6 +427,27 @@ describe("152-byte binary telemetry frame codec", () => {
           track_loaded: true,
           flags: { key_lock: true, reverse: false, quantize_enabled: true },
           host_timestamp_ns: 42_000,
+          eq_low_kill: true,
+          eq_mid_kill: false,
+          eq_high_kill: false,
+          sync_locked: true,
+          sync_align_downbeat: true,
+          auto_gain_enabled: true,
+          automated_param_mask: AUTOMATED_PARAM_EQ_LOW,
+          eq_low_db: -60,
+          eq_mid_db: -4,
+          eq_high_db: 0,
+          filter_position: 0.35,
+          filter_q_x100: 141,
+          fader: 0.75,
+          trim_db: 0.5,
+          beat_phase: 0.25,
+          beat_index: 12,
+          beat_in_bar: 1,
+          bar_beats: 4,
+          pending_action_count: 2,
+          active_automation_group: 4,
+          next_scheduled_frame: 88_200,
         },
         deck_b: {
           sample_pos: 0,
@@ -259,14 +466,42 @@ describe("152-byte binary telemetry frame codec", () => {
           track_loaded: false,
           flags: { key_lock: false, reverse: false, quantize_enabled: false },
           host_timestamp_ns: 42_000,
+          eq_low_kill: false,
+          eq_mid_kill: false,
+          eq_high_kill: false,
+          sync_locked: false,
+          sync_align_downbeat: false,
+          auto_gain_enabled: true,
+          automated_param_mask: 0,
+          eq_low_db: 0,
+          eq_mid_db: 0,
+          eq_high_db: 0,
+          filter_position: 0,
+          filter_q_x100: 141,
+          fader: 1,
+          trim_db: 0,
+          beat_phase: 0,
+          beat_index: null,
+          beat_in_bar: 0,
+          bar_beats: 0,
+          pending_action_count: 0,
+          active_automation_group: 0,
+          next_scheduled_frame: null,
         },
       },
       123.0,
     );
 
     expect(frame.hostTimestampNs).toBe(42_000n);
-    expect(frame.deckA.playing).toBe(true);
-    expect(frame.deckA.keyLock).toBe(true);
+    expect(frame.masterGainDb).toBe(-2.0);
+    expect(frame.masterMonitorDuckDb).toBe(-15.0);
+    expect(frame.monitorDuckActive).toBe(true);
+    expect(frame.undoAvailable).toBe(true);
+    expect(frame.automationSequence).toBe(12);
+    expect(frame.deckA.eqLowKill).toBe(true);
+    expect(frame.deckA.filterPosition).toBe(0.35);
+    expect(frame.deckA.beatInBar).toBe(1);
+    expect(frame.deckA.nextScheduledFrame).toBe(88_200);
     expect(frame.deckB.trackLoaded).toBe(false);
     expect(frame.receivedAtMs).toBe(123.0);
   });

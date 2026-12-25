@@ -106,7 +106,7 @@ jobs:
 
       - name: Clippy lints (portable core crates + GLSL shader validation)
         run: |
-          cargo clippy -p opendj-core -p opendj-formats -p opendj-db -p opendj-export --all-targets --all-features -- -D warnings
+          cargo clippy -p opendj-core -p opendj-formats -p opendj-db -p opendj-export -p opendj-planner --all-targets --all-features -- -D warnings
           cargo clippy -p opendj-decode -p opendj-audio --no-default-features --all-targets -- -D warnings
           cargo clippy -p opendj-desktop --no-default-features --test shader_validation -- -D warnings
 
@@ -115,7 +115,7 @@ jobs:
 
       - name: Test suite (portable core crates + naga GLSL shader gate)
         run: |
-          cargo nextest run -p opendj-core -p opendj-formats -p opendj-db -p opendj-export --all-features --profile ci
+          cargo nextest run -p opendj-core -p opendj-formats -p opendj-db -p opendj-export -p opendj-planner --all-features --profile ci
           cargo nextest run -p opendj-decode -p opendj-audio --no-default-features --profile ci
           cargo nextest run -p opendj-desktop --no-default-features --test shader_validation --profile ci
 

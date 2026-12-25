@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 /// Latest schema migration version implemented by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Connection PRAGMAs applied to every `opendj.db` connection.
 ///
@@ -249,4 +249,172 @@ CREATE TABLE playlist_tracks (
 ) WITHOUT ROWID;
 
 CREATE INDEX idx_playlist_tracks_track_id ON playlist_tracks(track_id);
+";
+
+/// Schema migration (`v2`): purely additive MIR descriptors (`track_mir_features` +
+/// `track_mir_fts` external-content FTS5 + triggers), segmented musical phrases (`track_phrases`),
+/// multi-scope audio embeddings (`track_embeddings`), and versioned AI Set IDE plans
+/// (`set_plans`, `set_plan_revisions`, `set_plan_track_refs`, `set_plan_messages`).
+pub const V2_MIR_AND_SET_PLANS_SCHEMA: &str = r"
+CREATE TABLE track_mir_features (
+    track_id                INTEGER PRIMARY KEY NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    mir_version             INTEGER NOT NULL DEFAULT 1 CHECK (mir_version >= 0),
+    lra_x100                INTEGER,
+    key_confidence_x1000    INTEGER CHECK (key_confidence_x1000 IS NULL OR (key_confidence_x1000 BETWEEN 0 AND 1000)),
+    tonal_strength_x1000    INTEGER NOT NULL DEFAULT 500 CHECK (tonal_strength_x1000 BETWEEN 0 AND 1000),
+    chroma_blob             BLOB CHECK (chroma_blob IS NULL OR length(chroma_blob) = 48),
+    energy_overall          INTEGER NOT NULL CHECK (energy_overall BETWEEN 1 AND 100),
+    energy_peak             INTEGER NOT NULL CHECK (energy_peak BETWEEN 1 AND 100),
+    bass_density            INTEGER NOT NULL CHECK (bass_density BETWEEN 0 AND 100),
+    mid_density             INTEGER NOT NULL CHECK (mid_density BETWEEN 0 AND 100),
+    kick_strength           INTEGER NOT NULL CHECK (kick_strength BETWEEN 0 AND 100),
+    offbeat_bass_ratio      INTEGER NOT NULL CHECK (offbeat_bass_ratio BETWEEN 0 AND 100),
+    perc_brightness         INTEGER NOT NULL CHECK (perc_brightness BETWEEN 0 AND 100),
+    groove_swing_x1000      INTEGER NOT NULL DEFAULT 500 CHECK (groove_swing_x1000 BETWEEN 400 AND 750),
+    breakdown_depth_db_x100 INTEGER NOT NULL DEFAULT 0 CHECK (breakdown_depth_db_x100 >= 0),
+    vocal_ratio_x1000       INTEGER NOT NULL DEFAULT 0 CHECK (vocal_ratio_x1000 BETWEEN 0 AND 1000),
+    vocal_class             INTEGER NOT NULL DEFAULT 0 CHECK (vocal_class IN (0, 1, 2)),
+    vocal_source            TEXT    NOT NULL DEFAULT 'none' CHECK (vocal_source IN ('none','dsp_fallback','onnx_yamnet','onnx_svd','imported_pvdi')),
+    intro_mix_start_bar     INTEGER NOT NULL DEFAULT 0 CHECK (intro_mix_start_bar >= 0),
+    intro_mix_bars          INTEGER NOT NULL DEFAULT 0 CHECK (intro_mix_bars >= 0),
+    intro_atonal            INTEGER NOT NULL DEFAULT 0 CHECK (intro_atonal IN (0, 1)),
+    outro_mix_start_bar     INTEGER NOT NULL DEFAULT 0 CHECK (outro_mix_start_bar >= 0),
+    outro_mix_bars          INTEGER NOT NULL DEFAULT 0 CHECK (outro_mix_bars >= 0),
+    outro_atonal            INTEGER NOT NULL DEFAULT 0 CHECK (outro_atonal IN (0, 1)),
+    phrase_confidence_x1000 INTEGER NOT NULL DEFAULT 0 CHECK (phrase_confidence_x1000 BETWEEN 0 AND 1000),
+    bar_one_verified        INTEGER NOT NULL DEFAULT 0 CHECK (bar_one_verified IN (0, 1)),
+    segmenter_id            TEXT    NOT NULL DEFAULT '',
+    functional_role         TEXT    CHECK (functional_role IS NULL OR functional_role IN ('opener','roller','bridge','peak_weapon','breather')),
+    subgenre_primary        TEXT,
+    tags_json               TEXT    NOT NULL DEFAULT '{}',
+    beat_features_blob      BLOB,
+    updated_at              INTEGER NOT NULL
+);
+
+CREATE INDEX idx_mir_energy_vocal ON track_mir_features(energy_overall, vocal_class, intro_mix_bars, outro_mix_bars);
+CREATE INDEX idx_mir_subgenre     ON track_mir_features(subgenre_primary COLLATE NOCASE);
+CREATE INDEX idx_mir_role         ON track_mir_features(functional_role);
+CREATE INDEX idx_mir_version      ON track_mir_features(mir_version);
+
+CREATE VIRTUAL TABLE track_mir_fts USING fts5(
+    subgenre_primary,
+    functional_role,
+    tags_json,
+    content='track_mir_features',
+    content_rowid='track_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER track_mir_ai AFTER INSERT ON track_mir_features BEGIN
+    INSERT INTO track_mir_fts(rowid, subgenre_primary, functional_role, tags_json)
+    VALUES (new.track_id, new.subgenre_primary, new.functional_role, new.tags_json);
+END;
+
+CREATE TRIGGER track_mir_ad AFTER DELETE ON track_mir_features BEGIN
+    INSERT INTO track_mir_fts(track_mir_fts, rowid, subgenre_primary, functional_role, tags_json)
+    VALUES ('delete', old.track_id, old.subgenre_primary, old.functional_role, old.tags_json);
+END;
+
+CREATE TRIGGER track_mir_au AFTER UPDATE OF subgenre_primary, functional_role, tags_json ON track_mir_features BEGIN
+    INSERT INTO track_mir_fts(track_mir_fts, rowid, subgenre_primary, functional_role, tags_json)
+    VALUES ('delete', old.track_id, old.subgenre_primary, old.functional_role, old.tags_json);
+    INSERT INTO track_mir_fts(rowid, subgenre_primary, functional_role, tags_json)
+    VALUES (new.track_id, new.subgenre_primary, new.functional_role, new.tags_json);
+END;
+
+CREATE TABLE track_phrases (
+    track_id             INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    phrase_index         INTEGER NOT NULL CHECK (phrase_index >= 0),
+    start_bar            INTEGER NOT NULL CHECK (start_bar >= 0),
+    end_bar              INTEGER NOT NULL CHECK (end_bar > start_bar),
+    start_beat           INTEGER NOT NULL CHECK (start_beat >= 0),
+    end_beat             INTEGER NOT NULL CHECK (end_beat > start_beat),
+    start_ms             INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms               INTEGER NOT NULL CHECK (end_ms > start_ms),
+    label                TEXT    NOT NULL CHECK (label IN ('intro','groove','verse','breakdown','buildup','drop','outro')),
+    pssi_kind            INTEGER NOT NULL CHECK (pssi_kind >= 1),
+    energy               INTEGER NOT NULL CHECK (energy BETWEEN 1 AND 100),
+    lufs_x100            INTEGER NOT NULL,
+    bass_energy          INTEGER NOT NULL CHECK (bass_energy BETWEEN 0 AND 100),
+    mid_energy           INTEGER NOT NULL CHECK (mid_energy BETWEEN 0 AND 100),
+    high_energy          INTEGER NOT NULL CHECK (high_energy BETWEEN 0 AND 100),
+    kick_presence        INTEGER NOT NULL CHECK (kick_presence BETWEEN 0 AND 100),
+    vocal_ratio_x1000    INTEGER NOT NULL CHECK (vocal_ratio_x1000 BETWEEN 0 AND 1000),
+    vocal_class          INTEGER NOT NULL CHECK (vocal_class IN (0, 1, 2)),
+    tonal_strength_x1000 INTEGER NOT NULL DEFAULT 500 CHECK (tonal_strength_x1000 BETWEEN 0 AND 1000),
+    chroma_blob          BLOB    CHECK (chroma_blob IS NULL OR length(chroma_blob) = 48),
+    is_mix_in_ok         INTEGER NOT NULL DEFAULT 0 CHECK (is_mix_in_ok IN (0, 1)),
+    is_mix_out_ok        INTEGER NOT NULL DEFAULT 0 CHECK (is_mix_out_ok IN (0, 1)),
+    PRIMARY KEY (track_id, phrase_index)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_track_phrases_label ON track_phrases(track_id, label);
+
+CREATE TABLE track_embeddings (
+    track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    model_id    TEXT    NOT NULL,
+    scope       TEXT    NOT NULL CHECK (scope IN ('track','intro','body','breakdown','outro')),
+    dims        INTEGER NOT NULL CHECK (dims > 0),
+    quant       TEXT    NOT NULL CHECK (quant IN ('f16','i8','f32')),
+    vector      BLOB    NOT NULL,
+    norm_scale  REAL    NOT NULL DEFAULT 1.0,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (track_id, model_id, scope)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_track_embeddings_hydrate ON track_embeddings(model_id, scope, quant, track_id);
+
+CREATE TABLE set_plans (
+    id                  TEXT    PRIMARY KEY NOT NULL,
+    title               TEXT    NOT NULL,
+    prompt              TEXT    NOT NULL DEFAULT '',
+    style_profile_id    TEXT    NOT NULL DEFAULT 'house_marathon',
+    target_duration_sec INTEGER CHECK (target_duration_sec IS NULL OR target_duration_sec > 0),
+    target_track_count  INTEGER CHECK (target_track_count IS NULL OR target_track_count > 0),
+    active_revision     INTEGER NOT NULL DEFAULT 0 CHECK (active_revision >= 0),
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+
+CREATE INDEX idx_set_plans_updated ON set_plans(updated_at DESC);
+
+CREATE TABLE set_plan_revisions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id            TEXT    NOT NULL REFERENCES set_plans(id) ON DELETE CASCADE,
+    revision_num       INTEGER NOT NULL CHECK (revision_num >= 1),
+    parent_revision    INTEGER CHECK (parent_revision IS NULL OR parent_revision >= 1),
+    author             TEXT    NOT NULL CHECK (author IN ('user','agent','solver','voice')),
+    summary            TEXT    NOT NULL DEFAULT '',
+    plan_json          TEXT    NOT NULL,
+    patch_json         TEXT,
+    inverse_patch_json TEXT,
+    lint_errors        INTEGER NOT NULL DEFAULT 0 CHECK (lint_errors >= 0),
+    lint_warnings      INTEGER NOT NULL DEFAULT 0 CHECK (lint_warnings >= 0),
+    created_at         INTEGER NOT NULL,
+    UNIQUE (plan_id, revision_num)
+);
+
+CREATE INDEX idx_set_plan_revisions_plan ON set_plan_revisions(plan_id, revision_num DESC);
+
+CREATE TABLE set_plan_track_refs (
+    plan_id     TEXT    NOT NULL REFERENCES set_plans(id) ON DELETE CASCADE,
+    slot_index  INTEGER NOT NULL CHECK (slot_index >= 0),
+    track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    track_uuid  TEXT    NOT NULL,
+    PRIMARY KEY (plan_id, slot_index)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_set_plan_track_refs_track ON set_plan_track_refs(track_id);
+
+CREATE TABLE set_plan_messages (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id                TEXT    NOT NULL REFERENCES set_plans(id) ON DELETE CASCADE,
+    turn_id                TEXT    NOT NULL,
+    role                   TEXT    NOT NULL CHECK (role IN ('user','assistant','tool')),
+    content_json           TEXT    NOT NULL,
+    provider_metadata_json TEXT,
+    created_at             INTEGER NOT NULL
+);
+
+CREATE INDEX idx_set_plan_messages_plan ON set_plan_messages(plan_id, id ASC);
 ";

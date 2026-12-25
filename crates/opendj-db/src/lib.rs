@@ -2,8 +2,11 @@
 //! external-content FTS5 full-text search, dedicated 50–100-track batched writer thread,
 //! concurrent WAL reader pool, `rekordbox.xml` batch import, and O(1) incremental folder scanning.
 
+pub mod backfill;
 pub mod import;
 pub mod migrations;
+mod mir_reader;
+mod mir_writer;
 pub mod reader;
 pub mod schema;
 pub mod types;
@@ -13,11 +16,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use opendj_core::{BeatGrid, CoreError, Cue, CueSlot, PlaylistNode, TrackId};
+use opendj_core::{
+    BeatGrid, CoreError, Cue, CueSlot, MirPhraseSummaryPatch, PlaylistNode, TrackId,
+    TrackMirFeatures, TrackPhrase,
+};
 use opendj_formats::FormatError;
 use rusqlite::Connection;
 use thiserror::Error;
 
+pub use crate::backfill::{
+    AudioBackfillPayload, MirBackfillSummary, OFFLINE_ANLZ_BOOTSTRAP_SEGMENTER_ID,
+    backfill_library_mir_with, bootstrap_library_mir_from_anlz, bootstrap_track_mir_from_anlz_dir,
+    synthesize_provisional_mir_from_triplet,
+};
 pub use crate::import::{
     SUPPORTED_AUDIO_EXTENSIONS, XmlInput, detect_audio_format, import_rekordbox_xml,
     import_rekordbox_xml_bytes, import_rekordbox_xml_file, import_rekordbox_xml_str,
@@ -30,13 +41,17 @@ pub use crate::migrations::{
 pub use crate::reader::{DbReader, build_safe_fts5_query};
 pub use crate::schema::{
     CONNECTION_PRAGMAS_SQL, CURRENT_SCHEMA_VERSION, PragmaStatus, V1_INITIAL_SCHEMA,
-    configure_connection, read_pragma_status,
+    V2_MIR_AND_SET_PLANS_SCHEMA, configure_connection, read_pragma_status,
 };
 pub use crate::types::{
-    ArtworkInput, ArtworkRecord, CueRecord, DEFAULT_WRITER_BATCH_SIZE,
-    DEFAULT_WRITER_CHANNEL_CAPACITY, DEFAULT_WRITER_FLUSH_INTERVAL, DbConfig, FileStatEntry,
-    FolderScanResult, ImportSummary, PlaylistRecord, PlaylistTrackEntry, PlaylistTreeNode,
-    ScannedFile, SortDirection, SortSpec, TrackAnalysisUpdate, TrackDetail, TrackPage, TrackQuery,
+    AppendSetPlanMessageInput, ArtworkInput, ArtworkRecord, BackfillTrackRef,
+    CommitSetRevisionInput, CreateSetPlanInput, CueRecord, DEFAULT_WRITER_BATCH_SIZE,
+    DEFAULT_WRITER_CHANNEL_CAPACITY, DEFAULT_WRITER_FLUSH_INTERVAL, DbConfig, EmbeddingBackfillRef,
+    FileStatEntry, FolderScanResult, ImportSummary, PlannerCandidateFilter, PlannerTrackSummary,
+    PlaylistRecord, PlaylistTrackEntry, PlaylistTreeNode, ScannedFile, SetPlanAuthor,
+    SetPlanMessageRecord, SetPlanMessageRole, SetPlanRecord, SetPlanRevisionRecord,
+    SetPlanTrackRefInput, SetPlanWithRevision, SortDirection, SortSpec, TrackAnalysisUpdate,
+    TrackDetail, TrackEmbeddingInput, TrackEmbeddingRecord, TrackMirBundle, TrackPage, TrackQuery,
     TrackRecord, TrackSelector, TrackSortColumn, TrackUpsert, WriterConfig, WriterMetrics,
     f32_to_x100, x100_to_f32,
 };
@@ -406,6 +421,177 @@ impl LibraryDb {
     }
 
     // -------------------------------------------------------------------------
+    // V2 MIR, Phrases, Embeddings, UUID Resolvers, Planner, and Set Plans Reads
+    // -------------------------------------------------------------------------
+
+    /// Fetches a track's MIR acoustic features (`track_mir_features`), including
+    /// `beat_features_blob`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_mir(&self, track_id: i64) -> Result<Option<TrackMirFeatures>> {
+        self.readers
+            .with_conn(|c| reader::get_track_mir(c, track_id))
+    }
+
+    /// Fetches all ordered 0-indexed phrases (`track_phrases`) for `track_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_phrases(&self, track_id: i64) -> Result<Vec<TrackPhrase>> {
+        self.readers
+            .with_conn(|c| reader::get_track_phrases(c, track_id))
+    }
+
+    /// Fetches combined MIR features and ordered phrases for `track_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_mir_and_phrases(&self, track_id: i64) -> Result<Option<TrackMirBundle>> {
+        self.readers
+            .with_conn(|c| reader::get_track_mir_and_phrases(c, track_id))
+    }
+
+    /// Fetches all stored embedding scopes for `(track_id, model_id)`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_embeddings(
+        &self,
+        track_id: i64,
+        model_id: &str,
+    ) -> Result<Vec<TrackEmbeddingRecord>> {
+        self.readers
+            .with_conn(|c| reader::get_track_embeddings(c, track_id, model_id))
+    }
+
+    /// Resolves portable [`TrackId`] UUIDs into local `SQLite` `tracks.id` row IDs.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn resolve_track_ids_by_uuid(&self, uuids: &[TrackId]) -> Result<HashMap<TrackId, i64>> {
+        self.readers
+            .with_conn(|c| reader::resolve_track_ids_by_uuid(c, uuids))
+    }
+
+    /// Resolves local `SQLite` `tracks.id` row IDs into portable [`TrackId`] UUIDs.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn resolve_track_uuids_by_id(&self, track_ids: &[i64]) -> Result<HashMap<i64, TrackId>> {
+        self.readers
+            .with_conn(|c| reader::resolve_track_uuids_by_id(c, track_ids))
+    }
+
+    /// Bulk-loads joined `tracks + track_mir_features` planner candidates matching `filter`,
+    /// omitting `beat_features_blob` for sub-15 ms full-library hydration.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn load_planner_candidates(
+        &self,
+        filter: &PlannerCandidateFilter,
+    ) -> Result<Vec<PlannerTrackSummary>> {
+        self.readers
+            .with_conn(|c| reader::load_planner_candidates(c, filter))
+    }
+
+    /// Executes a unified FTS5 search across `tracks_fts` and `track_mir_fts` (`subgenre_primary`,
+    /// `functional_role`, `tags_json`), ranked by `bm25`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn search_tracks_mir_fts(&self, query: &str, offset: u64, limit: u64) -> Result<TrackPage> {
+        self.readers
+            .with_conn(|c| reader::search_tracks_mir_fts(c, query, offset, limit))
+    }
+
+    /// Lists already-analyzed tracks missing MIR features or below `target_mir_version`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_tracks_needing_mir_backfill(
+        &self,
+        target_mir_version: u16,
+        limit: usize,
+    ) -> Result<Vec<BackfillTrackRef>> {
+        self.readers
+            .with_conn(|c| reader::list_tracks_needing_mir_backfill(c, target_mir_version, limit))
+    }
+
+    /// Lists analyzed tracks lacking `'track'` scope embeddings for `model_id`, prioritizing
+    /// `priority_playlist_id` first when provided.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_tracks_needing_embeddings(
+        &self,
+        model_id: &str,
+        priority_playlist_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<EmbeddingBackfillRef>> {
+        self.readers.with_conn(|c| {
+            reader::list_tracks_needing_embeddings(c, model_id, priority_playlist_id, limit)
+        })
+    }
+
+    /// Lists persisted `set_plans` ordered by most recently updated first.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_set_plans(&self) -> Result<Vec<SetPlanRecord>> {
+        self.readers.with_conn(reader::list_set_plans)
+    }
+
+    /// Fetches a single set plan along with its currently active revision snapshot (if any).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_set_plan(&self, plan_id: &str) -> Result<Option<SetPlanWithRevision>> {
+        self.readers.with_conn(|c| reader::get_set_plan(c, plan_id))
+    }
+
+    /// Fetches a specific revision number for `plan_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_set_plan_revision(
+        &self,
+        plan_id: &str,
+        revision_num: u32,
+    ) -> Result<Option<SetPlanRevisionRecord>> {
+        self.readers
+            .with_conn(|c| reader::get_set_plan_revision(c, plan_id, revision_num))
+    }
+
+    /// Lists all revisions for `plan_id` in descending `revision_num` order.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_set_plan_revisions(&self, plan_id: &str) -> Result<Vec<SetPlanRevisionRecord>> {
+        self.readers
+            .with_conn(|c| reader::list_set_plan_revisions(c, plan_id))
+    }
+
+    /// Returns ordered `(slot_index, track_id, track_uuid)` rows from `set_plan_track_refs`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_set_plan_track_refs(&self, plan_id: &str) -> Result<Vec<(u32, i64, TrackId)>> {
+        self.readers
+            .with_conn(|c| reader::get_set_plan_track_refs(c, plan_id))
+    }
+
+    /// Lists all persisted chat/tool messages for `plan_id` in chronological ascending `id` order.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_set_plan_messages(&self, plan_id: &str) -> Result<Vec<SetPlanMessageRecord>> {
+        self.readers
+            .with_conn(|c| reader::list_set_plan_messages(c, plan_id))
+    }
+
+    // -------------------------------------------------------------------------
     // Serialized write mutations (delegated to dedicated writer thread)
     // -------------------------------------------------------------------------
 
@@ -590,6 +776,114 @@ impl LibraryDb {
     pub fn scan_audio_folder(&self, dir: impl AsRef<Path>) -> Result<FolderScanResult> {
         scan_audio_folder(self, dir)
     }
+
+    // -------------------------------------------------------------------------
+    // V2 MIR, Bar-1 Re-Anchor, Embeddings, and Set Plans Write Mutations
+    // -------------------------------------------------------------------------
+
+    /// Atomically upserts `track_mir_features` and replaces `track_phrases` for `track_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn upsert_track_mir(
+        &self,
+        track_id: i64,
+        mir: TrackMirFeatures,
+        phrases: Vec<TrackPhrase>,
+    ) -> Result<()> {
+        self.writer.upsert_track_mir(track_id, mir, phrases)
+    }
+
+    /// Atomically applies a 1-click **"Set Bar 1"** re-anchor in one `Immediate` transaction,
+    /// updating `beat_grids`/`beat_entries`, replacing `track_phrases`, and patching
+    /// `track_mir_features` with `bar_one_verified` + summary fields.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation, missing track, or database error.
+    pub fn apply_bar_one_reanchor(
+        &self,
+        track_id: i64,
+        grid: BeatGrid,
+        phrases: Vec<TrackPhrase>,
+        patch: MirPhraseSummaryPatch,
+    ) -> Result<()> {
+        self.writer
+            .apply_bar_one_reanchor(track_id, grid, phrases, patch)
+    }
+
+    /// Upserts quantized scope embeddings for `(track_id, model_id)`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn upsert_track_embeddings(
+        &self,
+        track_id: i64,
+        model_id: impl Into<String>,
+        entries: Vec<TrackEmbeddingInput>,
+    ) -> Result<()> {
+        self.writer
+            .upsert_track_embeddings(track_id, model_id, entries)
+    }
+
+    /// Creates a new `set_plans` header row (`active_revision = 0`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn create_set_plan(&self, input: CreateSetPlanInput) -> Result<SetPlanRecord> {
+        self.writer.create_set_plan(input)
+    }
+
+    /// Commits a new monotonic revision into `set_plan_revisions`, advances
+    /// `set_plans.active_revision`, and refreshes `set_plan_track_refs`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation, missing plan, or database error.
+    pub fn commit_set_plan_revision(
+        &self,
+        input: CommitSetRevisionInput,
+    ) -> Result<SetPlanRevisionRecord> {
+        self.writer.commit_set_plan_revision(input)
+    }
+
+    /// Reverts `set_plans.active_revision` to an existing `target_revision`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::NotFound`] if the plan or revision does not exist.
+    pub fn revert_set_plan_revision(
+        &self,
+        plan_id: impl Into<String>,
+        target_revision: u32,
+    ) -> Result<SetPlanRecord> {
+        self.writer
+            .revert_set_plan_revision(plan_id, target_revision)
+    }
+
+    /// Deletes a set plan (cascading revisions, track refs, and chat messages).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database error.
+    pub fn delete_set_plan(&self, plan_id: impl Into<String>) -> Result<bool> {
+        self.writer.delete_set_plan(plan_id)
+    }
+
+    /// Appends a conversation/tool message into `set_plan_messages`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn append_set_plan_message(
+        &self,
+        input: AppendSetPlanMessageInput,
+    ) -> Result<SetPlanMessageRecord> {
+        self.writer.append_set_plan_message(input)
+    }
+
+    /// Deletes all chat/tool messages for `plan_id`, returning the count deleted.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database error.
+    pub fn delete_set_plan_messages(&self, plan_id: impl Into<String>) -> Result<usize> {
+        self.writer.delete_set_plan_messages(plan_id)
+    }
 }
 
 #[cfg(test)]
@@ -618,9 +912,11 @@ mod tests {
 
         assert_eq!(db.schema_version()?, CURRENT_SCHEMA_VERSION);
         let migrations = db.applied_migrations()?;
-        assert_eq!(migrations.len(), 1);
+        assert_eq!(migrations.len(), 2);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[0].name, "initial_schema");
+        assert_eq!(migrations[1].version, 2);
+        assert_eq!(migrations[1].name, "mir_phrases_embeddings_set_plans");
         Ok(())
     }
 

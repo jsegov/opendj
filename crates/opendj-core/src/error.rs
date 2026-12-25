@@ -121,4 +121,39 @@ pub enum CoreError {
     /// Track star rating outside `0..=5`.
     #[error("invalid track rating {0}: expected 0..=5")]
     InvalidRating(u8),
+
+    /// Vocal class integer outside `0..=2`.
+    #[error("invalid vocal class {0}: expected 0 (instrumental), 1 (chops), or 2 (lead)")]
+    InvalidVocalClass(u8),
+
+    /// Unrecognized MIR or automation enum wire string.
+    #[error("invalid {kind} value: '{value}'")]
+    InvalidMirEnum {
+        /// Rust enum type name (e.g., `"PhraseLabel"`, `"RampCurve"`).
+        kind: &'static str,
+        /// Unrecognized string input.
+        value: String,
+    },
+
+    /// Malformed, truncated, or unsupported version of a packed `beat_features_blob`.
+    #[error("invalid beat features blob: {0}")]
+    InvalidBeatFeaturesBlob(String),
+
+    /// Chroma BLOB does not have the expected 48-byte (`12 * f32`) length.
+    #[error("invalid chroma blob length: expected {expected} bytes, got {actual}")]
+    InvalidChromaBlob {
+        /// Expected byte length (`48`).
+        expected: usize,
+        /// Observed byte length.
+        actual: usize,
+    },
+
+    /// MIR or phrase field outside its canonical domain / SQLite `V2` `CHECK` bounds.
+    #[error("invalid MIR field '{field}': {detail}")]
+    InvalidMirRange {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Human-readable constraint violation details.
+        detail: String,
+    },
 }

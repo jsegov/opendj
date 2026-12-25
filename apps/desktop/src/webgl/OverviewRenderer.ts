@@ -1,7 +1,14 @@
-import type { CueRecordDto } from "../bindings";
+import type { CueRecordDto, TrackPhraseDto } from "../bindings";
 import type { ParsedWaveformFrame } from "../ipc/binary";
-import { DEFAULT_HOT_CUE_COLORS, type WaveformMode, hexToCueColor } from "../utils/music";
+import {
+  DEFAULT_HOT_CUE_COLORS,
+  PHRASE_VISUAL_META,
+  PIONEER_ACTIVE_LOOP_HEX,
+  type WaveformMode,
+  hexToCueColor,
+} from "../utils/music";
 import { packOverviewTextureData } from "./math";
+import { FLOATS_PER_VERT, pushQuad } from "./overlayGeometry";
 import { SHADER_SOURCES, createShaderProgram } from "./shaders";
 
 interface OverviewRenderState {
@@ -12,6 +19,8 @@ interface OverviewRenderState {
   readonly loopInMs: number | null;
   readonly loopOutMs: number | null;
   readonly cues: readonly CueRecordDto[];
+  readonly phrases?: readonly TrackPhraseDto[];
+  readonly showPhrases?: boolean;
 }
 
 interface OverviewUniforms {
@@ -28,62 +37,6 @@ interface OverviewUniforms {
 }
 
 const MAX_OVERVIEW_VERTS = 2048;
-const FLOATS_PER_VERT = 6;
-
-function pushQuad(
-  buf: Float32Array,
-  offset: number,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  r: number,
-  g: number,
-  b: number,
-  a: number,
-): number {
-  if (offset + 6 * FLOATS_PER_VERT > buf.length) {
-    return offset;
-  }
-  let o = offset;
-  buf[o++] = x0;
-  buf[o++] = y0;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x1;
-  buf[o++] = y0;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x0;
-  buf[o++] = y1;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x0;
-  buf[o++] = y1;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x1;
-  buf[o++] = y0;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x1;
-  buf[o++] = y1;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  return o;
-}
 
 export class OverviewRenderer {
   readonly backend: "webgl2" | "canvas2d";
@@ -311,30 +264,39 @@ export class OverviewRenderer {
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    // Cue markers on overview bar
-    if (
-      state.cues.length > 0 &&
-      state.durationMs > 0 &&
-      this.overlayVao !== null &&
-      this.overlayVbo !== null
-    ) {
+    // Pass 2: 3 px top phrase ribbon + Cue markers on overview bar
+    if (state.durationMs > 0 && this.overlayVao !== null && this.overlayVbo !== null) {
       let offset = 0;
       const pxW = 1 / width;
+      const pxH = 1 / height;
+
+      if (state.showPhrases !== false && state.phrases !== undefined) {
+        for (const phrase of state.phrases) {
+          const x0 = Math.max(0, Math.min(1, phrase.start_ms / state.durationMs));
+          const x1 = Math.max(0, Math.min(1, phrase.end_ms / state.durationMs));
+          if (x1 <= x0) continue;
+          const [r, g, b] = PHRASE_VISUAL_META[phrase.label].rgb;
+          offset = pushQuad(this.overlayScratch, offset, x0, 1 - 3 * pxH, x1, 1, r, g, b, 0.88);
+        }
+      }
+
       for (const cue of state.cues) {
         const x = Math.max(0, Math.min(1, cue.in_time_ms / state.durationMs));
-        const col =
-          cue.color ??
-          hexToCueColor(
-            cue.slot.kind === "hot"
-              ? (DEFAULT_HOT_CUE_COLORS[cue.slot.index % DEFAULT_HOT_CUE_COLORS.length] ??
-                  "#28e214")
-              : "#ff127b",
-          );
+        const col = cue.is_active_loop
+          ? hexToCueColor(PIONEER_ACTIVE_LOOP_HEX)
+          : (cue.color ??
+            hexToCueColor(
+              cue.slot.kind === "hot"
+                ? (DEFAULT_HOT_CUE_COLORS[cue.slot.index % DEFAULT_HOT_CUE_COLORS.length] ??
+                    "#28e214")
+                : "#ff127b",
+            ));
         const r = col.r / 255;
         const g = col.g / 255;
         const b = col.b / 255;
         offset = pushQuad(this.overlayScratch, offset, x - pxW, 0, x + pxW, 1, r, g, b, 0.9);
       }
+
       if (offset > 0) {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -366,6 +328,16 @@ export class OverviewRenderer {
         ctx.fillRect(px, height - low * height, 2, low * height);
         ctx.fillStyle = "#FFA600";
         ctx.fillRect(px, height - mid * height, 2, mid * height);
+      }
+    }
+
+    if (state.showPhrases !== false && state.phrases !== undefined && state.durationMs > 0) {
+      for (const phrase of state.phrases) {
+        const x0 = Math.max(0, Math.min(1, phrase.start_ms / state.durationMs)) * width;
+        const x1 = Math.max(0, Math.min(1, phrase.end_ms / state.durationMs)) * width;
+        if (x1 <= x0) continue;
+        ctx.fillStyle = PHRASE_VISUAL_META[phrase.label].hex;
+        ctx.fillRect(x0, 0, x1 - x0, 3);
       }
     }
 

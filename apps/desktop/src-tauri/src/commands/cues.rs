@@ -106,6 +106,8 @@ pub fn update_beat_grid_service(
             anlz_version: None,
             analyzed_at: None,
             beat_grid: None,
+            mir_features: None,
+            phrases: None,
         })?;
         state.db().flush()?;
     }

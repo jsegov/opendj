@@ -7,19 +7,23 @@
 use std::sync::Arc;
 
 use opendj_core::{
-    BeatEntry, BeatGrid, Cue, CueSlot, LoopFraction, LoudnessInfo, MAX_HOT_CUE_INDEX, TrackId,
+    BeatAnalysisMode, BeatEntry, BeatGrid, Cue, CueSlot, EqBand, LoopFraction, LoudnessInfo,
+    MAX_HOT_CUE_INDEX, TrackId,
 };
 use opendj_decode::DecodedTrackPcm;
+use rustfft::Fft;
 use serde::{Deserialize, Serialize};
 
 use crate::auto_cue::{AutoCueMode, compute_auto_cue_frame};
+use crate::automation::{DeckTransportAndMixerSnapshot, SyncLink};
 use crate::mixer::DeckChannelStrip;
 use crate::pitch::{PitchState, resample_stereo_cubic};
 use crate::quantize::{
-    QuantizeDomain, QuantizeFrameContext, QuantizePolicy, instantaneous_bpm_x100,
-    offset_frame_by_beats, quantize_frame,
+    BeatPositionInfo, QuantizeDomain, QuantizeFrameContext, QuantizePolicy, beat_position_at_frame,
+    instantaneous_bpm_f64, instantaneous_bpm_x100, offset_frame_by_beats,
+    offset_frame_f64_by_beats, quantize_frame,
 };
-use crate::timestretch::WsolaTimeStretcher;
+use crate::timestretch::PhaseVocoderTimeStretcher;
 
 /// Maximum number of hot cue pads (`A..=P`, `0..=15`).
 pub const MAX_HOT_CUES: usize = (MAX_HOT_CUE_INDEX as usize) + 1;
@@ -206,7 +210,7 @@ impl RuntimeCue {
 }
 
 /// Active or remembered loop bounds on a deck.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopRegion {
     /// Loop start frame (inclusive).
     pub in_frame: u64,
@@ -319,17 +323,20 @@ pub const fn double_loop_fraction(frac: LoopFraction) -> LoopFraction {
     }
 }
 
-/// Full real-time state of a single DJ deck (transport, cues, loops, pitch, Key Lock, EQ strip).
+/// Full real-time state of a single DJ deck (transport, cues, loops, pitch, Key Lock, EQ + Filter strip).
 #[derive(Debug)]
 pub struct DeckState {
     track: Option<Arc<DeckTrackData>>,
     playhead: f64,
     prev_playhead: f64,
+    sub_block_advanced_frames: f64,
     playing: bool,
     cue_previewing: bool,
     cue_point_frame: u64,
     /// Pitch, tempo range, momentary bend, reverse, and Key Lock state.
     pub pitch: PitchState,
+    /// Continuous beat/downbeat phase-sync link to the opposite deck, if engaged.
+    pub sync_leader: Option<SyncLink>,
     /// Per-deck 44.1 kHz beatgrid quantize policy.
     pub quantize_policy: QuantizePolicy,
     /// Global toggle enabling automatic engagement of Active Loops on edge crossing.
@@ -340,23 +347,45 @@ pub struct DeckState {
     hot_cues: [Option<RuntimeCue>; MAX_HOT_CUES],
     memory_cues: [Option<RuntimeCue>; MAX_RUNTIME_MEMORY_CUES],
     memory_cue_count: usize,
-    wsola: WsolaTimeStretcher,
-    /// Per-deck Trim + `AutoGain` + 3-Band Isolator + Fader + VU strip.
+    key_lock: PhaseVocoderTimeStretcher,
+    /// Per-deck Trim + `AutoGain` + 3-Band Isolator + Bipolar Filter + Fader + VU strip.
     pub strip: DeckChannelStrip,
 }
 
 impl DeckState {
-    /// Pre-allocates all deck DSP and WSOLA buffers once for `output_sample_rate_hz`.
+    /// Pre-allocates all deck DSP and Phase Vocoder Key Lock buffers once for `output_sample_rate_hz`.
     #[must_use]
     pub fn new(output_sample_rate_hz: u32) -> Self {
+        Self::from_stretcher(
+            output_sample_rate_hz,
+            PhaseVocoderTimeStretcher::new(output_sample_rate_hz),
+        )
+    }
+
+    /// Pre-allocates all deck DSP buffers using shared forward/inverse `rustfft` plans.
+    #[must_use]
+    pub fn with_vocoder_plans(
+        output_sample_rate_hz: u32,
+        fft_fwd: Arc<dyn Fft<f32>>,
+        fft_inv: Arc<dyn Fft<f32>>,
+    ) -> Self {
+        Self::from_stretcher(
+            output_sample_rate_hz,
+            PhaseVocoderTimeStretcher::with_plans(output_sample_rate_hz, fft_fwd, fft_inv),
+        )
+    }
+
+    fn from_stretcher(output_sample_rate_hz: u32, key_lock: PhaseVocoderTimeStretcher) -> Self {
         Self {
             track: None,
             playhead: 0.0,
             prev_playhead: 0.0,
+            sub_block_advanced_frames: 0.0,
             playing: false,
             cue_previewing: false,
             cue_point_frame: 0,
             pitch: PitchState::default(),
+            sync_leader: None,
             quantize_policy: QuantizePolicy::default(),
             active_loop_play_enabled: true,
             active_loop: None,
@@ -365,7 +394,7 @@ impl DeckState {
             hot_cues: [None; MAX_HOT_CUES],
             memory_cues: [None; MAX_RUNTIME_MEMORY_CUES],
             memory_cue_count: 0,
-            wsola: WsolaTimeStretcher::new(),
+            key_lock,
             strip: DeckChannelStrip::new(output_sample_rate_hz),
         }
     }
@@ -378,7 +407,7 @@ impl DeckState {
         let auto_gain_db = data.loudness.map_or(0.0, |l| l.auto_gain_db);
         self.strip.set_auto_gain_db(auto_gain_db);
         self.strip.reset_dsp();
-        self.wsola.reset();
+        self.key_lock.reset();
 
         self.populate_runtime_cues(&data);
 
@@ -387,9 +416,11 @@ impl DeckState {
         let cue_f = clamped_cue as f64;
         self.playhead = cue_f;
         self.prev_playhead = cue_f;
+        self.sub_block_advanced_frames = 0.0;
         self.cue_point_frame = clamped_cue;
         self.playing = false;
         self.cue_previewing = false;
+        self.sync_leader = None;
         self.active_loop = None;
         self.last_loop = None;
         self.manual_loop_in = None;
@@ -403,14 +434,16 @@ impl DeckState {
         self.cue_previewing = false;
         self.playhead = 0.0;
         self.prev_playhead = 0.0;
+        self.sub_block_advanced_frames = 0.0;
         self.cue_point_frame = 0;
+        self.sync_leader = None;
         self.active_loop = None;
         self.last_loop = None;
         self.manual_loop_in = None;
         self.hot_cues = [None; MAX_HOT_CUES];
         self.memory_cues = [None; MAX_RUNTIME_MEMORY_CUES];
         self.memory_cue_count = 0;
-        self.wsola.reset();
+        self.key_lock.reset();
         self.strip.reset_dsp();
         self.track.take()
     }
@@ -479,6 +512,12 @@ impl DeckState {
         self.memory_cue_count += 1;
     }
 
+    /// Returns a borrowed reference to the currently loaded [`DeckTrackData`], if any.
+    #[must_use]
+    pub fn track(&self) -> Option<&DeckTrackData> {
+        self.track.as_deref()
+    }
+
     /// Returns `true` if a track is currently loaded on this deck.
     #[must_use]
     pub const fn is_loaded(&self) -> bool {
@@ -489,6 +528,20 @@ impl DeckState {
     #[must_use]
     pub const fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    /// Returns the continuous `f64` playhead position in track PCM frames.
+    #[must_use]
+    pub const fn playhead_f64(&self) -> f64 {
+        self.playhead
+    }
+
+    /// Returns and resets the exact magnitude of track PCM frames advanced during the latest
+    /// sub-block (loop-wrap continuous for beat/frame-quantized automation).
+    pub const fn take_sub_block_advanced_frames(&mut self) -> f64 {
+        let frames = self.sub_block_advanced_frames;
+        self.sub_block_advanced_frames = 0.0;
+        frames
     }
 
     /// Returns the current integer sample frame position.
@@ -529,10 +582,38 @@ impl DeckState {
         )
     }
 
+    /// Returns full `f64` instantaneous original BPM at the current playhead for exact phase sync.
+    #[must_use]
+    pub fn original_bpm_f64(&self) -> f64 {
+        let Some(track) = &self.track else {
+            return 0.0;
+        };
+        let mode = track
+            .beat_grid
+            .as_ref()
+            .map_or(BeatAnalysisMode::Normal, |g| g.mode);
+        instantaneous_bpm_f64(
+            self.playhead,
+            track.sample_rate_hz(),
+            track.beat_entries(),
+            mode,
+            track.original_bpm_x100,
+        )
+    }
+
     /// Returns the deck's effective tempo (`original_bpm_x100 * tempo_ratio`).
     #[must_use]
     pub fn effective_bpm_x100(&self) -> u16 {
         self.pitch.effective_bpm_x100(self.original_bpm_x100())
+    }
+
+    /// Returns zero-allocation beatgrid phase and bar-position readout at the current playhead.
+    #[must_use]
+    pub fn beat_position(&self) -> BeatPositionInfo {
+        let Some(track) = &self.track else {
+            return BeatPositionInfo::default();
+        };
+        beat_position_at_frame(self.playhead, track.sample_rate_hz(), track.beat_entries())
     }
 
     /// Returns the current CDJ Cue point frame index.
@@ -545,6 +626,131 @@ impl DeckState {
     #[must_use]
     pub const fn active_loop(&self) -> Option<LoopRegion> {
         self.active_loop
+    }
+
+    /// Returns the last remembered loop region, if any.
+    #[must_use]
+    pub const fn last_loop(&self) -> Option<LoopRegion> {
+        self.last_loop
+    }
+
+    /// Engages an explicit sample-accurate loop region `[in_frame, out_frame)` on this deck.
+    pub fn engage_loop_region(
+        &mut self,
+        in_frame: u64,
+        out_frame: u64,
+        fraction: Option<LoopFraction>,
+    ) {
+        let max_frame = self.duration_frames();
+        if max_frame < 2 {
+            return;
+        }
+        let clamped_in = in_frame.min(max_frame.saturating_sub(1));
+        let clamped_out = out_frame.min(max_frame);
+        if clamped_out > clamped_in {
+            let region = LoopRegion {
+                in_frame: clamped_in,
+                out_frame: clamped_out,
+                fraction,
+            };
+            self.active_loop = Some(region);
+            self.last_loop = Some(region);
+        }
+    }
+
+    /// Shifts the continuous `f64` playhead by `delta_beats` (preserving sub-sample precision for
+    /// initial `SyncPhaseAndBpm` alignment).
+    pub fn shift_playhead_by_beats_f64(&mut self, delta_beats: f64) {
+        let Some(track) = &self.track else {
+            return;
+        };
+        let max_frame = track.duration_frames().saturating_sub(1);
+        #[allow(clippy::cast_precision_loss)]
+        let max_f = max_frame as f64;
+        let mut target = offset_frame_f64_by_beats(
+            self.playhead,
+            delta_beats,
+            track.sample_rate_hz(),
+            max_f,
+            track.beat_entries(),
+            track.original_bpm_x100,
+        );
+        if let Some(region) = self.active_loop {
+            #[allow(clippy::cast_precision_loss)]
+            let lin = region.in_frame as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let lout = region.out_frame as f64;
+            let span = lout - lin;
+            if span > 0.0 {
+                target = lin + (target - lin).rem_euclid(span);
+            }
+        }
+        self.playhead = target.clamp(0.0, max_f);
+        self.prev_playhead = self.playhead;
+        self.key_lock.reset();
+    }
+
+    /// Captures a complete inline `Copy` transport and mixer snapshot for atomic RT undo/bookmarks.
+    #[must_use]
+    pub fn snapshot_transport_and_mixer(&self) -> DeckTransportAndMixerSnapshot {
+        let (eq_low_db, eq_mid_db, eq_high_db) = self.strip.isolator.gains_db();
+        let (eq_low_kill, eq_mid_kill, eq_high_kill) = self.strip.isolator.kills();
+        DeckTransportAndMixerSnapshot {
+            sample_pos: self.sample_pos(),
+            active_loop: self.active_loop,
+            last_loop: self.last_loop,
+            pitch: self.pitch,
+            sync_leader: self.sync_leader,
+            trim_db: self.strip.trim_db,
+            eq_low_db,
+            eq_mid_db,
+            eq_high_db,
+            filter_position: self.strip.filter.position(),
+            filter_resonance_q: self.strip.filter.resonance_q(),
+            fader: self.strip.fader,
+            playing: self.playing,
+            auto_gain_enabled: self.strip.auto_gain_enabled,
+            eq_low_kill,
+            eq_mid_kill,
+            eq_high_kill,
+        }
+    }
+
+    /// Restores transport and mixer state from a snapshot with zero heap allocation.
+    pub fn restore_transport_and_mixer(
+        &mut self,
+        snap: &DeckTransportAndMixerSnapshot,
+        restore_playhead: bool,
+    ) {
+        let key_lock_changed = self.pitch.key_lock != snap.pitch.key_lock;
+        let reverse_changed = self.pitch.reverse != snap.pitch.reverse;
+        self.pitch = snap.pitch;
+        if key_lock_changed || reverse_changed {
+            self.key_lock.reset();
+        }
+        self.sync_leader = snap.sync_leader;
+        self.active_loop = snap.active_loop;
+        self.last_loop = snap.last_loop;
+        self.strip.set_trim_db(snap.trim_db);
+        self.strip.auto_gain_enabled = snap.auto_gain_enabled;
+        self.strip.isolator.set_band_db(EqBand::Low, snap.eq_low_db);
+        self.strip.isolator.set_band_db(EqBand::Mid, snap.eq_mid_db);
+        self.strip
+            .isolator
+            .set_band_db(EqBand::High, snap.eq_high_db);
+        self.strip
+            .isolator
+            .set_kills(snap.eq_low_kill, snap.eq_mid_kill, snap.eq_high_kill);
+        self.strip.filter.set_resonance_q(snap.filter_resonance_q);
+        self.strip.filter.set_position(snap.filter_position);
+        self.strip.set_fader(snap.fader);
+        if self.track.is_some() {
+            self.playing = snap.playing;
+            self.cue_previewing = false;
+            if restore_playhead {
+                self.jump_to_frame(snap.sample_pos);
+            }
+        }
     }
 
     /// Returns the populated hot cue in `slot` (`0..=15`), if any.
@@ -617,19 +823,19 @@ impl DeckState {
         self.jump_to_frame(clamped);
     }
 
-    /// Enables or disables Key Lock (Master Tempo), resetting WSOLA on transition.
+    /// Enables or disables Key Lock (Master Tempo), resetting the Phase Vocoder on transition.
     pub fn set_key_lock(&mut self, enabled: bool) {
         if self.pitch.key_lock != enabled {
             self.pitch.key_lock = enabled;
-            self.wsola.reset();
+            self.key_lock.reset();
         }
     }
 
-    /// Enables or disables reverse playback, resetting WSOLA cleanly.
+    /// Enables or disables reverse playback, resetting the Phase Vocoder cleanly.
     pub fn set_reverse(&mut self, enabled: bool) {
         if self.pitch.reverse != enabled {
             self.pitch.reverse = enabled;
-            self.wsola.reset();
+            self.key_lock.reset();
         }
     }
 
@@ -951,11 +1157,12 @@ impl DeckState {
             } else {
                 1.0
             };
-            self.wsola.next_frame(
+            self.key_lock.next_frame(
                 left,
                 right,
                 self.playhead,
                 pitch_step,
+                self.pitch.tempo_ratio(),
                 self.pitch.reverse,
                 loop_bounds,
             )
@@ -967,6 +1174,7 @@ impl DeckState {
         let step = self
             .pitch
             .signed_frame_step(track_sr, output_sample_rate_hz);
+        self.sub_block_advanced_frames += step.abs();
         let prev = self.playhead;
         let mut next = prev + step;
 
@@ -1041,7 +1249,7 @@ impl DeckState {
         let pos = clamped as f64;
         self.playhead = pos;
         self.prev_playhead = pos;
-        self.wsola.reset();
+        self.key_lock.reset();
     }
 
     fn quantize_for_domain(&self, frame: u64, domain: QuantizeDomain) -> u64 {

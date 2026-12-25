@@ -17,7 +17,7 @@ pub use cues::{
     Pcp2AddlData, Pcp2Entry, PcptEntry, cues_to_dat_pcob, cues_to_ext_pco2, cues_to_ext_pcob,
     merge_anlz_cues,
 };
-pub use patch::{AnlzFileKind, patch_anlz_for_usb_export};
+pub use patch::{AnlzFileKind, AnlzMirPatch, patch_anlz_for_usb_export, patch_anlz_mir_sections};
 pub use sections::{
     PQTZ_DEFAULT_ENTRY_HEADER, PSSI_SCRAMBLE_KEY, PSSI_SCRAMBLE_OFFSET, PpthSection, Pqt2Section,
     PqtzBeat, PqtzSection, PssiEntry, PssiSection, Pvb2Section, PvbrSection, PvdiSection,
@@ -934,6 +934,8 @@ mod tests {
                 sample_rate_hz: 22_050,
                 levels: vec![0, 1, 2, 3, 4, 2, 0],
             }),
+            mir_features: None,
+            phrases: Vec::new(),
         })
     }
 
@@ -1055,6 +1057,8 @@ mod tests {
                 }],
             }),
             vocal_presence: None,
+            mir_features: None,
+            phrases: Vec::new(),
         };
 
         let local_dat = AnlzFile::build_dat(&bundle)?.to_bytes()?;

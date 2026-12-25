@@ -1,5 +1,5 @@
-//! Dual-deck audio transport, hot cues, loops, quantize, 3-band mixer EQ/faders, and 120 fps
-//! binary telemetry channel commands.
+//! Dual-deck audio transport, hot cues, loops, quantize, 3-band mixer EQ/filter/faders, phase
+//! sync, and 120 fps `280 B` `ODJT` V2 binary telemetry channel commands.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,17 +8,21 @@ use std::thread;
 use std::time::Duration;
 
 use opendj_audio::{
-    AutoCueMode, DeckId, DeckLoadRequest, DeckLoadSource, PitchRange, QuantizePolicy,
-    QuantizeResolution, load_track_sync,
+    AutoCueMode, DeckId, DeckLoadRequest, DeckLoadSource, EngineTelemetrySnapshot, PitchRange,
+    QuantizePolicy, QuantizeResolution, load_track_sync,
 };
 use opendj_core::{Cue, CueColor, CueSlot, LoopFraction};
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{AppHandle, State};
+use tauri_specta::Event;
 
 use crate::binary::BinaryResponse;
-use crate::dto::{DeckIdDto, LoadedDeckInfoDto, QuantizeResolutionDto, TelemetrySnapshotDto};
+use crate::dto::{
+    DeckAutomationParamDto, DeckIdDto, LoadedDeckInfoDto, QuantizeResolutionDto,
+    TelemetrySnapshotDto,
+};
 use crate::error::{BackendError, Result};
-use crate::state::{AppState, LoadedDeckEntry};
+use crate::state::{AppState, LoadedDeckEntry, collect_audition_events_for_tick};
 
 /// Default playhead binary telemetry push interval (`8 ms` ≈ `125 Hz`).
 const PLAYHEAD_STREAM_INTERVAL: Duration = Duration::from_millis(8);
@@ -166,15 +170,18 @@ pub fn deck_set_pitch_service(state: &AppState, deck: DeckIdDto, rate: f64) -> R
         PitchRange::Wide
     };
     let normalized = (delta / range.max_fraction()).clamp(-1.0, 1.0);
+    let snap = state.telemetry_reader().snapshot();
     let deck_id: DeckId = deck.into();
     state.with_audio_handle(|h| {
         h.set_pitch_range(deck_id, range)?;
         h.set_pitch_normalized(deck_id, normalized)?;
         Ok(())
-    })
+    })?;
+    state.record_manual_take_over(deck, DeckAutomationParamDto::PitchRatio, &snap);
+    Ok(())
 }
 
-/// Enables or disables zero-alloc WSOLA Key Lock (Master Tempo) on `deck`.
+/// Enables or disables zero-alloc Phase Vocoder Key Lock (Master Tempo) on `deck`.
 ///
 /// # Errors
 /// Returns [`BackendError`] if the audio command queue is full.
@@ -196,6 +203,26 @@ pub fn deck_sync_service(state: &AppState, deck: DeckIdDto) -> Result<()> {
         h.sync_deck(follower, leader)?;
         Ok(())
     })
+}
+
+/// Aligns `deck`'s BPM, beat phase, and Bar-1 downbeat phase to the opposite deck with continuous
+/// micro-PLL lock.
+///
+/// # Errors
+/// Returns [`BackendError`] if the audio command queue is full.
+pub fn deck_sync_phase_service(state: &AppState, deck: DeckIdDto) -> Result<()> {
+    let follower: DeckId = deck.into();
+    let leader: DeckId = deck.opposite().into();
+    state.with_audio_handle(|h| {
+        h.sync_deck_phase(follower, leader, true, true)?;
+        Ok(())
+    })?;
+    tracing::info!(
+        follower = ?deck,
+        leader = ?deck.opposite(),
+        "phase-synced deck with Bar-1 downbeat lock"
+    );
+    Ok(())
 }
 
 /// Jumps `deck` forward or backward by signed `beats`.
@@ -351,8 +378,8 @@ pub fn deck_set_quantize_service(
     })
 }
 
-/// Sets per-deck 3-band LR4 Isolator EQ gains in dB (`<= -60.0` = full kill, `0.0` = flat,
-/// `+6.0` = max boost).
+/// Sets per-deck 3-band LR4 Isolator EQ gains in dB (`<= -48.0` = full kill, `0.0` = flat,
+/// `+6.0` = max boost), preempting automation only on bands whose value actually changed.
 ///
 /// # Errors
 /// Returns [`BackendError::InvalidArgument`] if any gain is `NaN`.
@@ -368,13 +395,50 @@ pub fn mixer_set_eq_service(
             "EQ gains must not be NaN".to_owned(),
         ));
     }
+    let snap = state.telemetry_reader().snapshot();
+    let deck_tel = match deck {
+        DeckIdDto::A => snap.deck_a,
+        DeckIdDto::B => snap.deck_b,
+    };
     state.with_audio_handle(|h| {
         h.set_deck_eq(deck.into(), low, mid, high)?;
         Ok(())
-    })
+    })?;
+    if (low - deck_tel.eq_low_db).abs() > 1e-3 {
+        state.record_manual_take_over(deck, DeckAutomationParamDto::EqLow, &snap);
+    }
+    if (mid - deck_tel.eq_mid_db).abs() > 1e-3 {
+        state.record_manual_take_over(deck, DeckAutomationParamDto::EqMid, &snap);
+    }
+    if (high - deck_tel.eq_high_db).abs() > 1e-3 {
+        state.record_manual_take_over(deck, DeckAutomationParamDto::EqHigh, &snap);
+    }
+    Ok(())
 }
 
-/// Sets per-deck channel fader level (`0.0` = mute .. `1.0` = unity).
+/// Sets per-deck resonant bipolar ZDF-SVF DJ filter position (`-1.0` = 40 Hz LPF, `0.0` = bypass,
+/// `+1.0` = 16 kHz HPF), performing per-parameter manual Take Over.
+///
+/// # Errors
+/// Returns [`BackendError::InvalidArgument`] if `value` is not finite.
+pub fn mixer_set_filter_service(state: &AppState, deck: DeckIdDto, value: f32) -> Result<()> {
+    if !value.is_finite() {
+        return Err(BackendError::InvalidArgument(
+            "filter value must be finite".to_owned(),
+        ));
+    }
+    let clamped = value.clamp(-1.0, 1.0);
+    let snap = state.telemetry_reader().snapshot();
+    state.with_audio_handle(|h| {
+        h.set_deck_filter(deck.into(), clamped)?;
+        Ok(())
+    })?;
+    state.record_manual_take_over(deck, DeckAutomationParamDto::Filter, &snap);
+    Ok(())
+}
+
+/// Sets per-deck channel fader level (`0.0` = mute .. `1.0` = unity), performing per-parameter
+/// manual Take Over.
 ///
 /// # Errors
 /// Returns [`BackendError::InvalidArgument`] if `value` is not finite.
@@ -384,10 +448,14 @@ pub fn mixer_set_fader_service(state: &AppState, deck: DeckIdDto, value: f32) ->
             "fader value must be finite".to_owned(),
         ));
     }
+    let clamped = value.clamp(0.0, 1.0);
+    let snap = state.telemetry_reader().snapshot();
     state.with_audio_handle(|h| {
-        h.set_deck_fader(deck.into(), value.clamp(0.0, 1.0))?;
+        h.set_deck_fader(deck.into(), clamped)?;
         Ok(())
-    })
+    })?;
+    state.record_manual_take_over(deck, DeckAutomationParamDto::Fader, &snap);
+    Ok(())
 }
 
 /// Sets master crossfader position (`-1.0` = Deck A, `0.0` = center, `+1.0` = Deck B).
@@ -545,6 +613,20 @@ pub fn deck_sync(state: State<'_, AppState>, deck: DeckIdDto) -> std::result::Re
     deck_sync_service(&state, deck).map_err(String::from)
 }
 
+/// Aligns `deck`'s BPM, beat phase, and Bar-1 downbeat lock to the opposite deck.
+///
+/// # Errors
+/// Returns an error string if the audio command queue is full.
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)]
+pub fn deck_sync_phase(
+    state: State<'_, AppState>,
+    deck: DeckIdDto,
+) -> std::result::Result<(), String> {
+    deck_sync_phase_service(&state, deck).map_err(String::from)
+}
+
 /// Performs a Beat Jump by signed `beats` on `deck`.
 ///
 /// # Errors
@@ -651,7 +733,7 @@ pub fn deck_set_quantize(
     deck_set_quantize_service(&state, deck, enabled, resolution).map_err(String::from)
 }
 
-/// Sets per-deck 3-band Isolator EQ gains in dB (`<= -60.0` = full kill, `0.0` = flat, `+6.0` max).
+/// Sets per-deck 3-band Isolator EQ gains in dB (`<= -48.0` = full kill, `0.0` = flat, `+6.0` max).
 ///
 /// # Errors
 /// Returns an error string if any gain is `NaN` or the command queue is full.
@@ -666,6 +748,22 @@ pub fn mixer_set_eq(
     high: f32,
 ) -> std::result::Result<(), String> {
     mixer_set_eq_service(&state, deck, low, mid, high).map_err(String::from)
+}
+
+/// Sets per-deck resonant bipolar ZDF-SVF DJ filter (`-1.0` = 40 Hz LPF, `0.0` = bypass, `+1.0` =
+/// 16 kHz HPF), preempting any active automated filter ramp on `deck`.
+///
+/// # Errors
+/// Returns an error string if `value` is non-finite or the command queue is full.
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)]
+pub fn mixer_set_filter(
+    state: State<'_, AppState>,
+    deck: DeckIdDto,
+    value: f32,
+) -> std::result::Result<(), String> {
+    mixer_set_filter_service(&state, deck, value).map_err(String::from)
 }
 
 /// Sets per-deck channel fader level (`0.0` = mute .. `1.0` = unity).
@@ -721,7 +819,8 @@ pub fn get_telemetry_snapshot(
     Ok(get_telemetry_snapshot_service(&state))
 }
 
-/// Subscribes to the ~120 fps wait-free `152`-byte binary playhead/telemetry stream (`ArrayBuffer`).
+/// Subscribes to the ~120 fps wait-free `280`-byte `ODJT` V2 binary playhead/telemetry stream
+/// (`ArrayBuffer`) and emits [`crate::dto::AuditionStateEvent`] whenever automation state changes.
 ///
 /// Any previously active subscription is cleanly replaced so hot reloads never leak threads.
 ///
@@ -731,24 +830,43 @@ pub fn get_telemetry_snapshot(
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
 pub fn subscribe_playhead(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel: Channel<BinaryResponse>,
 ) -> std::result::Result<(), String> {
     let reader = state.telemetry_reader();
     let gen_counter = Arc::clone(state.playhead_sub_gen());
+    let audition_lock = state.audition_arc();
+    let pending_events_lock = state.pending_audition_events_arc();
     let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
     thread::Builder::new()
         .name("opendj-playhead-ipc".to_owned())
         .spawn(move || {
+            let mut prev_snap: Option<EngineTelemetrySnapshot> = None;
             while gen_counter.load(Ordering::Acquire) == my_gen {
-                let frame = reader.binary_frame();
+                let snap = reader.snapshot();
+                let frame = snap.to_binary_frame_v2();
                 if channel
                     .send(BinaryResponse::from_bytes(frame.to_vec()))
                     .is_err()
                 {
                     break;
                 }
+
+                let events = collect_audition_events_for_tick(
+                    &audition_lock,
+                    &pending_events_lock,
+                    prev_snap.as_ref(),
+                    &snap,
+                );
+                for ev in events {
+                    if let Err(err) = ev.emit(&app) {
+                        tracing::debug!(%err, "failed to emit AuditionStateEvent");
+                    }
+                }
+
+                prev_snap = Some(snap);
                 thread::sleep(PLAYHEAD_STREAM_INTERVAL);
             }
         })

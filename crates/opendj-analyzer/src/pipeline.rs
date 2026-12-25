@@ -1,45 +1,53 @@
-//! Single-pass streaming track analyzer, atomic zero-`_fsync` ANLZ cache writer, and bounded
-//! `P`-worker [`BatchAnalyzer`] pipeline (ADR 0004).
+//! Single-pass streaming track analyzer, bounded `P`-worker [`BatchAnalyzer`] pipeline, and
+//! beatgrid-preserving MIR backfill runner (ADR 0004).
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Instant;
 
-use opendj_core::{AnalysisBundle, AudioHash, TrackId};
+use opendj_core::{
+    AnalysisBundle, AudioHash, BeatGrid, SongStructure, TrackId, TrackMirFeatures, TrackPhrase,
+    VocalPresence, VocalSource,
+};
 use opendj_decode::{AudioDecoder, DecodedChunk};
-use opendj_formats::anlz::AnlzFile;
 use xxhash_rust::xxh64::Xxh64;
 
 use crate::beat::{BeatTracker, BpmRange, DspBeatTracker, OnnxBeatBatcher};
+pub use crate::cache::{
+    AnlzCachePaths, LOCAL_ANLZ_VERSION, patch_anlz_cache_mir, read_anlz_cache_triplet,
+    write_anlz_cache,
+};
 use crate::loudness::LoudnessAnalyzer;
+use crate::mir::{MirExtractionInput, extract_mir_and_phrases};
+use crate::phrases::{FourOnTheFloorSegmenter, PhraseSegmenter};
 use crate::stft::StreamingStft;
+use crate::vocal::{DspVocalFallback, OnnxVocalBatcher, VocalDetector, VocalInferenceInput};
 use crate::waveforms::WaveformEngine;
 use crate::{AnalysisConfig, AnalyzerError, Result};
 
-static TMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-/// Filesystem paths written by [`write_anlz_cache`] for one analyzed track.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnlzCachePaths {
-    /// Sharded track ANLZ directory (`<cache_root>/<uuid[0..3]>/<uuid[3..]>`).
-    pub dir: PathBuf,
-    /// Path to `ANLZ0000.DAT`.
-    pub dat: PathBuf,
-    /// Path to `ANLZ0000.EXT`.
-    pub ext: PathBuf,
-    /// Path to `ANLZ0000.2EX`.
-    pub ex2: PathBuf,
+/// Output produced by [`analyze_decoder_for_mir_backfill`] when backfilling MIR, phrases, `PSSI`,
+/// and optional neural `PVDI` on an already-analyzed track without overwriting a manual beatgrid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirBackfillOutput {
+    /// Track-level MIR acoustic descriptors + packed `beat_features_blob`.
+    pub mir_features: TrackMirFeatures,
+    /// Contiguous 0-indexed musical phrases.
+    pub phrases: Vec<TrackPhrase>,
+    /// Hardware-ready ANLZ `.EXT` `PSSI` song structure (when non-empty).
+    pub song_structure: Option<SongStructure>,
+    /// Hardware-safe ANLZ `.2EX` `PVDI` payload (`None` when `DspVocalFallback` ran).
+    pub vocal_presence: Option<VocalPresence>,
 }
 
 /// Analyzes an audio stream in a **single streaming pass** of `4,096`-frame L1D-resident stereo
 /// `f32` chunks, fusing SIMD waveforms, BS.1770-4 loudness, shared STFT/24-key detection,
-/// beatgrid tracking, inline seek table capture, and `xxHash64` digesting.
+/// beatgrid tracking, vocal detection, Pass-1 MIR descriptors, DP phrase segmentation, inline seek
+/// table capture, and `xxHash64` digesting.
 ///
-/// Uses the offline clean-room [`DspBeatTracker`]. To share a persistent [`OnnxBeatBatcher`] or
-/// custom [`BeatTracker`] across tracks, call [`analyze_decoder_with_tracker`] or [`BatchAnalyzer`].
+/// Uses offline [`DspBeatTracker`], [`DspVocalFallback`], and [`FourOnTheFloorSegmenter`]. To
+/// share persistent ONNX batchers or custom engines across tracks, call
+/// [`analyze_decoder_with_engines`] or [`BatchAnalyzer`].
 ///
 /// # Errors
 /// Returns [`AnalyzerError`] on decode failure, zero-length/invalid stream, or validation error.
@@ -47,12 +55,17 @@ pub fn analyze_decoder(
     decoder: &mut dyn AudioDecoder,
     config: &AnalysisConfig,
 ) -> Result<AnalysisBundle> {
-    analyze_decoder_with_tracker(decoder, config, &DspBeatTracker)
+    analyze_decoder_with_engines(
+        decoder,
+        config,
+        &DspBeatTracker,
+        &DspVocalFallback,
+        &FourOnTheFloorSegmenter,
+    )
 }
 
-/// Runs the single-pass streaming track analysis using a caller-supplied [`BeatTracker`]
-/// (e.g. a shared persistent [`OnnxBeatBatcher`], [`crate::beat::OnnxBeatEngine`], or
-/// [`DspBeatTracker`]).
+/// Runs the single-pass streaming track analysis using a caller-supplied [`BeatTracker`] with
+/// default [`DspVocalFallback`] and [`FourOnTheFloorSegmenter`].
 ///
 /// # Errors
 /// Returns [`AnalyzerError`] on decode failure, invalid configuration/stream, ML failure, or
@@ -61,6 +74,33 @@ pub fn analyze_decoder_with_tracker(
     decoder: &mut dyn AudioDecoder,
     config: &AnalysisConfig,
     tracker: &dyn BeatTracker,
+) -> Result<AnalysisBundle> {
+    analyze_decoder_with_engines(
+        decoder,
+        config,
+        tracker,
+        &DspVocalFallback,
+        &FourOnTheFloorSegmenter,
+    )
+}
+
+/// Runs the full single-pass streaming track analysis using explicit [`BeatTracker`],
+/// [`VocalDetector`], and [`PhraseSegmenter`] engines.
+///
+/// **ANLZ Hardware Safety Rule:** `AnalysisBundle.vocal_presence` (`PVDI` in `.2EX`) is populated
+/// **only** when `vocal_detector.source()` is neural/imported (`OnnxYamnet`, `OnnxSvd`,
+/// `ImportedPvdi`) and is strictly `None` when [`DspVocalFallback`] runs.
+///
+/// # Errors
+/// Returns [`AnalyzerError`] on decode failure, invalid configuration/stream, ML failure, or
+/// domain invariant violation.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub fn analyze_decoder_with_engines(
+    decoder: &mut dyn AudioDecoder,
+    config: &AnalysisConfig,
+    tracker: &dyn BeatTracker,
+    vocal_detector: &dyn VocalDetector,
+    segmenter: &dyn PhraseSegmenter,
 ) -> Result<AnalysisBundle> {
     let bpm_range = BpmRange::new(config.min_bpm, config.max_bpm)?;
     let meta = decoder.metadata().clone();
@@ -72,11 +112,13 @@ pub fn analyze_decoder_with_tracker(
 
     let sr = meta.sample_rate_hz;
     let est_frames = meta.total_frames;
+    let want_yamnet = vocal_detector.source() == VocalSource::OnnxYamnet;
 
     let mut chunk = DecodedChunk::new_default();
     let mut waveform_engine = WaveformEngine::new(sr, est_frames);
     let mut loudness_analyzer = LoudnessAnalyzer::new(sr, config.target_lufs, est_frames);
-    let mut stft = StreamingStft::with_defaults(sr, config.stft_fps, est_frames);
+    let mut stft =
+        StreamingStft::with_defaults(sr, config.stft_fps, est_frames).with_yamnet_mel(want_yamnet);
     let mut fallback_hasher = Xxh64::new(0);
     let mut total_samples = 0_u64;
 
@@ -111,9 +153,45 @@ pub fn analyze_decoder_with_tracker(
     }
 
     let waveforms = waveform_engine.finish();
-    let loudness = loudness_analyzer.finish();
-    let (mel, key_estimate) = stft.finish();
+    let (loudness, loudness_curves) = loudness_analyzer.finish_with_curves();
+    let (mel, key_estimate, stft_extras) = stft.finish_with_extras();
     let beat_grid = tracker.track_beats(&mel, sr, config.beat_mode, bpm_range)?;
+
+    let mir_started = Instant::now();
+    let duration_sec = (total_samples as f64) / f64::from(sr);
+    let vocal_input = VocalInferenceInput {
+        mel_128: &mel,
+        yamnet_mel_64: stft_extras.yamnet_mel_64.as_ref(),
+        band_frames: &stft_extras.band_frames,
+        tonal_10fps: &stft_extras.tonal_10fps,
+        extras_fps: stft_extras.extras_fps,
+        duration_sec,
+    };
+    let vocal_output = vocal_detector.detect_vocals(&vocal_input)?;
+    let anlz_vocal_presence = vocal_output.anlz_pvdi().cloned();
+
+    let mir_out = extract_mir_and_phrases(&MirExtractionInput {
+        beat_grid: &beat_grid,
+        mel: &mel,
+        key_estimate: key_estimate.as_ref(),
+        loudness: &loudness,
+        loudness_curves: &loudness_curves,
+        stft_extras: &stft_extras,
+        vocal: &vocal_output,
+        segmenter,
+        phrase_config: &config.phrase_config,
+    })?;
+
+    let mir_elapsed_ms = mir_started.elapsed().as_secs_f64() * 1_000.0;
+    tracing::info!(
+        elapsed_ms = format_args!("{mir_elapsed_ms:.2}"),
+        phrases = mir_out.phrases.len(),
+        confidence = mir_out.mir_features.phrase_confidence_x1000,
+        vocal_source = mir_out.mir_features.vocal_source.as_str(),
+        energy = mir_out.mir_features.energy_overall,
+        breakdown_depth_db_x100 = mir_out.mir_features.breakdown_depth_db_x100,
+        "computed Pass-1 MIR descriptors and phrase structure"
+    );
 
     let inline = decoder.inline_seek_index();
     let audio_hash = inline
@@ -125,6 +203,9 @@ pub fn analyze_decoder_with_tracker(
         .audio_path
         .clone()
         .unwrap_or_else(|| format!("?/{track_id}.{}", meta.format.extension()));
+
+    let song_structure =
+        (!mir_out.song_structure.phrases.is_empty()).then_some(mir_out.song_structure);
 
     let bundle = AnalysisBundle {
         track_id,
@@ -138,66 +219,125 @@ pub fn analyze_decoder_with_tracker(
         waveforms,
         cues: Vec::new(),
         seek_table: inline.seek_table,
-        song_structure: None,
-        vocal_presence: None,
+        song_structure,
+        vocal_presence: anlz_vocal_presence,
+        mir_features: Some(mir_out.mir_features),
+        phrases: mir_out.phrases,
     };
     bundle.validate()?;
     Ok(bundle)
 }
 
-/// Serializes complete `.DAT`, `.EXT`, and `.2EX` ANLZ containers in RAM via `opendj-formats`
-/// and writes each file **once** atomically under
-/// `<cache_root>/<uuid[0..3]>/<uuid[3..]>/ANLZ0000.{DAT,EXT,2EX}` with zero per-file `_fsync()`.
+/// Runs a streamlined audio-pass MIR + SVD + DP-phrase backfill pass without recomputing waveforms
+/// and **strictly preserving `existing_beat_grid`** (manual beatgrids / Bar-1 anchors) when
+/// provided.
 ///
 /// # Errors
-/// Returns [`AnalyzerError::Format`] if ANLZ serialization fails or [`AnalyzerError::Io`] on
-/// filesystem errors.
-pub fn write_anlz_cache(
-    cache_root: &Path,
-    track_uuid: TrackId,
-    bundle: &AnalysisBundle,
-) -> Result<AnlzCachePaths> {
-    let dat_bytes = AnlzFile::build_dat(bundle)?.to_bytes()?;
-    let ext_bytes = AnlzFile::build_ext(bundle, false)?.to_bytes()?;
-    let bands3_bytes = AnlzFile::build_ex2(bundle)?.to_bytes()?;
-
-    let (prefix, rest) = track_uuid.local_anlz_shard();
-    let dir = cache_root.join(prefix).join(rest);
-    fs::create_dir_all(&dir)?;
-
-    let dat = dir.join("ANLZ0000.DAT");
-    let ext = dir.join("ANLZ0000.EXT");
-    let ex2 = dir.join("ANLZ0000.2EX");
-
-    write_atomic_no_fsync(&dat, &dat_bytes)?;
-    write_atomic_no_fsync(&ext, &ext_bytes)?;
-    write_atomic_no_fsync(&ex2, &bands3_bytes)?;
-
-    Ok(AnlzCachePaths { dir, dat, ext, ex2 })
-}
-
-/// Atomically writes `bytes` to `target` via a same-directory temporary file + `rename` with
-/// **zero** per-file `_fsync()` (matching ADR 0004 zero write-amplification local persistence).
-fn write_atomic_no_fsync(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("ANLZ0000");
-    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
-    let tmp_path = target.with_file_name(tmp_name);
-
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(bytes)?;
+/// Returns [`AnalyzerError`] on decode failure, invalid stream, or MIR/phrase validation failure.
+#[allow(clippy::cast_precision_loss)]
+pub fn analyze_decoder_for_mir_backfill(
+    decoder: &mut dyn AudioDecoder,
+    config: &AnalysisConfig,
+    existing_beat_grid: Option<&BeatGrid>,
+    tracker: &dyn BeatTracker,
+    vocal_detector: &dyn VocalDetector,
+    segmenter: &dyn PhraseSegmenter,
+) -> Result<MirBackfillOutput> {
+    let bpm_range = BpmRange::new(config.min_bpm, config.max_bpm)?;
+    let meta = decoder.metadata().clone();
+    if meta.sample_rate_hz == 0 {
+        return Err(AnalyzerError::InvalidInput(
+            "sample_rate_hz must be non-zero",
+        ));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    let sr = meta.sample_rate_hz;
+    let est_frames = meta.total_frames;
+    let want_yamnet = vocal_detector.source() == VocalSource::OnnxYamnet;
+
+    let mut chunk = DecodedChunk::new_default();
+    let mut loudness_analyzer = LoudnessAnalyzer::new(sr, config.target_lufs, est_frames);
+    let mut stft =
+        StreamingStft::with_defaults(sr, config.stft_fps, est_frames).with_yamnet_mel(want_yamnet);
+    let mut total_samples = 0_u64;
+
+    loop {
+        let frames_read = decoder.read_chunk(&mut chunk)?;
+        if frames_read == 0 {
+            break;
+        }
+        let (left, right) = chunk.stereo_planes();
+        let n = left.len();
+        if n == 0 {
+            break;
+        }
+        loudness_analyzer.process_chunk(left, right);
+        stft.process_chunk(left, right);
+        total_samples = total_samples.saturating_add(n as u64);
     }
-    Ok(())
+
+    if total_samples == 0 {
+        return Err(AnalyzerError::InvalidInput(
+            "audio stream produced zero decoded frames",
+        ));
+    }
+
+    let (loudness, loudness_curves) = loudness_analyzer.finish_with_curves();
+    let (mel, key_estimate, stft_extras) = stft.finish_with_extras();
+
+    let owned_grid;
+    let beat_grid: &BeatGrid = if let Some(existing) = existing_beat_grid {
+        existing
+    } else {
+        owned_grid = tracker.track_beats(&mel, sr, config.beat_mode, bpm_range)?;
+        &owned_grid
+    };
+
+    let mir_started = Instant::now();
+    let duration_sec = (total_samples as f64) / f64::from(sr);
+    let vocal_input = VocalInferenceInput {
+        mel_128: &mel,
+        yamnet_mel_64: stft_extras.yamnet_mel_64.as_ref(),
+        band_frames: &stft_extras.band_frames,
+        tonal_10fps: &stft_extras.tonal_10fps,
+        extras_fps: stft_extras.extras_fps,
+        duration_sec,
+    };
+    let vocal_output = vocal_detector.detect_vocals(&vocal_input)?;
+    let anlz_vocal_presence = vocal_output.anlz_pvdi().cloned();
+
+    let mir_out = extract_mir_and_phrases(&MirExtractionInput {
+        beat_grid,
+        mel: &mel,
+        key_estimate: key_estimate.as_ref(),
+        loudness: &loudness,
+        loudness_curves: &loudness_curves,
+        stft_extras: &stft_extras,
+        vocal: &vocal_output,
+        segmenter,
+        phrase_config: &config.phrase_config,
+    })?;
+
+    let elapsed_ms = mir_started.elapsed().as_secs_f64() * 1_000.0;
+    tracing::debug!(
+        elapsed_ms = format_args!("{elapsed_ms:.2}"),
+        preserved_grid = existing_beat_grid.is_some(),
+        phrases = mir_out.phrases.len(),
+        confidence = mir_out.mir_features.phrase_confidence_x1000,
+        vocal_source = mir_out.mir_features.vocal_source.as_str(),
+        energy = mir_out.mir_features.energy_overall,
+        "completed MIR backfill analysis pass"
+    );
+
+    let song_structure =
+        (!mir_out.song_structure.phrases.is_empty()).then_some(mir_out.song_structure);
+
+    Ok(MirBackfillOutput {
+        mir_features: mir_out.mir_features,
+        phrases: mir_out.phrases,
+        song_structure,
+        vocal_presence: anlz_vocal_presence,
+    })
 }
 
 /// Progress update emitted after each track finishes inside [`BatchAnalyzer`].
@@ -249,11 +389,13 @@ impl BatchJob {
 }
 
 /// Bounded `P`-worker (`P = available_parallelism`, zero nested thread pools!) batch analysis
-/// orchestrator coordinating single-pass CPU DSP workers with an optional persistent
-/// [`OnnxBeatBatcher`] and progress reporting.
+/// orchestrator coordinating single-pass CPU DSP workers with optional persistent
+/// [`OnnxBeatBatcher`] and [`OnnxVocalBatcher`] threads and progress reporting.
 pub struct BatchAnalyzer {
     config: AnalysisConfig,
     tracker: Arc<dyn BeatTracker>,
+    vocal_detector: Arc<dyn VocalDetector>,
+    segmenter: Arc<dyn PhraseSegmenter>,
 }
 
 impl std::fmt::Debug for BatchAnalyzer {
@@ -261,6 +403,8 @@ impl std::fmt::Debug for BatchAnalyzer {
         f.debug_struct("BatchAnalyzer")
             .field("config", &self.config)
             .field("workers", &self.config.effective_workers())
+            .field("vocal_source", &self.vocal_detector.source())
+            .field("segmenter", &self.segmenter.id())
             .finish_non_exhaustive()
     }
 }
@@ -268,11 +412,15 @@ impl std::fmt::Debug for BatchAnalyzer {
 impl BatchAnalyzer {
     /// Constructs a [`BatchAnalyzer`] from `config`.
     ///
-    /// When `config.onnx_beat` is `Some(...)`, loads the ONNX model **once** into a persistent
-    /// cross-track [`OnnxBeatBatcher`]. When `None`, uses the offline clean-room [`DspBeatTracker`].
+    /// - When `config.onnx_beat` is `Some(...)`, loads the beat ONNX model **once** into a
+    ///   persistent [`OnnxBeatBatcher`].
+    /// - When `config.onnx_vocal` is `Some(...)` and the model file exists on disk, loads it
+    ///   **once** into a persistent [`OnnxVocalBatcher`]; otherwise seamlessly falls back to
+    ///   [`DspVocalFallback`] without failing.
     ///
     /// # Errors
-    /// Returns [`AnalyzerError`] if `config` has an invalid BPM range or ONNX initialization fails.
+    /// Returns [`AnalyzerError`] if `config` has an invalid BPM range or beat ONNX initialization
+    /// fails.
     pub fn new(config: AnalysisConfig) -> Result<Self> {
         let _ = BpmRange::new(config.min_bpm, config.max_bpm)?;
         let tracker: Arc<dyn BeatTracker> = if let Some(onnx_cfg) = config.onnx_beat.clone() {
@@ -280,17 +428,63 @@ impl BatchAnalyzer {
         } else {
             Arc::new(DspBeatTracker)
         };
-        Ok(Self { config, tracker })
+
+        let vocal_detector: Arc<dyn VocalDetector> = if let Some(vocal_cfg) =
+            config.onnx_vocal.clone()
+        {
+            if vocal_cfg.model_path.exists() {
+                Arc::new(OnnxVocalBatcher::from_config(vocal_cfg)?)
+            } else {
+                tracing::info!(
+                    model = %vocal_cfg.model_path.display(),
+                    "ONNX vocal model weights absent; falling back to pure-Rust DspVocalFallback"
+                );
+                Arc::new(DspVocalFallback)
+            }
+        } else {
+            Arc::new(DspVocalFallback)
+        };
+
+        Ok(Self {
+            config,
+            tracker,
+            vocal_detector,
+            segmenter: Arc::new(FourOnTheFloorSegmenter),
+        })
     }
 
-    /// Constructs a [`BatchAnalyzer`] with an explicit shared [`BeatTracker`] (e.g. a pre-spawned
-    /// [`OnnxBeatBatcher`] or custom test tracker).
+    /// Constructs a [`BatchAnalyzer`] with an explicit shared [`BeatTracker`] and default
+    /// [`DspVocalFallback`] + [`FourOnTheFloorSegmenter`].
     ///
     /// # Errors
     /// Returns [`AnalyzerError`] if `config` has an invalid BPM range.
     pub fn with_tracker(config: AnalysisConfig, tracker: Arc<dyn BeatTracker>) -> Result<Self> {
+        Self::with_engines(
+            config,
+            tracker,
+            Arc::new(DspVocalFallback),
+            Arc::new(FourOnTheFloorSegmenter),
+        )
+    }
+
+    /// Constructs a [`BatchAnalyzer`] with explicit shared [`BeatTracker`], [`VocalDetector`],
+    /// and [`PhraseSegmenter`] engines (useful for persistent mock/custom neural batchers).
+    ///
+    /// # Errors
+    /// Returns [`AnalyzerError`] if `config` has an invalid BPM range.
+    pub fn with_engines(
+        config: AnalysisConfig,
+        tracker: Arc<dyn BeatTracker>,
+        vocal_detector: Arc<dyn VocalDetector>,
+        segmenter: Arc<dyn PhraseSegmenter>,
+    ) -> Result<Self> {
         let _ = BpmRange::new(config.min_bpm, config.max_bpm)?;
-        Ok(Self { config, tracker })
+        Ok(Self {
+            config,
+            tracker,
+            vocal_detector,
+            segmenter,
+        })
     }
 
     /// Returns the number of bounded DSP worker threads used by this pipeline.
@@ -302,6 +496,7 @@ impl BatchAnalyzer {
     /// Analyzes `jobs` across at most `P = effective_workers()` bounded worker threads (zero
     /// nested thread pools), preserving input order in the returned `Vec<Result<AnalysisBundle>>`
     /// and invoking `on_progress` after each track completes.
+    #[allow(clippy::too_many_lines)]
     pub fn analyze_batch<P>(
         &self,
         jobs: Vec<BatchJob>,
@@ -323,12 +518,13 @@ impl BatchAnalyzer {
         thread::scope(|scope| {
             let mut spawned = 0_usize;
 
-            // Spawn bounded P worker threads (each strictly single-threaded inside its DSP pass).
             for worker_idx in 0..workers {
                 let rx = job_rx.clone();
                 let tx = res_tx.clone();
                 let base_cfg = self.config.clone();
                 let tracker = Arc::clone(&self.tracker);
+                let vocal = Arc::clone(&self.vocal_detector);
+                let segmenter = Arc::clone(&self.segmenter);
                 let completed_ref = &completed;
                 let progress_ref = &on_progress;
 
@@ -341,7 +537,13 @@ impl BatchAnalyzer {
                         track_cfg.audio_path = Some(job.audio_path);
 
                         let outcome = (job.open_decoder)().and_then(|mut dec| {
-                            analyze_decoder_with_tracker(dec.as_mut(), &track_cfg, tracker.as_ref())
+                            analyze_decoder_with_engines(
+                                dec.as_mut(),
+                                &track_cfg,
+                                tracker.as_ref(),
+                                vocal.as_ref(),
+                                segmenter.as_ref(),
+                            )
                         });
                         let succeeded = outcome.is_ok();
                         let done_count = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
@@ -361,17 +563,18 @@ impl BatchAnalyzer {
             }
 
             if spawned == 0 {
-                // Fallback if OS denied all thread spawns: execute inline without blocking.
                 for (idx, job) in jobs.into_iter().enumerate() {
                     let track_id = job.track_id;
                     let mut track_cfg = self.config.clone();
                     track_cfg.track_id = Some(track_id);
                     track_cfg.audio_path = Some(job.audio_path);
                     let outcome = (job.open_decoder)().and_then(|mut dec| {
-                        analyze_decoder_with_tracker(
+                        analyze_decoder_with_engines(
                             dec.as_mut(),
                             &track_cfg,
                             self.tracker.as_ref(),
+                            self.vocal_detector.as_ref(),
+                            self.segmenter.as_ref(),
                         )
                     });
                     let succeeded = outcome.is_ok();
@@ -390,7 +593,6 @@ impl BatchAnalyzer {
                 return;
             }
 
-            // Drop extra clones so workers see channel closure once all jobs are queued.
             drop(job_rx);
             drop(res_tx);
 

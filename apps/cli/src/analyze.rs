@@ -9,7 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use indicatif::{ProgressBar, ProgressStyle};
 use opendj_analyzer::{
-    AnalysisConfig, AnalyzerError, BatchAnalyzer, BatchJob, OnnxBeatConfig, write_anlz_cache,
+    AnalysisConfig, AnalyzerError, BatchAnalyzer, BatchJob, LOCAL_ANLZ_VERSION, OnnxBeatConfig,
+    write_anlz_cache,
 };
 use opendj_core::{AnalysisBundle, BeatAnalysisMode, MusicalKey, TrackId, TrackMetadata};
 use opendj_db::{
@@ -21,9 +22,6 @@ use opendj_export::{artwork_cache_dir_for_anlz, cache_artwork_thumbnail};
 use serde::Serialize;
 
 use crate::CliError;
-
-/// Local ANLZ schema version recorded in `tracks.anlz_version`.
-const LOCAL_ANLZ_VERSION: u32 = 1;
 
 /// Arguments for running `opendj analyze`.
 #[derive(Debug, Clone)]
@@ -341,6 +339,7 @@ fn persist_analyzed_track(
     let true_peak_x100 = bundle.loudness.and_then(|l| f32_to_x100(l.true_peak_dbtp));
     let auto_gain_x100 = bundle.loudness.and_then(|l| f32_to_x100(l.auto_gain_db));
 
+    let phrases = (!bundle.phrases.is_empty()).then_some(bundle.phrases);
     writer.upsert_track(upsert)?;
     writer.update_analysis(TrackAnalysisUpdate {
         target: TrackSelector::FilePath(job.scanned.file_path.clone()),
@@ -358,6 +357,8 @@ fn persist_analyzed_track(
         anlz_version: Some(LOCAL_ANLZ_VERSION),
         analyzed_at: Some(now_secs),
         beat_grid: bundle.beat_grid,
+        mir_features: bundle.mir_features,
+        phrases,
     })?;
 
     Ok(())

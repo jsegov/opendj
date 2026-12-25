@@ -17,6 +17,20 @@ use wide::f64x2;
 /// Default target playback reference loudness in LUFS for DJ `AutoGain`.
 pub const DEFAULT_TARGET_LUFS: f32 = -14.0;
 
+/// Hop spacing in seconds for sliding 400 ms momentary and 3.0 s short-term loudness curves.
+pub const LOUDNESS_CURVE_HOP_SEC: f32 = 0.1;
+
+/// Retained time-series loudness curves captured during Pass-1 BS.1770-4 measurement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoudnessCurves {
+    /// Sliding 400 ms momentary loudness values in LUFS at `hop_sec` spacing.
+    pub blocks_400ms_lufs: Vec<f32>,
+    /// Sliding 3.0 s short-term loudness values in LUFS at `hop_sec` spacing.
+    pub blocks_3s_lufs: Vec<f32>,
+    /// Hop spacing in seconds between consecutive curve points (`0.1` s = 10 Hz).
+    pub hop_sec: f32,
+}
+
 /// Absolute gating threshold in LUFS per ITU-R BS.1770-4.
 const ABS_GATE_LUFS: f64 = -70.0;
 
@@ -355,6 +369,30 @@ impl LoudnessAnalyzer {
     #[must_use]
     pub const fn sample_rate_hz(&self) -> u32 {
         self.sample_rate_hz
+    }
+
+    /// Finalizes gating and returns both [`LoudnessInfo`] and the retained 400 ms / 3.0 s LUFS
+    /// curves for downstream Pass-1 MIR feature and breakdown extraction.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn finish_with_curves(&self) -> (LoudnessInfo, LoudnessCurves) {
+        let info = self.finish();
+        let blocks_400ms_lufs = self
+            .blocks_400ms
+            .iter()
+            .map(|&p| power_to_lufs(p).max(f64::from(SILENCE_LUFS)) as f32)
+            .collect();
+        let blocks_3s_lufs = self
+            .blocks_3s
+            .iter()
+            .map(|&p| power_to_lufs(p).max(f64::from(SILENCE_LUFS)) as f32)
+            .collect();
+        let curves = LoudnessCurves {
+            blocks_400ms_lufs,
+            blocks_3s_lufs,
+            hop_sec: LOUDNESS_CURVE_HOP_SEC,
+        };
+        (info, curves)
     }
 
     /// Finalizes gating, computes integrated LUFS, true peak (dBTP), LRA (LU), and DJ `AutoGain`.

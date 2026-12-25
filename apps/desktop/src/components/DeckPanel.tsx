@@ -1,4 +1,4 @@
-import { Lock, Pause, Play, RefreshCw, Repeat, X } from "lucide-react";
+import { Lock, Pause, Play, RefreshCw, Repeat, Sparkles, X } from "lucide-react";
 import type { CueRecordDto, DeckIdDto, QuantizeResolutionDto } from "../bindings";
 import type { DeckTelemetryFrame } from "../ipc/binary";
 import type { DeckUiState } from "../state/useStudioState";
@@ -7,8 +7,10 @@ import {
   type KeyNotationMode,
   type PitchRangePercent,
   QUANTIZE_OPTIONS,
+  computeEffectivePitchKey,
   cueColorToCss,
   formatBpm,
+  formatCents,
   formatMusicalKey,
   formatPitchPercent,
   formatTimecodeMs,
@@ -22,10 +24,13 @@ interface DeckPanelProps {
   readonly deckState: DeckUiState;
   readonly telemetry: DeckTelemetryFrame;
   readonly keyNotation: KeyNotationMode;
+  readonly canAuditionBlend?: boolean;
+  readonly onStartAuditionBlend?: () => void;
   readonly onFocus: () => void;
   readonly onPlayPause: () => void;
   readonly onCue: (pressed: boolean) => void;
   readonly onSync: () => void;
+  readonly onSyncPhase: () => void;
   readonly onToggleKeyLock: (enabled: boolean) => void;
   readonly onSetQuantize: (enabled: boolean, resolution: QuantizeResolutionDto) => void;
   readonly onSetPitchRate: (rate: number) => void;
@@ -40,6 +45,7 @@ interface DeckPanelProps {
 const PITCH_RANGES: readonly PitchRangePercent[] = [6, 10, 16, 100];
 const BEAT_JUMP_STEPS: readonly number[] = [-16, -4, -1, 1, 4, 16];
 const HOT_CUE_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+const BEAT_LED_DOTS = [1, 2, 3, 4] as const;
 
 export function DeckPanel({
   deckId,
@@ -47,10 +53,13 @@ export function DeckPanel({
   deckState,
   telemetry,
   keyNotation,
+  canAuditionBlend = false,
+  onStartAuditionBlend,
   onFocus,
   onPlayPause,
   onCue,
   onSync,
+  onSyncPhase,
   onToggleKeyLock,
   onSetQuantize,
   onSetPitchRate,
@@ -86,6 +95,24 @@ export function DeckPanel({
     track !== null ? formatMusicalKey(track.key_camelot, track.key_classic, keyNotation) : "--";
   const keyAccent = getKeyAccentColor(track?.key_camelot ?? null);
 
+  const effectivePitchKey =
+    track !== null
+      ? computeEffectivePitchKey(
+          track.key_camelot,
+          track.key_classic,
+          telemetry.playbackRate || 1.0,
+          telemetry.keyLock,
+        )
+      : null;
+
+  const shiftedKeyDisplay = effectivePitchKey?.shifted
+    ? formatMusicalKey(
+        effectivePitchKey.effectiveCamelot,
+        effectivePitchKey.effectiveClassic,
+        keyNotation,
+      )
+    : null;
+
   const maxDelta = deckState.pitchRange === 100 ? 0.5 : deckState.pitchRange / 100;
   const minRate = Math.max(0.5, 1 - maxDelta);
   const maxRate = Math.min(2.0, 1 + (deckState.pitchRange === 100 ? 1.0 : maxDelta));
@@ -109,8 +136,42 @@ export function DeckPanel({
             </span>
             {deckState.loading && <span className="status-pill">LOADING…</span>}
             {telemetry.loopActive && <span className="status-pill loop-pill">LOOP</span>}
+            {telemetry.syncLocked && <span className="status-pill sync-pill">LOCK</span>}
             <span className="key-badge" style={{ borderColor: keyAccent, color: keyAccent }}>
               {keyLabel}
+            </span>
+
+            {effectivePitchKey?.shifted && (
+              <span
+                className={`pitch-key-badge ${effectivePitchKey.inDeadZone ? "pitch-key-deadzone" : "pitch-key-clean"}`}
+                data-testid={`deck-${deckId.toLowerCase()}-pitch-key`}
+                title={
+                  effectivePitchKey.inDeadZone
+                    ? "Key Lock OFF falls in the quarter-tone dead zone (>25¢ detune)"
+                    : "Key Lock OFF effective pitch-shifted key"
+                }
+              >
+                {effectivePitchKey.inDeadZone
+                  ? `DEAD ZONE ${formatCents(effectivePitchKey.detuneCents)}`
+                  : `${keyLabel} → ${shiftedKeyDisplay ?? keyLabel} (${formatCents(effectivePitchKey.detuneCents)})`}
+              </span>
+            )}
+
+            {/* 4-dot beatInBar phase LED (dot 1 red) */}
+            <span
+              className="beat-phase-leds"
+              aria-label={`Deck ${deckId} Beat ${String(telemetry.beatInBar)} of 4`}
+              data-testid={`deck-${deckId.toLowerCase()}-beat-leds`}
+            >
+              {BEAT_LED_DOTS.map((beat) => {
+                const isLit = telemetry.beatInBar === beat;
+                return (
+                  <span
+                    key={beat}
+                    className={`beat-led ${beat === 1 ? "beat-led-downbeat" : ""} ${isLit ? "lit" : ""}`}
+                  />
+                );
+              })}
             </span>
           </div>
           <div className="deck-track-title" title={track?.title ?? "No Track Loaded"}>
@@ -173,9 +234,16 @@ export function DeckPanel({
 
             <button
               type="button"
-              className="transport-btn sync-btn"
+              className={`transport-btn sync-btn ${telemetry.syncLocked ? "is-synced" : ""}`}
               aria-label={`Deck ${deckId} Sync`}
-              onClick={onSync}
+              title="Click to sync BPM, Shift+Click to phase & downbeat lock"
+              onClick={(e) => {
+                if (e.shiftKey) {
+                  onSyncPhase();
+                } else {
+                  onSync();
+                }
+              }}
             >
               <RefreshCw size={13} />
               <span>SYNC</span>
@@ -222,6 +290,29 @@ export function DeckPanel({
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              className={`mini-toggle-btn ${telemetry.syncAlignDownbeat ? "active-cyan" : ""}`}
+              aria-label={`Deck ${deckId} Phase Sync`}
+              title="Lock BPM, beat phase, and Bar-1 downbeat to opposite deck"
+              onClick={onSyncPhase}
+            >
+              <span>PHASE</span>
+            </button>
+
+            {canAuditionBlend && onStartAuditionBlend !== undefined && deckId === "A" && (
+              <button
+                type="button"
+                className="mini-toggle-btn active-audition"
+                data-testid="deck-audition-blend-btn"
+                title="Stage an Audition Blend sandbox between Deck A and Deck B"
+                onClick={onStartAuditionBlend}
+              >
+                <Sparkles size={11} />
+                <span>Audition Blend</span>
+              </button>
+            )}
           </div>
 
           {/* Beat Jump */}

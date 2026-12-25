@@ -8,6 +8,7 @@ import type {
   SortSpecDto,
   TrackDetailDto,
   TrackDto,
+  TrackMirDetailDto,
 } from "../bindings";
 import {
   type ParsedWaveformFrame,
@@ -16,9 +17,11 @@ import {
 } from "../ipc/binary";
 import type { OpenDjClient } from "../ipc/client";
 import type { KeyNotationMode, PitchRangePercent, WaveformMode } from "../utils/music";
+import { type AuditionStateHandle, useAuditionState } from "./useAuditionState";
 
 export interface DeckUiState {
   readonly detail: TrackDetailDto | null;
+  readonly mir: TrackMirDetailDto | null;
   readonly waveform: ParsedWaveformFrame | null;
   readonly loading: boolean;
   readonly pitchRange: PitchRangePercent;
@@ -29,6 +32,7 @@ export interface DeckUiState {
   readonly eqLowKilled: boolean;
   readonly eqMidKilled: boolean;
   readonly eqHighKilled: boolean;
+  readonly filter: number;
   readonly fader: number;
 }
 
@@ -57,6 +61,7 @@ interface StudioState {
   readonly sortSpecs: readonly SortSpecDto[];
   readonly toggleSortColumn: (col: SortSpecDto["column"], multi: boolean) => void;
   readonly selectedTrackDetail: TrackDetailDto | null;
+  readonly selectedTrackMir: TrackMirDetailDto | null;
   readonly selectTrackById: (trackId: number) => Promise<void>;
   readonly statusMessage: string | null;
   readonly clearStatus: () => void;
@@ -68,6 +73,7 @@ interface StudioState {
   readonly setDeckPitchRange: (deck: DeckIdDto, range: PitchRangePercent) => void;
   readonly setDeckKeyLock: (deck: DeckIdDto, enabled: boolean) => Promise<void>;
   readonly syncDeck: (deck: DeckIdDto) => Promise<void>;
+  readonly syncDeckPhase: (deck: DeckIdDto) => Promise<void>;
   readonly beatJump: (deck: DeckIdDto, beats: number) => Promise<void>;
   readonly triggerHotCue: (deck: DeckIdDto, slot: number) => Promise<void>;
   readonly setHotCue: (deck: DeckIdDto, slot: number) => Promise<void>;
@@ -85,12 +91,14 @@ interface StudioState {
     valueDb: number,
   ) => Promise<void>;
   readonly toggleDeckEqKill: (deck: DeckIdDto, band: "low" | "mid" | "high") => Promise<void>;
+  readonly setDeckFilter: (deck: DeckIdDto, value: number) => Promise<void>;
   readonly setDeckFader: (deck: DeckIdDto, value: number) => Promise<void>;
   readonly setCrossfaderValue: (value: number) => Promise<void>;
   readonly setMasterGainValue: (valueDb: number) => Promise<void>;
   readonly upsertTrackCue: (trackId: number, input: CueInputDto) => Promise<void>;
   readonly deleteTrackCue: (trackId: number, cueId: number) => Promise<void>;
   readonly editTrackBeatGrid: (trackId: number, op: BeatGridEditOp) => Promise<void>;
+  readonly reanchorTrackBarOne: (trackId: number, timeMs: number, timeUs: number) => Promise<void>;
   readonly createPlaylistNode: (
     parentId: number | null,
     name: string,
@@ -100,11 +108,13 @@ interface StudioState {
   readonly addTrackToPlaylist: (playlistId: number, trackId: number) => Promise<void>;
   readonly removeTrackFromSelectedPlaylist: (trackId: number) => Promise<void>;
   readonly refreshLibrary: () => Promise<void>;
+  readonly audition: AuditionStateHandle;
 }
 
 function createInitialDeckUi(): DeckUiState {
   return {
     detail: null,
+    mir: null,
     waveform: null,
     loading: false,
     pitchRange: 10,
@@ -115,6 +125,7 @@ function createInitialDeckUi(): DeckUiState {
     eqLowKilled: false,
     eqMidKilled: false,
     eqHighKilled: false,
+    filter: 0,
     fader: 1.0,
   };
 }
@@ -138,6 +149,17 @@ function hasDeckUiChanged(a: TelemetryFrame["deckA"], b: TelemetryFrame["deckA"]
     a.trackLoaded !== b.trackLoaded ||
     a.keyLock !== b.keyLock ||
     a.quantizeEnabled !== b.quantizeEnabled ||
+    a.beatInBar !== b.beatInBar ||
+    a.syncLocked !== b.syncLocked ||
+    a.eqLowKill !== b.eqLowKill ||
+    a.eqMidKill !== b.eqMidKill ||
+    a.eqHighKill !== b.eqHighKill ||
+    a.automatedParamMask !== b.automatedParamMask ||
+    Math.abs(a.eqLowDb - b.eqLowDb) > 0.2 ||
+    Math.abs(a.eqMidDb - b.eqMidDb) > 0.2 ||
+    Math.abs(a.eqHighDb - b.eqHighDb) > 0.2 ||
+    Math.abs(a.filterPosition - b.filterPosition) > 0.01 ||
+    Math.abs(a.fader - b.fader) > 0.01 ||
     Math.abs(a.vuLeft - b.vuLeft) > 0.01 ||
     Math.abs(a.vuRight - b.vuRight) > 0.01
   );
@@ -147,6 +169,11 @@ function hasTelemetryUiChanged(prev: TelemetryFrame, next: TelemetryFrame): bool
   return (
     hasDeckUiChanged(prev.deckA, next.deckA) ||
     hasDeckUiChanged(prev.deckB, next.deckB) ||
+    prev.activeAutomationGroup !== next.activeAutomationGroup ||
+    prev.automationSequence !== next.automationSequence ||
+    prev.undoAvailable !== next.undoAvailable ||
+    prev.monitorDuckActive !== next.monitorDuckActive ||
+    Math.abs(prev.masterMonitorDuckDb - next.masterMonitorDuckDb) > 0.25 ||
     Math.abs(prev.crossfader - next.crossfader) > 0.005 ||
     Math.abs(prev.masterVuLeft - next.masterVuLeft) > 0.01 ||
     Math.abs(prev.masterVuRight - next.masterVuRight) > 0.01
@@ -162,6 +189,7 @@ export function useStudioState(client: OpenDjClient): StudioState {
   const decksRef = useRef(decks);
   decksRef.current = decks;
 
+  const mirCacheRef = useRef<Map<number, TrackMirDetailDto>>(new Map());
   const telemetryRef = useRef<TelemetryFrame>(createEmptyTelemetryFrame());
   const [telemetryUi, setTelemetryUi] = useState<TelemetryFrame>(() => telemetryRef.current);
 
@@ -180,6 +208,7 @@ export function useStudioState(client: OpenDjClient): StudioState {
   const [debouncedSearch, setDebouncedSearch] = useState<string>("");
   const [sortSpecs, setSortSpecs] = useState<readonly SortSpecDto[]>(DEFAULT_SORT);
   const [selectedTrackDetail, setSelectedTrackDetail] = useState<TrackDetailDto | null>(null);
+  const [selectedTrackMir, setSelectedTrackMir] = useState<TrackMirDetailDto | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const reportError = useCallback((context: string, err: unknown): void => {
@@ -187,9 +216,32 @@ export function useStudioState(client: OpenDjClient): StudioState {
     setStatusMessage(`${context}: ${detail}`);
   }, []);
 
+  const setNotice = useCallback((message: string): void => {
+    setStatusMessage(message);
+  }, []);
+
   const clearStatus = useCallback((): void => {
     setStatusMessage(null);
   }, []);
+
+  const fetchMirCached = useCallback(
+    async (trackId: number, forceRefresh = false): Promise<TrackMirDetailDto | null> => {
+      if (!forceRefresh) {
+        const cached = mirCacheRef.current.get(trackId);
+        if (cached !== undefined) {
+          return cached;
+        }
+      }
+      try {
+        const mir = await client.getTrackMir(trackId);
+        mirCacheRef.current.set(trackId, mir);
+        return mir;
+      } catch {
+        return null;
+      }
+    },
+    [client],
+  );
 
   // Debounce library search input (120 ms)
   useEffect(() => {
@@ -201,7 +253,7 @@ export function useStudioState(client: OpenDjClient): StudioState {
     };
   }, [searchQuery]);
 
-  // Subscribe to binary 152-byte telemetry channel and throttle DOM UI updates to ~16 Hz (0 Hz when idle)
+  // Subscribe to binary 280-byte ODJT V2 telemetry channel and throttle DOM UI updates to ~16 Hz
   useEffect(() => {
     let active = true;
     let unsubscribe: (() => void) | null = null;
@@ -319,13 +371,17 @@ export function useStudioState(client: OpenDjClient): StudioState {
   const selectTrackById = useCallback(
     async (trackId: number): Promise<void> => {
       try {
-        const detail = await client.getTrackDetail(trackId);
+        const [detail, mir] = await Promise.all([
+          client.getTrackDetail(trackId),
+          fetchMirCached(trackId),
+        ]);
         setSelectedTrackDetail(detail);
+        setSelectedTrackMir(mir);
       } catch (err: unknown) {
         reportError("Failed to load track detail", err);
       }
     },
-    [client, reportError],
+    [client, fetchMirCached, reportError],
   );
 
   const loadTrackToDeck = useCallback(
@@ -335,9 +391,10 @@ export function useStudioState(client: OpenDjClient): StudioState {
         [deck]: { ...prev[deck], loading: true },
       }));
       try {
-        const [, detail, waveformResult] = await Promise.all([
+        const [, detail, mir, waveformResult] = await Promise.all([
           client.loadDeck(deck, trackId),
           client.getTrackDetail(trackId),
+          fetchMirCached(trackId),
           client.getTrackWaveforms(trackId).then(
             (wf) => ({ ok: true as const, waveform: wf }),
             (err: unknown) => ({ ok: false as const, error: err }),
@@ -349,11 +406,13 @@ export function useStudioState(client: OpenDjClient): StudioState {
           [deck]: {
             ...prev[deck],
             detail,
+            mir,
             waveform,
             loading: false,
           },
         }));
         setSelectedTrackDetail(detail);
+        setSelectedTrackMir(mir);
         if (!waveformResult.ok) {
           reportError(`Deck ${deck} waveform load failed`, waveformResult.error);
         }
@@ -368,7 +427,7 @@ export function useStudioState(client: OpenDjClient): StudioState {
         reportError(`Load Deck ${deck} failed`, err);
       }
     },
-    [client, reportError],
+    [client, fetchMirCached, reportError],
   );
 
   // Auto-load initial demo tracks into Deck A and Deck B on startup when library has tracks
@@ -378,8 +437,10 @@ export function useStudioState(client: OpenDjClient): StudioState {
       return;
     }
     bootstrappedRef.current = true;
-    const first = tracks[0];
-    const second = tracks[1];
+    const first = tracks.find((t) => t.id === 1) ?? tracks[0];
+    const second =
+      tracks.find((t) => t.id === 2 && t.id !== first?.id) ??
+      tracks.find((t) => t.id !== first?.id);
     if (first !== undefined) {
       void loadTrackToDeck("A", first.id);
     }
@@ -400,15 +461,75 @@ export function useStudioState(client: OpenDjClient): StudioState {
     [client],
   );
 
+  const syncMixerStateFromFrame = useCallback((snap: TelemetryFrame): void => {
+    setCrossfader(snap.crossfader);
+    setMasterGainDb(snap.masterGainDb);
+    setDecks((prev) => ({
+      A: {
+        ...prev.A,
+        eqLow: snap.deckA.eqLowKill ? prev.A.eqLow : snap.deckA.eqLowDb,
+        eqMid: snap.deckA.eqMidKill ? prev.A.eqMid : snap.deckA.eqMidDb,
+        eqHigh: snap.deckA.eqHighKill ? prev.A.eqHigh : snap.deckA.eqHighDb,
+        eqLowKilled: snap.deckA.eqLowKill,
+        eqMidKilled: snap.deckA.eqMidKill,
+        eqHighKilled: snap.deckA.eqHighKill,
+        filter: snap.deckA.filterPosition,
+        fader: snap.deckA.fader,
+      },
+      B: {
+        ...prev.B,
+        eqLow: snap.deckB.eqLowKill ? prev.B.eqLow : snap.deckB.eqLowDb,
+        eqMid: snap.deckB.eqMidKill ? prev.B.eqMid : snap.deckB.eqMidDb,
+        eqHigh: snap.deckB.eqHighKill ? prev.B.eqHigh : snap.deckB.eqHighDb,
+        eqLowKilled: snap.deckB.eqLowKill,
+        eqMidKilled: snap.deckB.eqMidKill,
+        eqHighKilled: snap.deckB.eqHighKill,
+        filter: snap.deckB.filterPosition,
+        fader: snap.deckB.fader,
+      },
+    }));
+  }, []);
+
   const refreshTelemetryNow = useCallback(async (): Promise<void> => {
     try {
       const snap = await client.getTelemetrySnapshot();
       telemetryRef.current = snap;
       setTelemetryUi(snap);
+      syncMixerStateFromFrame(snap);
     } catch {
       // Next binary channel packet will refresh.
     }
-  }, [client]);
+  }, [client, syncMixerStateFromFrame]);
+
+  const onDecksSynchronized = useCallback(
+    async (trackAId: number | null, trackBId: number | null): Promise<void> => {
+      const syncOne = async (deck: DeckIdDto, tid: number | null): Promise<void> => {
+        if (tid === null || decksRef.current[deck].detail?.track.id === tid) {
+          return;
+        }
+        const [detail, mir, waveform] = await Promise.all([
+          client.getTrackDetail(tid),
+          fetchMirCached(tid),
+          client.getTrackWaveforms(tid).catch(() => null),
+        ]);
+        setDecks((prev) => ({
+          ...prev,
+          [deck]: { ...prev[deck], detail, mir, waveform, loading: false },
+        }));
+      };
+      await Promise.all([syncOne("A", trackAId), syncOne("B", trackBId)]);
+    },
+    [client, fetchMirCached],
+  );
+
+  const audition = useAuditionState({
+    client,
+    reportError,
+    setNotice,
+    refreshTelemetryNow,
+    syncTrackDetailEverywhere,
+    onDecksSynchronized,
+  });
 
   const togglePlayPause = useCallback(
     async (deck: DeckIdDto): Promise<void> => {
@@ -484,6 +605,18 @@ export function useStudioState(client: OpenDjClient): StudioState {
         await refreshTelemetryNow();
       } catch (err: unknown) {
         reportError(`Deck ${deck} sync failed`, err);
+      }
+    },
+    [client, refreshTelemetryNow, reportError],
+  );
+
+  const syncDeckPhase = useCallback(
+    async (deck: DeckIdDto): Promise<void> => {
+      try {
+        await client.deckSyncPhase(deck);
+        await refreshTelemetryNow();
+      } catch (err: unknown) {
+        reportError(`Deck ${deck} phase sync failed`, err);
       }
     },
     [client, refreshTelemetryNow, reportError],
@@ -609,6 +742,9 @@ export function useStudioState(client: OpenDjClient): StudioState {
         eqLow: band === "low" ? valueDb : current.eqLow,
         eqMid: band === "mid" ? valueDb : current.eqMid,
         eqHigh: band === "high" ? valueDb : current.eqHigh,
+        eqLowKilled: band === "low" ? valueDb <= -48 : current.eqLowKilled,
+        eqMidKilled: band === "mid" ? valueDb <= -48 : current.eqMidKilled,
+        eqHighKilled: band === "high" ? valueDb <= -48 : current.eqHighKilled,
       };
       setDecks((prev) => ({ ...prev, [deck]: next }));
       await pushEqToAudio(deck, next);
@@ -629,6 +765,21 @@ export function useStudioState(client: OpenDjClient): StudioState {
       await pushEqToAudio(deck, next);
     },
     [pushEqToAudio],
+  );
+
+  const setDeckFilter = useCallback(
+    async (deck: DeckIdDto, value: number): Promise<void> => {
+      setDecks((prev) => ({
+        ...prev,
+        [deck]: { ...prev[deck], filter: value },
+      }));
+      try {
+        await client.mixerSetFilter(deck, value);
+      } catch (err: unknown) {
+        reportError(`Deck ${deck} filter failed`, err);
+      }
+    },
+    [client, reportError],
   );
 
   const setDeckFader = useCallback(
@@ -705,6 +856,38 @@ export function useStudioState(client: OpenDjClient): StudioState {
       }
     },
     [client, fetchTracks, reportError, syncTrackDetailEverywhere],
+  );
+
+  const reanchorTrackBarOne = useCallback(
+    async (trackId: number, timeMs: number, timeUs: number): Promise<void> => {
+      try {
+        const res = await client.setTrackBarOne(trackId, timeMs, timeUs);
+        mirCacheRef.current.set(trackId, res.mir);
+        setSelectedTrackMir((prev) =>
+          prev?.track_id === trackId || selectedTrackDetail?.track.id === trackId ? res.mir : prev,
+        );
+        setSelectedTrackDetail((prev) =>
+          prev?.track.id === trackId ? { ...prev, beat_grid: res.beat_grid } : prev,
+        );
+        setDecks((prev) => ({
+          A:
+            prev.A.detail?.track.id === trackId
+              ? { ...prev.A, detail: { ...prev.A.detail, beat_grid: res.beat_grid }, mir: res.mir }
+              : prev.A,
+          B:
+            prev.B.detail?.track.id === trackId
+              ? { ...prev.B, detail: { ...prev.B.detail, beat_grid: res.beat_grid }, mir: res.mir }
+              : prev.B,
+        }));
+        setNotice(
+          `Bar 1 anchored (${String(res.mir.phrases.length)} phrases · ${String(res.synced_decks)} deck synced)`,
+        );
+        await refreshTelemetryNow();
+      } catch (err: unknown) {
+        reportError("Set Bar 1 failed", err);
+      }
+    },
+    [client, refreshTelemetryNow, reportError, selectedTrackDetail?.track.id, setNotice],
   );
 
   const createPlaylistNode = useCallback(
@@ -814,6 +997,7 @@ export function useStudioState(client: OpenDjClient): StudioState {
     sortSpecs,
     toggleSortColumn,
     selectedTrackDetail,
+    selectedTrackMir,
     selectTrackById,
     statusMessage,
     clearStatus,
@@ -825,6 +1009,7 @@ export function useStudioState(client: OpenDjClient): StudioState {
     setDeckPitchRange,
     setDeckKeyLock,
     syncDeck,
+    syncDeckPhase,
     beatJump,
     triggerHotCue,
     setHotCue,
@@ -834,16 +1019,19 @@ export function useStudioState(client: OpenDjClient): StudioState {
     setQuantize,
     setDeckEq,
     toggleDeckEqKill,
+    setDeckFilter,
     setDeckFader,
     setCrossfaderValue,
     setMasterGainValue,
     upsertTrackCue,
     deleteTrackCue,
     editTrackBeatGrid,
+    reanchorTrackBarOne,
     createPlaylistNode,
     deletePlaylistNode,
     addTrackToPlaylist,
     removeTrackFromSelectedPlaylist,
     refreshLibrary,
+    audition,
   };
 }

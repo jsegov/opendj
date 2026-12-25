@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use opendj_analyzer::{AnalysisConfig, AnalyzerError, BatchAnalyzer, BatchJob, write_anlz_cache};
+use opendj_analyzer::{
+    AnalysisConfig, AnalyzerError, BatchAnalyzer, BatchJob, LOCAL_ANLZ_VERSION, write_anlz_cache,
+};
 use opendj_core::{AnalysisBundle, BeatAnalysisMode, MusicalKey, TrackId, TrackMetadata};
 use opendj_db::{
     ArtworkInput, DbWriterHandle, FileStatEntry, FolderScanResult, LibraryDb, ScannedFile,
@@ -25,8 +27,6 @@ use crate::dto::{
 };
 use crate::error::{BackendError, Result};
 use crate::state::{AppState, validate_existing_path};
-
-const LOCAL_ANLZ_VERSION: u32 = 1;
 
 // ============================================================================
 // Pure-Rust Service Methods (directly testable without a Tauri Webview)
@@ -865,6 +865,7 @@ fn persist_analyzed_track(
     let true_peak_x100 = bundle.loudness.and_then(|l| f32_to_x100(l.true_peak_dbtp));
     let auto_gain_x100 = bundle.loudness.and_then(|l| f32_to_x100(l.auto_gain_db));
 
+    let phrases = (!bundle.phrases.is_empty()).then_some(bundle.phrases);
     writer.upsert_track(upsert)?;
     writer.update_analysis(TrackAnalysisUpdate {
         target: TrackSelector::FilePath(job.scanned.file_path.clone()),
@@ -882,6 +883,8 @@ fn persist_analyzed_track(
         anlz_version: Some(LOCAL_ANLZ_VERSION),
         analyzed_at: Some(now_secs),
         beat_grid: bundle.beat_grid,
+        mir_features: bundle.mir_features,
+        phrases,
     })?;
 
     Ok(())

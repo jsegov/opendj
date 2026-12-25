@@ -1,0 +1,21 @@
+[package]
+name = "opendj-planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic genre-extensible DJ transition compatibility, recipe compilation, linting, cue baking, and set-arc planning engine for open-dj."
+
+[dependencies]
+opendj-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
