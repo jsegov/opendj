@@ -19,6 +19,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
@@ -36,8 +37,13 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
 
-      - name: Install CLI dev tools & audio-only FFmpeg libraries
-        run: brew install ffmpeg pkg-config just taplo cargo-nextest cargo-deny
+      - name: Install prebuilt Rust/TOML CLI tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just,taplo,nextest,cargo-deny
+
+      - name: Install FFmpeg & pkg-config
+        run: brew install ffmpeg pkg-config
 
       - name: Install desktop frontend dependencies
         run: pnpm --dir apps/desktop install --frozen-lockfile
@@ -82,6 +88,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
