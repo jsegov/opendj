@@ -3196,11 +3196,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -3210,12 +3212,16 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "crossbeam-channel",
+ "hex",
  "opendj-core",
  "opendj-decode",
  "opendj-formats",
  "ort",
  "rayon",
  "rustfft",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -3281,6 +3287,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "wide",
 ]
 
 [[package]]
@@ -3362,8 +3369,10 @@ dependencies = [
 name = "opendj-planner"
 version = "0.1.0"
 dependencies = [
+ "json-patch",
  "opendj-core",
  "proptest",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

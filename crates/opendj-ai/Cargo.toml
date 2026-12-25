@@ -13,7 +13,12 @@ otel = [
   "dep:opentelemetry_sdk",
   "dep:opentelemetry-otlp",
   "dep:tracing-opentelemetry",
+  "dep:tracing-subscriber",
 ]
+
+[[bin]]
+name = "opendj_eval"
+path = "src/bin/opendj_eval.rs"
 
 [dependencies]
 futures.workspace = true
@@ -38,10 +43,14 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
