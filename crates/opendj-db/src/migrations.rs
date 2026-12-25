@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{CURRENT_SCHEMA_VERSION, V1_INITIAL_SCHEMA};
+use crate::schema::{CURRENT_SCHEMA_VERSION, V1_INITIAL_SCHEMA, V2_MIR_AND_SET_PLANS_SCHEMA};
 use crate::types::now_unix_secs;
 use crate::{DbError, Result};
 
@@ -32,11 +32,18 @@ pub struct AppliedMigration {
 }
 
 /// Ordered registry of all schema migrations.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: CURRENT_SCHEMA_VERSION,
-    name: "initial_schema",
-    sql: V1_INITIAL_SCHEMA,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: V1_INITIAL_SCHEMA,
+    },
+    Migration {
+        version: 2,
+        name: "mir_phrases_embeddings_set_plans",
+        sql: V2_MIR_AND_SET_PLANS_SCHEMA,
+    },
+];
 
 const CREATE_MIGRATIONS_TABLE_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -87,6 +94,11 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32> {
             ],
         )?;
         tx.commit()?;
+        tracing::info!(
+            version = migration.version,
+            name = migration.name,
+            "completed SQLite schema migration"
+        );
         newly_applied = newly_applied.saturating_add(1);
     }
 

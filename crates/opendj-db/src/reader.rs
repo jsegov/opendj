@@ -14,10 +14,21 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_fro
 
 use crate::schema::{PragmaStatus, configure_connection, read_pragma_status};
 use crate::types::{
-    ArtworkRecord, CueRecord, FileStatEntry, PlaylistRecord, PlaylistTrackEntry, PlaylistTreeNode,
-    SortSpec, TrackDetail, TrackPage, TrackQuery, TrackRecord, TrackSortColumn, format_from_db_str,
+    ArtworkRecord, BackfillTrackRef, CueRecord, EmbeddingBackfillRef, FileStatEntry,
+    PlannerCandidateFilter, PlannerTrackSummary, PlaylistRecord, PlaylistTrackEntry,
+    PlaylistTreeNode, SetPlanMessageRecord, SetPlanRecord, SetPlanRevisionRecord,
+    SetPlanWithRevision, SortSpec, TrackDetail, TrackEmbeddingRecord, TrackMirBundle, TrackPage,
+    TrackQuery, TrackRecord, TrackSortColumn, format_from_db_str,
 };
 use crate::{DbError, Result};
+
+pub use crate::mir_reader::{
+    get_set_plan, get_set_plan_revision, get_set_plan_track_refs, get_track_embeddings,
+    get_track_mir, get_track_mir_and_phrases, get_track_phrases, list_set_plan_messages,
+    list_set_plan_revisions, list_set_plans, list_tracks_needing_embeddings,
+    list_tracks_needing_mir_backfill, load_planner_candidates, resolve_track_ids_by_uuid,
+    resolve_track_uuids_by_id, search_tracks_mir_fts,
+};
 
 /// Storage target for opening `SQLite` connections (file-backed or named shared-cache in-memory).
 #[derive(Debug, Clone)]
@@ -160,9 +171,137 @@ impl DbReader {
     pub fn get_track_detail(&self, track_id: i64) -> Result<Option<TrackDetail>> {
         get_track_detail(&self.conn, track_id)
     }
+
+    /// Fetches a track's MIR descriptors (`track_mir_features`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_mir(&self, track_id: i64) -> Result<Option<opendj_core::TrackMirFeatures>> {
+        get_track_mir(&self.conn, track_id)
+    }
+
+    /// Fetches a track's ordered musical phrases (`track_phrases`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_phrases(&self, track_id: i64) -> Result<Vec<opendj_core::TrackPhrase>> {
+        get_track_phrases(&self.conn, track_id)
+    }
+
+    /// Fetches combined MIR features and phrases for `track_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_mir_and_phrases(&self, track_id: i64) -> Result<Option<TrackMirBundle>> {
+        get_track_mir_and_phrases(&self.conn, track_id)
+    }
+
+    /// Fetches all stored embeddings for `(track_id, model_id)`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_track_embeddings(
+        &self,
+        track_id: i64,
+        model_id: &str,
+    ) -> Result<Vec<TrackEmbeddingRecord>> {
+        get_track_embeddings(&self.conn, track_id, model_id)
+    }
+
+    /// Resolves portable UUIDs to local `tracks.id` row IDs.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn resolve_track_ids_by_uuid(&self, uuids: &[TrackId]) -> Result<HashMap<TrackId, i64>> {
+        resolve_track_ids_by_uuid(&self.conn, uuids)
+    }
+
+    /// Resolves local `tracks.id` row IDs to portable UUIDs.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn resolve_track_uuids_by_id(&self, track_ids: &[i64]) -> Result<HashMap<i64, TrackId>> {
+        resolve_track_uuids_by_id(&self.conn, track_ids)
+    }
+
+    /// Loads joined `tracks + track_mir_features` planner candidates (omitting `beat_features_blob`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn load_planner_candidates(
+        &self,
+        filter: &PlannerCandidateFilter,
+    ) -> Result<Vec<PlannerTrackSummary>> {
+        load_planner_candidates(&self.conn, filter)
+    }
+
+    /// Searches across both `tracks_fts` and `track_mir_fts` ranked by `bm25`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn search_tracks_mir_fts(&self, query: &str, offset: u64, limit: u64) -> Result<TrackPage> {
+        search_tracks_mir_fts(&self.conn, query, offset, limit)
+    }
+
+    /// Lists analyzed tracks needing MIR backfill below `target_mir_version`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_tracks_needing_mir_backfill(
+        &self,
+        target_mir_version: u16,
+        limit: usize,
+    ) -> Result<Vec<BackfillTrackRef>> {
+        list_tracks_needing_mir_backfill(&self.conn, target_mir_version, limit)
+    }
+
+    /// Lists analyzed tracks lacking `'track'` scope embeddings for `model_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_tracks_needing_embeddings(
+        &self,
+        model_id: &str,
+        priority_playlist_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<EmbeddingBackfillRef>> {
+        list_tracks_needing_embeddings(&self.conn, model_id, priority_playlist_id, limit)
+    }
+
+    /// Lists persisted set plans ordered by most recently updated first.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_set_plans(&self) -> Result<Vec<SetPlanRecord>> {
+        list_set_plans(&self.conn)
+    }
+
+    /// Fetches a set plan and its active revision snapshot.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_set_plan(&self, plan_id: &str) -> Result<Option<SetPlanWithRevision>> {
+        get_set_plan(&self.conn, plan_id)
+    }
+
+    /// Lists all revisions for `plan_id` in descending revision order.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_set_plan_revisions(&self, plan_id: &str) -> Result<Vec<SetPlanRevisionRecord>> {
+        list_set_plan_revisions(&self.conn, plan_id)
+    }
+
+    /// Lists persisted chat/tool messages for `plan_id` in chronological order.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_set_plan_messages(&self, plan_id: &str) -> Result<Vec<SetPlanMessageRecord>> {
+        list_set_plan_messages(&self.conn, plan_id)
+    }
 }
 
-const TRACK_SELECT_COLS: &str = "\
+pub(crate) const TRACK_SELECT_COLS: &str = "\
     t.id, t.uuid, t.numeric_id, t.file_path, t.file_size, t.mtime_ns, t.audio_hash, t.format, \
     t.title, t.artist, t.album, t.album_artist, t.remixer, t.composer, t.genre, t.label, \
     t.comment, t.isrc, t.year, t.track_number, t.disc_number, t.duration_ms, t.sample_rate_hz, \
@@ -171,7 +310,7 @@ const TRACK_SELECT_COLS: &str = "\
     t.disable_quantize, t.hot_cue_auto_load, t.anlz_dir, t.anlz_version, t.analyzed_at, \
     t.created_at, t.updated_at";
 
-struct RawTrackRow {
+pub(crate) struct RawTrackRow {
     id: i64,
     uuid: String,
     numeric_id: Option<i64>,
@@ -216,7 +355,7 @@ struct RawTrackRow {
     updated_at: i64,
 }
 
-fn extract_raw_track_row(row: &Row<'_>) -> rusqlite::Result<RawTrackRow> {
+pub(crate) fn extract_raw_track_row(row: &Row<'_>) -> rusqlite::Result<RawTrackRow> {
     Ok(RawTrackRow {
         id: row.get(0)?,
         uuid: row.get(1)?,
@@ -263,7 +402,7 @@ fn extract_raw_track_row(row: &Row<'_>) -> rusqlite::Result<RawTrackRow> {
     })
 }
 
-fn convert_raw_track_row(raw: RawTrackRow) -> Result<TrackRecord> {
+pub(crate) fn convert_raw_track_row(raw: RawTrackRow) -> Result<TrackRecord> {
     let track_uuid = TrackId::from_str(&raw.uuid).map_err(|err| {
         DbError::DataCorruption(format!("invalid track UUID '{}': {err}", raw.uuid))
     })?;
@@ -1279,11 +1418,11 @@ fn load_playlist_track_counts(conn: &Connection) -> Result<HashMap<i64, u64>> {
     Ok(counts)
 }
 
-fn corrupt_int(column: &str, value: i64) -> DbError {
+pub(crate) fn corrupt_int(column: &str, value: i64) -> DbError {
     DbError::DataCorruption(format!("integer out of range for {column}: {value}"))
 }
 
-fn opt_i64_to_u16(column: &str, value: Option<i64>) -> Result<Option<u16>> {
+pub(crate) fn opt_i64_to_u16(column: &str, value: Option<i64>) -> Result<Option<u16>> {
     value
         .map(|v| u16::try_from(v).map_err(|_| corrupt_int(column, v)))
         .transpose()
@@ -1295,7 +1434,7 @@ fn opt_i64_to_u32(column: &str, value: Option<i64>) -> Result<Option<u32>> {
         .transpose()
 }
 
-fn opt_i64_to_i32(column: &str, value: Option<i64>) -> Result<Option<i32>> {
+pub(crate) fn opt_i64_to_i32(column: &str, value: Option<i64>) -> Result<Option<i32>> {
     value
         .map(|v| i32::try_from(v).map_err(|_| corrupt_int(column, v)))
         .transpose()

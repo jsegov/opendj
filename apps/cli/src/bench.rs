@@ -172,6 +172,7 @@ pub fn run_bench(args: BenchArgs) -> Result<BenchReport, CliError> {
             upsert = upsert.with_loudness(loudness);
         }
 
+        let phrases = (!bundle.phrases.is_empty()).then_some(bundle.phrases);
         writer.upsert_track(upsert)?;
         writer.update_analysis(TrackAnalysisUpdate {
             target: TrackSelector::FilePath(file_path),
@@ -186,9 +187,11 @@ pub fn run_bench(args: BenchArgs) -> Result<BenchReport, CliError> {
             true_peak_x100: bundle.loudness.and_then(|l| f32_to_x100(l.true_peak_dbtp)),
             auto_gain_x100: bundle.loudness.and_then(|l| f32_to_x100(l.auto_gain_db)),
             anlz_dir: Some(paths.dir.to_string_lossy().into_owned()),
-            anlz_version: Some(1),
+            anlz_version: Some(opendj_analyzer::LOCAL_ANLZ_VERSION),
             analyzed_at: None,
             beat_grid: bundle.beat_grid,
+            mir_features: bundle.mir_features,
+            phrases,
         })?;
     }
     db.flush()?;

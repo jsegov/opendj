@@ -8,13 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use opendj_core::{BeatGrid, Cue, CueSlot, PlaylistNode, TrackId};
+use opendj_core::{
+    BeatGrid, Cue, CueSlot, MirPhraseSummaryPatch, PlaylistNode, TrackId, TrackMirFeatures,
+    TrackPhrase,
+};
 use opendj_formats::xml::RekordboxXml;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::mir_writer::{
+    append_set_plan_message_tx, apply_bar_one_reanchor_tx, commit_set_plan_revision_tx,
+    create_set_plan_tx, replace_track_phrases_tx, revert_set_plan_revision_tx,
+    upsert_track_embeddings_tx, upsert_track_mir_tx,
+};
 use crate::types::{
-    ArtworkInput, ImportSummary, TrackAnalysisUpdate, TrackSelector, TrackUpsert, WriterConfig,
-    WriterMetrics, format_to_db_str, now_unix_secs,
+    AppendSetPlanMessageInput, ArtworkInput, CommitSetRevisionInput, CreateSetPlanInput,
+    ImportSummary, SetPlanMessageRecord, SetPlanRecord, SetPlanRevisionRecord, TrackAnalysisUpdate,
+    TrackEmbeddingInput, TrackSelector, TrackUpsert, WriterConfig, WriterMetrics, format_to_db_str,
+    now_unix_secs,
 };
 use crate::{DbError, Result};
 
@@ -153,6 +163,11 @@ RETURNING id
 enum BatchOp {
     UpsertTrack(Box<TrackUpsert>),
     UpdateAnalysis(Box<TrackAnalysisUpdate>),
+    UpsertTrackEmbeddings {
+        track_id: i64,
+        model_id: String,
+        entries: Vec<TrackEmbeddingInput>,
+    },
 }
 
 enum WriteCommand {
@@ -247,6 +262,50 @@ enum WriteCommand {
     ImportRekordboxDoc {
         doc: Box<RekordboxXml>,
         reply: SyncSender<Result<ImportSummary>>,
+    },
+    UpsertTrackMir {
+        track_id: i64,
+        mir: Box<TrackMirFeatures>,
+        phrases: Vec<TrackPhrase>,
+        reply: SyncSender<Result<()>>,
+    },
+    ApplyBarOneReanchor {
+        track_id: i64,
+        grid: Box<BeatGrid>,
+        phrases: Vec<TrackPhrase>,
+        patch: Box<MirPhraseSummaryPatch>,
+        reply: SyncSender<Result<()>>,
+    },
+    UpsertTrackEmbeddingsSync {
+        track_id: i64,
+        model_id: String,
+        entries: Vec<TrackEmbeddingInput>,
+        reply: SyncSender<Result<()>>,
+    },
+    CreateSetPlan {
+        input: Box<CreateSetPlanInput>,
+        reply: SyncSender<Result<SetPlanRecord>>,
+    },
+    CommitSetPlanRevision {
+        input: Box<CommitSetRevisionInput>,
+        reply: SyncSender<Result<SetPlanRevisionRecord>>,
+    },
+    RevertSetPlanRevision {
+        plan_id: String,
+        target_revision: u32,
+        reply: SyncSender<Result<SetPlanRecord>>,
+    },
+    DeleteSetPlan {
+        plan_id: String,
+        reply: SyncSender<Result<bool>>,
+    },
+    AppendSetPlanMessage {
+        input: Box<AppendSetPlanMessageInput>,
+        reply: SyncSender<Result<SetPlanMessageRecord>>,
+    },
+    DeleteSetPlanMessages {
+        plan_id: String,
+        reply: SyncSender<Result<usize>>,
     },
 }
 
@@ -652,6 +711,187 @@ impl DbWriterHandle {
         })
     }
 
+    /// Atomically upserts `track_mir_features` and replaces `track_phrases` for `track_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if domain validation or persistence fails.
+    pub fn upsert_track_mir(
+        &self,
+        track_id: i64,
+        mir: TrackMirFeatures,
+        phrases: Vec<TrackPhrase>,
+    ) -> Result<()> {
+        mir.validate()?;
+        for phrase in &phrases {
+            phrase.validate()?;
+        }
+        self.call_sync(|reply| WriteCommand::UpsertTrackMir {
+            track_id,
+            mir: Box::new(mir),
+            phrases,
+            reply,
+        })
+    }
+
+    /// Atomically applies a 1-click **"Set Bar 1"** re-anchor in a single `Immediate` transaction,
+    /// updating `beat_grids` + `beat_entries` (`beat_num`, `beat_num_offset`, `pqtz_checksum`),
+    /// replacing `track_phrases`, and patching `track_mir_features` (`bar_one_verified` + summary).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation fails, `track_id` does not exist, or the transaction fails.
+    pub fn apply_bar_one_reanchor(
+        &self,
+        track_id: i64,
+        grid: BeatGrid,
+        phrases: Vec<TrackPhrase>,
+        patch: MirPhraseSummaryPatch,
+    ) -> Result<()> {
+        grid.validate()?;
+        patch.validate()?;
+        for phrase in &phrases {
+            phrase.validate()?;
+        }
+        self.call_sync(|reply| WriteCommand::ApplyBarOneReanchor {
+            track_id,
+            grid: Box::new(grid),
+            phrases,
+            patch: Box::new(patch),
+            reply,
+        })
+    }
+
+    /// Synchronously upserts one or more scope embeddings for `(track_id, model_id)`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation or persistence fails.
+    pub fn upsert_track_embeddings(
+        &self,
+        track_id: i64,
+        model_id: impl Into<String>,
+        entries: Vec<TrackEmbeddingInput>,
+    ) -> Result<()> {
+        let model_id = model_id.into();
+        if model_id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "embedding model_id must not be empty".to_owned(),
+            ));
+        }
+        for entry in &entries {
+            entry.validate()?;
+        }
+        self.call_sync(|reply| WriteCommand::UpsertTrackEmbeddingsSync {
+            track_id,
+            model_id,
+            entries,
+            reply,
+        })
+    }
+
+    /// Enqueues track embedding upserts for coalesced WAL batch commit (Stage-2 throughput path).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation fails or the writer thread is unavailable.
+    pub fn enqueue_track_embeddings(
+        &self,
+        track_id: i64,
+        model_id: impl Into<String>,
+        entries: Vec<TrackEmbeddingInput>,
+    ) -> Result<()> {
+        let model_id = model_id.into();
+        if model_id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "embedding model_id must not be empty".to_owned(),
+            ));
+        }
+        for entry in &entries {
+            entry.validate()?;
+        }
+        self.send_cmd(WriteCommand::Batch(BatchOp::UpsertTrackEmbeddings {
+            track_id,
+            model_id,
+            entries,
+        }))
+    }
+
+    /// Creates a new `set_plans` header row (`active_revision = 0`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation fails or insertion fails.
+    pub fn create_set_plan(&self, input: CreateSetPlanInput) -> Result<SetPlanRecord> {
+        input.validate()?;
+        self.call_sync(|reply| WriteCommand::CreateSetPlan {
+            input: Box::new(input),
+            reply,
+        })
+    }
+
+    /// Commits a new monotonic revision to `set_plan_revisions`, advances
+    /// `set_plans.active_revision`, and refreshes `set_plan_track_refs` from resolved track UUIDs.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation fails, the plan does not exist, or persistence fails.
+    pub fn commit_set_plan_revision(
+        &self,
+        input: CommitSetRevisionInput,
+    ) -> Result<SetPlanRevisionRecord> {
+        input.validate()?;
+        self.call_sync(|reply| WriteCommand::CommitSetPlanRevision {
+            input: Box::new(input),
+            reply,
+        })
+    }
+
+    /// Reverts `set_plans.active_revision` to an existing `target_revision`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::NotFound`] if the plan or revision does not exist.
+    pub fn revert_set_plan_revision(
+        &self,
+        plan_id: impl Into<String>,
+        target_revision: u32,
+    ) -> Result<SetPlanRecord> {
+        let plan_id = plan_id.into();
+        self.call_sync(|reply| WriteCommand::RevertSetPlanRevision {
+            plan_id,
+            target_revision,
+            reply,
+        })
+    }
+
+    /// Deletes a set plan (cascading all revisions, track refs, and chat messages).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database error.
+    pub fn delete_set_plan(&self, plan_id: impl Into<String>) -> Result<bool> {
+        let plan_id = plan_id.into();
+        self.call_sync(|reply| WriteCommand::DeleteSetPlan { plan_id, reply })
+    }
+
+    /// Appends a user/assistant/tool message (with optional Gemini `thoughtSignature` metadata)
+    /// into `set_plan_messages`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn append_set_plan_message(
+        &self,
+        input: AppendSetPlanMessageInput,
+    ) -> Result<SetPlanMessageRecord> {
+        input.validate()?;
+        self.call_sync(|reply| WriteCommand::AppendSetPlanMessage {
+            input: Box::new(input),
+            reply,
+        })
+    }
+
+    /// Deletes all chat/tool messages for `plan_id`, returning the count deleted.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database error.
+    pub fn delete_set_plan_messages(&self, plan_id: impl Into<String>) -> Result<usize> {
+        let plan_id = plan_id.into();
+        self.call_sync(|reply| WriteCommand::DeleteSetPlanMessages { plan_id, reply })
+    }
+
     fn clone_sender(&self) -> Result<SyncSender<WriteCommand>> {
         let guard =
             self.guard.tx.lock().map_err(|_| {
@@ -777,6 +1017,13 @@ fn commit_batch(conn: &mut Connection, ops: &mut Vec<BatchOp>) -> Result<()> {
                 BatchOp::UpdateAnalysis(update) => {
                     apply_analysis_update_tx(&tx, &update, now)?;
                 }
+                BatchOp::UpsertTrackEmbeddings {
+                    track_id,
+                    model_id,
+                    entries,
+                } => {
+                    upsert_track_embeddings_tx(&tx, track_id, &model_id, &entries, now)?;
+                }
             }
         }
     }
@@ -876,7 +1123,106 @@ fn execute_sync_cmd(
             });
             let _ = reply.send(res);
         }
+        cmd @ (WriteCommand::UpsertTrackMir { .. }
+        | WriteCommand::ApplyBarOneReanchor { .. }
+        | WriteCommand::UpsertTrackEmbeddingsSync { .. }
+        | WriteCommand::CreateSetPlan { .. }
+        | WriteCommand::CommitSetPlanRevision { .. }
+        | WriteCommand::RevertSetPlanRevision { .. }
+        | WriteCommand::DeleteSetPlan { .. }
+        | WriteCommand::AppendSetPlanMessage { .. }
+        | WriteCommand::DeleteSetPlanMessages { .. }) => {
+            execute_mir_and_set_plan_cmd(conn, cmd, metrics);
+        }
         playlist_cmd => execute_playlist_sync_cmd(conn, playlist_cmd, metrics),
+    }
+}
+
+fn execute_mir_and_set_plan_cmd(
+    conn: &mut Connection,
+    cmd: WriteCommand,
+    metrics: &WriterMetricsInner,
+) {
+    match cmd {
+        WriteCommand::UpsertTrackMir {
+            track_id,
+            mir,
+            phrases,
+            reply,
+        } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                upsert_track_mir_tx(tx, track_id, &mir, now)?;
+                replace_track_phrases_tx(tx, track_id, &phrases)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::ApplyBarOneReanchor {
+            track_id,
+            grid,
+            phrases,
+            patch,
+            reply,
+        } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                apply_bar_one_reanchor_tx(tx, track_id, &grid, &phrases, &patch, now)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::UpsertTrackEmbeddingsSync {
+            track_id,
+            model_id,
+            entries,
+            reply,
+        } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                upsert_track_embeddings_tx(tx, track_id, &model_id, &entries, now)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::CreateSetPlan { input, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| create_set_plan_tx(tx, &input, now));
+            let _ = reply.send(res);
+        }
+        WriteCommand::CommitSetPlanRevision { input, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                commit_set_plan_revision_tx(tx, &input, now)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::RevertSetPlanRevision {
+            plan_id,
+            target_revision,
+            reply,
+        } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                revert_set_plan_revision_tx(tx, &plan_id, target_revision, now)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::DeleteSetPlan { plan_id, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| {
+                let rows = tx.execute("DELETE FROM set_plans WHERE id = ?1", params![plan_id])?;
+                Ok(rows > 0)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::AppendSetPlanMessage { input, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                append_set_plan_message_tx(tx, &input, now)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::DeleteSetPlanMessages { plan_id, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| {
+                let rows = tx.execute(
+                    "DELETE FROM set_plan_messages WHERE plan_id = ?1",
+                    params![plan_id],
+                )?;
+                Ok(rows)
+            });
+            let _ = reply.send(res);
+        }
+        _ => {}
     }
 }
 
@@ -1165,6 +1511,12 @@ fn apply_analysis_update_tx(
     if let Some(grid) = &update.beat_grid {
         write_beat_grid_tx(tx, track_id, Some(grid), now)?;
     }
+    if let Some(mir) = &update.mir_features {
+        upsert_track_mir_tx(tx, track_id, mir, now)?;
+    }
+    if let Some(phrases) = &update.phrases {
+        replace_track_phrases_tx(tx, track_id, phrases)?;
+    }
     Ok(())
 }
 
@@ -1243,7 +1595,7 @@ fn externalize_artwork_tx(
     Ok(rows > 0)
 }
 
-fn write_beat_grid_tx(
+pub(crate) fn write_beat_grid_tx(
     tx: &Transaction<'_>,
     track_id: i64,
     grid: Option<&BeatGrid>,

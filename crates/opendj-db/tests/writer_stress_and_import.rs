@@ -256,6 +256,8 @@ fn batched_analysis_updates_apply_beatgrids_and_surface_deferred_errors() -> Tes
             anlz_version: Some(2),
             analyzed_at: Some(1_750_000_000),
             beat_grid: Some(grid),
+            mir_features: None,
+            phrases: None,
         })?;
     }
     writer.flush()?;
@@ -295,6 +297,8 @@ fn batched_analysis_updates_apply_beatgrids_and_surface_deferred_errors() -> Tes
         anlz_version: None,
         analyzed_at: None,
         beat_grid: None,
+        mir_features: None,
+        phrases: None,
     })?;
     let err = writer
         .flush()

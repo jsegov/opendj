@@ -75,6 +75,40 @@ pub struct KeyEstimate {
     pub chroma: [f32; 12],
 }
 
+/// Per-frame chromagram and tonal-strength summary emitted inline by
+/// [`KeyDetector::accumulate_magnitudes_with_stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameTonalStats {
+    /// L1-normalized 12-bin pitch-class distribution for this frame (zeros when silent).
+    pub chroma: [f32; 12],
+    /// Ratio of prominent pitched-peak main-lobe power to total `65.4..4186 Hz` band power in
+    /// `[0.0, 1.0]` (`<0.15` for broadband noise/percussion, `>0.45` for pitched synths/chords).
+    pub tonal_strength: f32,
+    /// Total linear magnitude energy across `65.4..4186 Hz` for energy-weighted decimation.
+    pub band_energy: f32,
+}
+
+/// Computes normalized pitch-class concentration `1 - H(chroma) / ln(12)` in `[0.0, 1.0]`.
+///
+/// Returns `0.0` for uniform/silent distributions and `1.0` for a single pure pitch class.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn chroma_concentration(chroma: &[f32; 12]) -> f32 {
+    let sum: f64 = chroma.iter().map(|&v| f64::from(v.max(0.0))).sum();
+    if !sum.is_finite() || sum <= 1e-12 {
+        return 0.0;
+    }
+    let mut entropy = 0.0_f64;
+    for &v in chroma {
+        let p = f64::from(v.max(0.0)) / sum;
+        if p > 1e-12 {
+            entropy -= p * p.ln();
+        }
+    }
+    let max_entropy = 12.0_f64.ln();
+    (1.0 - entropy / max_entropy).clamp(0.0, 1.0) as f32
+}
+
 /// Streaming log-frequency 12-bin chromagram accumulator and 24-key classifier.
 ///
 /// Uses parabolic log-magnitude spectral peak interpolation across `65.4 Hz .. 4,186 Hz` so
@@ -122,24 +156,61 @@ impl KeyDetector {
     /// Accumulates one STFT frame magnitude spectrum (`len == fft_size / 2 + 1`) into the 12-bin
     /// chromagram using parabolic log-magnitude spectral peak interpolation with zero allocations.
     #[inline]
+    pub fn accumulate_magnitudes(&mut self, magnitudes: &[f32]) {
+        let _ = self.accumulate_magnitudes_with_stats(magnitudes);
+    }
+
+    /// Accumulates one STFT frame magnitude spectrum into the 12-bin chromagram and returns
+    /// per-frame [`FrameTonalStats`] (chroma + peak-prominence tonal ratio) with zero allocations.
+    #[inline]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    pub fn accumulate_magnitudes(&mut self, magnitudes: &[f32]) {
+    pub fn accumulate_magnitudes_with_stats(&mut self, magnitudes: &[f32]) -> FrameTonalStats {
         if magnitudes.len() < 3 {
-            return;
+            return FrameTonalStats::default();
         }
         let hi = self.max_bin.min(magnitudes.len() - 2);
         let lo = self.min_bin.min(hi);
 
         let mut frame_chroma = [0.0_f64; 12];
         let mut frame_total = 0.0_f64;
+        let mut total_band_mag = 0.0_f64;
         let eps = 1e-12_f64;
+
+        // Sub-band magnitude Spectral Flatness (24-bin windows ≈ 516 Hz each) cleanly separates
+        // pitched close-voiced chords (SFM_mag < 0.2 -> tonal ~ 1.0) from white/pink broadband
+        // drum noise (SFM_mag ~ 0.84 -> tonal ~ 0.0) without rejecting closely spaced triad notes.
+        let mut sfm_weighted_tonal = 0.0_f64;
+        let mut sfm_weight_sum = 0.0_f64;
+        let mut sb_log_sum = 0.0_f64;
+        let mut sb_lin_sum = 0.0_f64;
+        let mut sb_count = 0_usize;
 
         for bin in lo..=hi {
             let m_cur = f64::from(magnitudes[bin]);
+            total_band_mag += m_cur;
+
+            sb_lin_sum += m_cur;
+            sb_log_sum += (m_cur + 1e-9).ln();
+            sb_count += 1;
+            if sb_count == 24 || bin == hi {
+                let n_f = sb_count as f64;
+                let arith = sb_lin_sum / n_f;
+                if arith > 1e-7 {
+                    let geom = (sb_log_sum / n_f).exp();
+                    let sfm = (geom / arith).clamp(0.0, 1.0);
+                    let sb_tonal = ((1.0 - sfm - 0.18) / 0.62).clamp(0.0, 1.0);
+                    sfm_weighted_tonal += sb_tonal * sb_lin_sum;
+                    sfm_weight_sum += sb_lin_sum;
+                }
+                sb_log_sum = 0.0;
+                sb_lin_sum = 0.0;
+                sb_count = 0;
+            }
+
             if m_cur <= 1e-7 {
                 continue;
             }
@@ -193,14 +264,29 @@ impl KeyDetector {
             frame_total += contribution;
         }
 
+        let mut chroma_f32 = [0.0_f32; 12];
         if frame_total > 1e-9 {
             // Weight each frame by sqrt(frame_energy) so sustained harmonic passages dominate
             // over quiet silence/transitions without single transients hijacking the profile.
             let norm = frame_total.sqrt() / frame_total;
-            for (acc, &v) in self.chroma_sum.iter_mut().zip(&frame_chroma) {
+            let inv_total = 1.0 / frame_total;
+            for (idx, (acc, &v)) in self.chroma_sum.iter_mut().zip(&frame_chroma).enumerate() {
                 *acc += v * norm;
+                chroma_f32[idx] = (v * inv_total) as f32;
             }
             self.frame_count += 1;
+        }
+
+        let tonal_strength = if sfm_weight_sum > 1e-9 {
+            (sfm_weighted_tonal / sfm_weight_sum).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        FrameTonalStats {
+            chroma: chroma_f32,
+            tonal_strength,
+            band_energy: total_band_mag as f32,
         }
     }
 

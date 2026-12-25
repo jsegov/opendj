@@ -1,14 +1,18 @@
 //! Single-pass L1-resident SIMD DSP analysis (`PWAV`–`PWV7` + `PWVC`, ITU-R BS.1770-4 loudness,
-//! 24-key chromagram detection) and persistent `CoreML`/ONNX Runtime beat/downbeat analysis
-//! (ADR 0004).
+//! 24-key chromagram detection, Pass-1 MIR descriptors, pluggable DP phrase segmentation, 1-click
+//! Set Bar 1 re-anchoring) and persistent `CoreML`/ONNX Runtime beat & vocal detection (ADR 0004).
 
 #![allow(unused_crate_dependencies)]
 
 pub mod beat;
+pub mod cache;
 pub mod key;
 pub mod loudness;
+pub mod mir;
+pub mod phrases;
 pub mod pipeline;
 pub mod stft;
+pub mod vocal;
 pub mod waveforms;
 
 use std::num::NonZeroUsize;
@@ -26,13 +30,41 @@ pub use beat::{
     OnnxBeatConfig, OnnxBeatEngine, postprocess_activations, postprocess_dynamic,
     postprocess_normal,
 };
-pub use key::{KeyDetector, KeyEstimate, classify_chroma};
-pub use loudness::{DEFAULT_TARGET_LUFS, LoudnessAnalyzer, measure_loudness_stereo};
-pub use pipeline::{
-    AnlzCachePaths, BatchAnalyzer, BatchJob, BatchProgress, analyze_decoder,
-    analyze_decoder_with_tracker, write_anlz_cache,
+pub use cache::{
+    AnlzCachePaths, LOCAL_ANLZ_VERSION, patch_anlz_cache_mir, read_anlz_cache_triplet,
+    write_anlz_cache,
 };
-pub use stft::{DEFAULT_FFT_SIZE, DEFAULT_N_MELS, DEFAULT_STFT_FPS, MelSpectrogram, StreamingStft};
+pub use key::{FrameTonalStats, KeyDetector, KeyEstimate, chroma_concentration, classify_chroma};
+pub use loudness::{
+    DEFAULT_TARGET_LUFS, LOUDNESS_CURVE_HOP_SEC, LoudnessAnalyzer, LoudnessCurves,
+    measure_loudness_stereo,
+};
+pub use mir::{
+    MirAndPhraseOutput, MirExtractionInput, classify_heuristic_functional_role,
+    extract_mir_and_phrases,
+};
+pub use phrases::{
+    FOUR_ON_THE_FLOOR_SEGMENTER_ID, FourOnTheFloorSegmenter, PhraseSegmentationInput,
+    PhraseSegmentationOutput, PhraseSegmenter, PhraseSegmenterConfig, ReanchorResult,
+    decode_lufs_rel_db, encode_lufs_rel_u8, reanchor_track_bar_one,
+    synthesize_beat_features_from_anlz,
+};
+pub use pipeline::{
+    BatchAnalyzer, BatchJob, BatchProgress, MirBackfillOutput, analyze_decoder,
+    analyze_decoder_for_mir_backfill, analyze_decoder_with_engines, analyze_decoder_with_tracker,
+};
+pub use stft::{
+    DEFAULT_FFT_SIZE, DEFAULT_N_MELS, DEFAULT_STFT_FPS, FrameBandEnergy, LOG_MEL_SCALE,
+    MelSpectrogram, StftExtras, StreamingStft, YAMNET_N_MELS, mel_bandwidth_weights,
+    mel_bin_range_hz, mel_center_frequencies_hz,
+};
+pub use vocal::{
+    BatchVocalModel, DspVocalFallback, OnnxVocalBatcher, OnnxVocalConfig, OnnxVocalEngine,
+    PVDI_FRAME_RATE_HZ, PVDI_HOP_SAMPLES, PVDI_SAMPLE_RATE_HZ, VocalDetectionOutput, VocalDetector,
+    VocalInferenceInput, VocalModelKind, YAMNET_SPEECH_CLASS_INDEX, YAMNET_VOCAL_CLASS_INDICES,
+    aggregate_yamnet_vocal_score, build_vocal_detection_output, quantize_probs_with_hysteresis,
+    rollup_vocal_levels, vocal_source_writes_anlz_pvdi,
+};
 pub use waveforms::{WaveformEngine, calc_zoom_wave_colour, compute_waveforms_stereo};
 
 /// Convenience result alias for analysis pipeline operations.
@@ -88,6 +120,11 @@ pub struct AnalysisConfig {
     /// Optional persistent `CoreML`/ONNX beat/downbeat model configuration.
     /// When `None`, `opendj-analyzer` uses its 100% offline [`DspBeatTracker`].
     pub onnx_beat: Option<OnnxBeatConfig>,
+    /// Optional persistent `CoreML`/ONNX singing voice detection configuration.
+    /// When `None` or weights are absent, seamlessly falls back to [`DspVocalFallback`].
+    pub onnx_vocal: Option<OnnxVocalConfig>,
+    /// Tuning parameters for the active [`PhraseSegmenter`].
+    pub phrase_config: PhraseSegmenterConfig,
 }
 
 /// Alias for [`AnalysisConfig`].
@@ -105,6 +142,8 @@ impl Default for AnalysisConfig {
             track_id: None,
             audio_path: None,
             onnx_beat: None,
+            onnx_vocal: None,
+            phrase_config: PhraseSegmenterConfig::default(),
         }
     }
 }

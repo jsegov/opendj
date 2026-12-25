@@ -1,10 +1,13 @@
 //! Domain-aligned DTOs, query/sort specifications, and conversion helpers for `opendj-db`.
 
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opendj_core::{
-    AudioHash, BeatGrid, Cue, LoudnessInfo, MusicalKey, TrackFileFormat, TrackId, TrackMetadata,
+    AudioHash, BeatGrid, Cue, EmbeddingQuant, EmbeddingScope, FunctionalRole, LoudnessInfo,
+    MusicalKey, TrackFileFormat, TrackId, TrackMetadata, TrackMirFeatures, TrackPhrase, VocalClass,
 };
 use serde::{Deserialize, Serialize};
 
@@ -188,8 +191,9 @@ pub enum TrackSelector {
     FilePath(String),
 }
 
-/// Batched post-analysis update for an existing track (optionally replacing its beatgrid).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Batched post-analysis update for an existing track (optionally replacing its beatgrid, MIR
+/// descriptors, and segmented phrases atomically inside the same WAL transaction).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackAnalysisUpdate {
     /// Target track selector.
     pub target: TrackSelector,
@@ -221,19 +225,519 @@ pub struct TrackAnalysisUpdate {
     pub analyzed_at: Option<i64>,
     /// Optional replacement beatgrid written atomically inside the same batch transaction.
     pub beat_grid: Option<BeatGrid>,
+    /// Optional Pass-1 MIR descriptors written into `track_mir_features` inside the same batch tx.
+    #[serde(default)]
+    pub mir_features: Option<TrackMirFeatures>,
+    /// Optional segmented musical phrases written into `track_phrases` inside the same batch tx.
+    #[serde(default)]
+    pub phrases: Option<Vec<TrackPhrase>>,
 }
 
 impl TrackAnalysisUpdate {
-    /// Validates any attached beatgrid before enqueueing.
+    /// Validates any attached beatgrid, MIR descriptors, and phrases before enqueueing.
     ///
     /// # Errors
-    /// Returns [`DbError::Core`] if the attached [`BeatGrid`] violates ordering or range invariants.
+    /// Returns [`DbError::Core`] if any attached domain structure violates invariants.
     pub fn validate(&self) -> Result<()> {
         if let Some(grid) = &self.beat_grid {
             grid.validate()?;
         }
+        if let Some(mir) = &self.mir_features {
+            mir.validate()?;
+        }
+        if let Some(phrases) = &self.phrases {
+            for phrase in phrases {
+                phrase.validate()?;
+            }
+        }
         Ok(())
     }
+}
+
+/// Combined track MIR descriptors and ordered musical phrases (`track_mir_features` +
+/// `track_phrases`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackMirBundle {
+    /// Persisted track-level MIR acoustic features.
+    pub mir: TrackMirFeatures,
+    /// Ordered 0-indexed segmented musical phrases.
+    pub phrases: Vec<TrackPhrase>,
+}
+
+/// Input entry for persisting a quantized embedding vector into `track_embeddings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackEmbeddingInput {
+    /// Structural scope (`track`, `intro`, `body`, `breakdown`, `outro`).
+    pub scope: EmbeddingScope,
+    /// Embedding dimensionality (`> 0`, e.g. `512`).
+    pub dims: u32,
+    /// Quantization format (`f16`, `i8`, `f32`).
+    pub quant: EmbeddingQuant,
+    /// Raw little-endian quantized vector bytes.
+    pub vector: Vec<u8>,
+    /// Optional dequantization norm scale (default `1.0`).
+    pub norm_scale: f32,
+}
+
+impl TrackEmbeddingInput {
+    /// Validates dimensionality, quantization byte width, and finite `norm_scale`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidArgument`] if invariants are violated.
+    pub fn validate(&self) -> Result<()> {
+        if self.dims == 0 {
+            return Err(DbError::InvalidArgument(
+                "embedding dims must be > 0".to_owned(),
+            ));
+        }
+        let elem_bytes = match self.quant {
+            EmbeddingQuant::I8 => 1_usize,
+            EmbeddingQuant::F16 => 2_usize,
+            EmbeddingQuant::F32 => 4_usize,
+        };
+        let expected_len = (self.dims as usize).saturating_mul(elem_bytes);
+        if self.vector.len() != expected_len {
+            return Err(DbError::InvalidArgument(format!(
+                "embedding byte length mismatch: expected {expected_len} for {}x{}, got {}",
+                self.dims,
+                self.quant,
+                self.vector.len()
+            )));
+        }
+        if !self.norm_scale.is_finite() || self.norm_scale <= 0.0 {
+            return Err(DbError::InvalidArgument(
+                "embedding norm_scale must be finite and positive".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted embedding row from `track_embeddings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackEmbeddingRecord {
+    /// Owning `tracks.id`.
+    pub track_id: i64,
+    /// Model identifier (e.g. `"laion_clap_music_v1"`).
+    pub model_id: String,
+    /// Structural scope.
+    pub scope: EmbeddingScope,
+    /// Vector dimensionality.
+    pub dims: u32,
+    /// Vector quantization format.
+    pub quant: EmbeddingQuant,
+    /// Raw little-endian vector bytes.
+    pub vector: Vec<u8>,
+    /// Normalization scale factor.
+    pub norm_scale: f32,
+    /// Unix timestamp (seconds) when updated.
+    pub updated_at: i64,
+}
+
+/// Filter specification for fast bulk planner candidate loading ([`crate::LibraryDb::load_planner_candidates`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannerCandidateFilter {
+    /// Optional inclusive BPM range (`(min_bpm_x100, max_bpm_x100)`).
+    pub bpm_range_x100: Option<(u16, u16)>,
+    /// Optional inclusive overall energy range (`1..=100`).
+    pub energy_range: Option<(u8, u8)>,
+    /// Optional upper bound on track vocal class (`Instrumental <= Chops <= Lead`).
+    pub max_vocal_class: Option<VocalClass>,
+    /// Optional minimum mix-in window length in bars.
+    pub min_intro_mix_bars: Option<u16>,
+    /// Optional minimum mix-out window length in bars.
+    pub min_outro_mix_bars: Option<u16>,
+    /// Optional exact functional role filter.
+    pub functional_role: Option<FunctionalRole>,
+    /// Optional case-insensitive primary subgenre filter.
+    pub subgenre_primary: Option<String>,
+    /// Optional playlist scope filter (`playlist_tracks.playlist_id`).
+    pub playlist_id: Option<i64>,
+    /// Optional maximum rows returned.
+    pub limit: Option<usize>,
+}
+
+/// Lightweight joined `tracks + track_mir_features` summary returned for planner/solver ingestion
+/// (`beat_features_blob` is intentionally omitted for `<15 ms` full-library hydration).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannerTrackSummary {
+    /// Relational `tracks.id`.
+    pub track_id: i64,
+    /// Portable `tracks.uuid`.
+    pub track_uuid: TrackId,
+    /// Track title.
+    pub title: String,
+    /// Track artist.
+    pub artist: String,
+    /// Optional genre tag.
+    pub genre: Option<String>,
+    /// Track duration in milliseconds.
+    pub duration_ms: u32,
+    /// Track BPM (`BPM * 100`).
+    pub bpm_x100: Option<u16>,
+    /// Track musical key.
+    pub key: Option<MusicalKey>,
+    /// Integrated loudness (`LUFS * 100`).
+    pub lufs_x100: Option<i32>,
+    /// User star rating (`0..=5`).
+    pub rating: u8,
+    /// MIR descriptors (`beat_features_blob` always `None` here).
+    pub mir: TrackMirFeatures,
+}
+
+/// Track reference queued for Pass-1 MIR backfill (`list_tracks_needing_mir_backfill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillTrackRef {
+    /// Relational `tracks.id`.
+    pub track_id: i64,
+    /// Portable `tracks.uuid`.
+    pub track_uuid: TrackId,
+    /// Audio file path on disk.
+    pub file_path: String,
+    /// Optional existing local ANLZ cache directory.
+    pub anlz_dir: Option<String>,
+    /// Current `track_mir_features.mir_version`, or `None` if no MIR row exists yet.
+    pub current_mir_version: Option<u16>,
+}
+
+/// Track reference queued for Stage-2 embedding extraction (`list_tracks_needing_embeddings`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingBackfillRef {
+    /// Relational `tracks.id`.
+    pub track_id: i64,
+    /// Portable `tracks.uuid`.
+    pub track_uuid: TrackId,
+    /// Audio file path on disk.
+    pub file_path: String,
+    /// Track duration in milliseconds.
+    pub duration_ms: u32,
+    /// Optional local ANLZ cache directory.
+    pub anlz_dir: Option<String>,
+}
+
+/// Author provenance for a `set_plan_revisions` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetPlanAuthor {
+    /// Direct manual edit by the DJ.
+    User,
+    /// AI Set IDE coding agent proposal accepted by the DJ.
+    Agent,
+    /// Deterministic Rust set-arc solver.
+    Solver,
+    /// Set-prep voice copilot tool action.
+    Voice,
+}
+
+impl SetPlanAuthor {
+    /// Returns the canonical `SQLite` CHECK constraint string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+            Self::Solver => "solver",
+            Self::Voice => "voice",
+        }
+    }
+}
+
+impl fmt::Display for SetPlanAuthor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SetPlanAuthor {
+    type Err = DbError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "user" => Ok(Self::User),
+            "agent" => Ok(Self::Agent),
+            "solver" => Ok(Self::Solver),
+            "voice" => Ok(Self::Voice),
+            other => Err(DbError::DataCorruption(format!(
+                "invalid set_plan_revisions.author '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Conversation message role stored in `set_plan_messages.role`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetPlanMessageRole {
+    /// User prompt or follow-up turn.
+    User,
+    /// Assistant response or tool-call message.
+    Assistant,
+    /// Tool execution output message.
+    Tool,
+}
+
+impl SetPlanMessageRole {
+    /// Returns the canonical `SQLite` CHECK constraint string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl fmt::Display for SetPlanMessageRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SetPlanMessageRole {
+    type Err = DbError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            "tool" => Ok(Self::Tool),
+            other => Err(DbError::DataCorruption(format!(
+                "invalid set_plan_messages.role '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Input payload for creating a new `set_plans` header row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSetPlanInput {
+    /// Portable `UUIDv4` plan identifier (`set_plans.id`).
+    pub id: String,
+    /// Display title.
+    pub title: String,
+    /// Initial DJ prompt.
+    pub prompt: String,
+    /// Style profile identifier (e.g. `"house_marathon"`).
+    pub style_profile_id: String,
+    /// Optional target duration in seconds (`> 0`).
+    pub target_duration_sec: Option<u32>,
+    /// Optional explicit target track count (`> 0`).
+    pub target_track_count: Option<u32>,
+}
+
+impl CreateSetPlanInput {
+    /// Validates non-empty ID/title and positive optional target bounds.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidArgument`] if invariants fail.
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "set plan id must not be empty".to_owned(),
+            ));
+        }
+        if self.title.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "set plan title must not be empty".to_owned(),
+            ));
+        }
+        if self.style_profile_id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "style_profile_id must not be empty".to_owned(),
+            ));
+        }
+        if self.target_duration_sec == Some(0) {
+            return Err(DbError::InvalidArgument(
+                "target_duration_sec must be > 0 when set".to_owned(),
+            ));
+        }
+        if self.target_track_count == Some(0) {
+            return Err(DbError::InvalidArgument(
+                "target_track_count must be > 0 when set".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted `set_plans` header row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPlanRecord {
+    /// Portable `UUIDv4` identifier.
+    pub id: String,
+    /// Display title.
+    pub title: String,
+    /// Initial prompt.
+    pub prompt: String,
+    /// Active `StyleProfile` ID.
+    pub style_profile_id: String,
+    /// Optional target duration in seconds.
+    pub target_duration_sec: Option<u32>,
+    /// Optional explicit target track count.
+    pub target_track_count: Option<u32>,
+    /// Currently active revision number (`0` before first revision is committed).
+    pub active_revision: u32,
+    /// Unix timestamp (seconds) when created.
+    pub created_at: i64,
+    /// Unix timestamp (seconds) when last updated.
+    pub updated_at: i64,
+}
+
+/// Slot-to-track reference indexed into `set_plan_track_refs` on revision commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPlanTrackRefInput {
+    /// Zero-based slot index in the set plan.
+    pub slot_index: u32,
+    /// Portable track UUID resolved against `tracks.uuid -> tracks.id`.
+    pub track_uuid: TrackId,
+}
+
+/// Input payload for committing a new monotonic `set_plan_revisions` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSetRevisionInput {
+    /// Owning `set_plans.id`.
+    pub plan_id: String,
+    /// Optional parent revision number (`>= 1`).
+    pub parent_revision: Option<u32>,
+    /// Revision author (`user`, `agent`, `solver`, `voice`).
+    pub author: SetPlanAuthor,
+    /// Human-readable commit summary.
+    pub summary: String,
+    /// Serialized canonical `SetPlan` JSON snapshot.
+    pub plan_json: String,
+    /// Optional forward RFC 6902 JSON patch applied to produce this revision.
+    pub patch_json: Option<String>,
+    /// Optional inverse RFC 6902 JSON patch enabling 1-click rollback.
+    pub inverse_patch_json: Option<String>,
+    /// Count of transition lint errors on this revision.
+    pub lint_errors: u32,
+    /// Count of transition lint warnings on this revision.
+    pub lint_warnings: u32,
+    /// Track UUIDs referenced by slots in this revision (synced into `set_plan_track_refs`).
+    pub track_refs: Vec<SetPlanTrackRefInput>,
+}
+
+impl CommitSetRevisionInput {
+    /// Validates revision inputs before sending to the writer thread.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidArgument`] if required fields are empty or invalid.
+    pub fn validate(&self) -> Result<()> {
+        if self.plan_id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "plan_id must not be empty".to_owned(),
+            ));
+        }
+        if self.plan_json.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "plan_json must not be empty".to_owned(),
+            ));
+        }
+        if self.parent_revision == Some(0) {
+            return Err(DbError::InvalidArgument(
+                "parent_revision must be >= 1 when set".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted `set_plan_revisions` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPlanRevisionRecord {
+    /// Internal autoincrement row ID (`set_plan_revisions.id`).
+    pub id: i64,
+    /// Owning `set_plans.id`.
+    pub plan_id: String,
+    /// Monotonic 1-based revision number within `plan_id`.
+    pub revision_num: u32,
+    /// Optional parent revision number.
+    pub parent_revision: Option<u32>,
+    /// Author of this revision.
+    pub author: SetPlanAuthor,
+    /// Short summary of changes.
+    pub summary: String,
+    /// Serialized `SetPlan` JSON snapshot.
+    pub plan_json: String,
+    /// Optional forward RFC 6902 patch JSON.
+    pub patch_json: Option<String>,
+    /// Optional inverse RFC 6902 patch JSON.
+    pub inverse_patch_json: Option<String>,
+    /// Lint error count.
+    pub lint_errors: u32,
+    /// Lint warning count.
+    pub lint_warnings: u32,
+    /// Unix timestamp (seconds) when committed.
+    pub created_at: i64,
+}
+
+/// Set plan header bundled with its currently active revision snapshot (if any).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPlanWithRevision {
+    /// Set plan metadata header.
+    pub plan: SetPlanRecord,
+    /// Active revision snapshot (`None` when `active_revision == 0`).
+    pub active_revision: Option<SetPlanRevisionRecord>,
+}
+
+/// Input payload for appending a chat/tool turn into `set_plan_messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendSetPlanMessageInput {
+    /// Owning `set_plans.id`.
+    pub plan_id: String,
+    /// Turn grouping identifier linking user, tool, and assistant messages.
+    pub turn_id: String,
+    /// Message role (`user`, `assistant`, `tool`).
+    pub role: SetPlanMessageRole,
+    /// Serialized message content payload JSON.
+    pub content_json: String,
+    /// Optional opaque provider metadata JSON (e.g., Gemini `thoughtSignature`).
+    pub provider_metadata_json: Option<String>,
+}
+
+impl AppendSetPlanMessageInput {
+    /// Validates required message fields before persistence.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidArgument`] if any required field is empty.
+    pub fn validate(&self) -> Result<()> {
+        if self.plan_id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "message plan_id must not be empty".to_owned(),
+            ));
+        }
+        if self.turn_id.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "message turn_id must not be empty".to_owned(),
+            ));
+        }
+        if self.content_json.trim().is_empty() {
+            return Err(DbError::InvalidArgument(
+                "message content_json must not be empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted chat/tool history row from `set_plan_messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPlanMessageRecord {
+    /// Internal autoincrement row ID.
+    pub id: i64,
+    /// Owning `set_plans.id`.
+    pub plan_id: String,
+    /// Turn grouping identifier.
+    pub turn_id: String,
+    /// Message role (`user`, `assistant`, `tool`).
+    pub role: SetPlanMessageRole,
+    /// Serialized message content JSON.
+    pub content_json: String,
+    /// Optional provider metadata JSON (preserves Gemini `thoughtSignature` across turns).
+    pub provider_metadata_json: Option<String>,
+    /// Unix timestamp (seconds) when appended.
+    pub created_at: i64,
 }
 
 /// Persisted cue or loop row wrapping [`opendj_core::Cue`].

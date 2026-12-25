@@ -11,9 +11,11 @@ use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use opendj_analyzer::{
-    DEFAULT_STFT_FPS, DEFAULT_TARGET_LUFS, LoudnessAnalyzer, StreamingStft, WaveformEngine,
-    compute_waveforms_stereo,
+    DEFAULT_STFT_FPS, DEFAULT_TARGET_LUFS, DspVocalFallback, FourOnTheFloorSegmenter,
+    LoudnessAnalyzer, MirExtractionInput, PhraseSegmenterConfig, StreamingStft, VocalDetector,
+    VocalInferenceInput, WaveformEngine, compute_waveforms_stereo, extract_mir_and_phrases,
 };
+use opendj_core::{BeatAnalysisMode, BeatEntry, BeatGrid};
 use opendj_decode::DECODED_CHUNK_FRAMES;
 
 const SAMPLE_RATE_HZ: u32 = 44_100;
@@ -100,9 +102,81 @@ fn bench_five_minute_fused_dsp(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_five_minute_mir_and_dp_phrases(c: &mut Criterion) {
+    let (left, right) = build_five_minute_stereo();
+    let mut loud = LoudnessAnalyzer::new(
+        SAMPLE_RATE_HZ,
+        DEFAULT_TARGET_LUFS,
+        Some(FIVE_MIN_FRAMES as u64),
+    );
+    let mut stft = StreamingStft::with_defaults(
+        SAMPLE_RATE_HZ,
+        DEFAULT_STFT_FPS,
+        Some(FIVE_MIN_FRAMES as u64),
+    );
+    let mut offset = 0_usize;
+    while offset < FIVE_MIN_FRAMES {
+        let end = (offset + DECODED_CHUNK_FRAMES).min(FIVE_MIN_FRAMES);
+        loud.process_chunk(&left[offset..end], &right[offset..end]);
+        stft.process_chunk(&left[offset..end], &right[offset..end]);
+        offset = end;
+    }
+    let (loudness, curves) = loud.finish_with_curves();
+    let (mel, key_estimate, extras) = stft.finish_with_extras();
+
+    let mut entries = Vec::with_capacity(640);
+    for i in 0..640_u64 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let ts_us = ((i as f64) * (60_000_000.0 / 128.0)).round() as u64;
+        let beat_num = u16::try_from((i % 4) + 1).unwrap_or(1);
+        if let Ok(entry) = BeatEntry::from_timestamp_us(beat_num, 12_800, ts_us) {
+            entries.push(entry);
+        }
+    }
+    let Ok(grid) = BeatGrid::new(BeatAnalysisMode::Normal, entries) else {
+        return;
+    };
+    let phrase_cfg = PhraseSegmenterConfig::default();
+
+    let mut group = c.benchmark_group("pass1_mir_and_dp_phrases_5min");
+    group.sample_size(20);
+    group.bench_function("vocal_fallback_plus_mir_plus_dp_phrases", |b| {
+        b.iter(|| {
+            let vocal = DspVocalFallback.detect_vocals(&VocalInferenceInput {
+                mel_128: &mel,
+                yamnet_mel_64: None,
+                band_frames: &extras.band_frames,
+                tonal_10fps: &extras.tonal_10fps,
+                extras_fps: extras.extras_fps,
+                duration_sec: 300.0,
+            });
+            if let Ok(v) = vocal {
+                let res = extract_mir_and_phrases(&MirExtractionInput {
+                    beat_grid: black_box(&grid),
+                    mel: black_box(&mel),
+                    key_estimate: key_estimate.as_ref(),
+                    loudness: &loudness,
+                    loudness_curves: &curves,
+                    stft_extras: &extras,
+                    vocal: &v,
+                    segmenter: &FourOnTheFloorSegmenter,
+                    phrase_config: &phrase_cfg,
+                });
+                let _ = black_box(res);
+            }
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_five_minute_simd_waveforms,
-    bench_five_minute_fused_dsp
+    bench_five_minute_fused_dsp,
+    bench_five_minute_mir_and_dp_phrases
 );
 criterion_main!(benches);
