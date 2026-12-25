@@ -1,14 +1,27 @@
-import { Activity, BookmarkPlus, Repeat, Sliders, Trash2 } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  BookmarkPlus,
+  CheckCircle2,
+  Flag,
+  Repeat,
+  Sliders,
+  Trash2,
+} from "lucide-react";
 import { useRef, useState } from "react";
 import type {
   BeatGridEditOp,
   CueColorDto,
   CueInputDto,
   CueRecordDto,
+  DeckIdDto,
   TrackDetailDto,
+  TrackMirDetailDto,
 } from "../bindings";
 import type { TelemetryFrame } from "../ipc/binary";
 import {
+  PHRASE_VISUAL_META,
+  PIONEER_ACTIVE_LOOP_HEX,
   REKORDBOX_MEMORY_PALETTE,
   cueColorToCss,
   cueColorToHex,
@@ -22,12 +35,17 @@ type InspectorTarget = "selected" | "deckA" | "deckB";
 
 interface CueInspectorProps {
   readonly selectedDetail: TrackDetailDto | null;
+  readonly selectedMir: TrackMirDetailDto | null;
   readonly deckADetail: TrackDetailDto | null;
+  readonly deckAMir: TrackMirDetailDto | null;
   readonly deckBDetail: TrackDetailDto | null;
+  readonly deckBMir: TrackMirDetailDto | null;
   readonly telemetry: TelemetryFrame;
   readonly onUpsertCue: (trackId: number, input: CueInputDto) => Promise<void>;
   readonly onDeleteCue: (trackId: number, cueId: number) => Promise<void>;
   readonly onEditBeatGrid: (trackId: number, op: BeatGridEditOp) => Promise<void>;
+  readonly onSetTrackBarOne: (trackId: number, timeMs: number, timeUs: number) => Promise<void>;
+  readonly onSeekDeck: (deck: DeckIdDto, frame: number) => Promise<void>;
 }
 
 function CueRowEditor({
@@ -47,7 +65,9 @@ function CueRowEditor({
   const isMemory = cue.slot.kind === "memory";
   const badgeLabel =
     cue.slot.kind === "hot" ? hotCueLetter(cue.slot.index) : cue.is_active_loop ? "ACT" : "MEM";
-  const colorCss = cueColorToCss(cue.color, cue.slot.kind === "hot" ? cue.slot.index : 0);
+  const colorCss = cue.is_active_loop
+    ? PIONEER_ACTIVE_LOOP_HEX
+    : cueColorToCss(cue.color, cue.slot.kind === "hot" ? cue.slot.index : 0);
 
   const buildInput = (overrides: Partial<CueInputDto>): CueInputDto => ({
     slot: cue.slot,
@@ -71,10 +91,15 @@ function CueRowEditor({
     } else {
       const beatMs = Math.round(60_000 / Math.max(40, bpm));
       const outMs = cue.out_time_ms ?? cue.in_time_ms + beatMs * 8;
+      const red = REKORDBOX_MEMORY_PALETTE[1];
       void onSave(
         buildInput({
           is_active_loop: true,
           out_time_ms: outMs,
+          color:
+            red !== undefined
+              ? { color_id: red.colorId, color_table_index: null, r: red.r, g: red.g, b: red.b }
+              : cue.color,
           loop_fraction: cue.loop_fraction ?? { numerator: 8, denominator: 1 },
         }),
       );
@@ -87,11 +112,14 @@ function CueRowEditor({
   };
 
   return (
-    <div className="cue-item" data-testid={`cue-item-${String(cue.id)}`}>
+    <div
+      className={`cue-item ${cue.is_active_loop ? "cue-item-active-loop" : ""}`}
+      data-testid={`cue-item-${String(cue.id)}`}
+    >
       <div className="cue-item-top">
         <button
           type="button"
-          className="cue-color-swatch"
+          className={`cue-color-swatch ${cue.is_active_loop ? "swatch-pioneer-red" : ""}`}
           style={{ backgroundColor: colorCss }}
           title="Choose Cue Color"
           aria-label={`Change color for cue ${badgeLabel}`}
@@ -106,7 +134,10 @@ function CueRowEditor({
           <div className="cue-time-line mono">
             <span>{formatTimecodeMs(cue.in_time_ms)}</span>
             {cue.out_time_ms !== null && (
-              <span className="loop-span"> → {formatTimecodeMs(cue.out_time_ms)}</span>
+              <span className={`loop-span ${cue.is_active_loop ? "loop-span-red" : ""}`}>
+                {" "}
+                → {formatTimecodeMs(cue.out_time_ms)}
+              </span>
             )}
           </div>
           <input
@@ -136,10 +167,10 @@ function CueRowEditor({
           {isMemory && (
             <button
               type="button"
-              className={`mini-toggle-btn ${cue.is_active_loop ? "active-amber" : ""}`}
+              className={`mini-toggle-btn ${cue.is_active_loop ? "active-pioneer-red" : ""}`}
               aria-label={`Toggle Active Loop for cue ${String(cue.id)}`}
               aria-pressed={cue.is_active_loop}
-              title="Active Loop (auto-engages on CDJ/deck)"
+              title="Active Loop (Pioneer Red — auto-engages on CDJ/deck)"
               onClick={handleToggleActiveLoop}
             >
               <Repeat size={11} />
@@ -201,12 +232,17 @@ function CueRowEditor({
 
 export function CueInspector({
   selectedDetail,
+  selectedMir,
   deckADetail,
+  deckAMir,
   deckBDetail,
+  deckBMir,
   telemetry,
   onUpsertCue,
   onDeleteCue,
   onEditBeatGrid,
+  onSetTrackBarOne,
+  onSeekDeck,
 }: CueInspectorProps) {
   const [target, setTarget] = useState<InspectorTarget>("selected");
   const [bpmInput, setBpmInput] = useState<string>("");
@@ -220,7 +256,25 @@ export function CueInspector({
         ? deckBDetail
         : (selectedDetail ?? deckADetail ?? deckBDetail);
 
-  const activeDeckTel = target === "deckB" ? telemetry.deckB : telemetry.deckA;
+  const mir =
+    target === "deckA"
+      ? deckAMir
+      : target === "deckB"
+        ? deckBMir
+        : (selectedMir ?? deckAMir ?? deckBMir);
+
+  const matchingDeckId: DeckIdDto | null =
+    target === "deckA"
+      ? "A"
+      : target === "deckB"
+        ? "B"
+        : detail !== null && deckADetail?.track.id === detail.track.id
+          ? "A"
+          : detail !== null && deckBDetail?.track.id === detail.track.id
+            ? "B"
+            : null;
+
+  const activeDeckTel = matchingDeckId === "B" ? telemetry.deckB : telemetry.deckA;
   const playheadMs =
     activeDeckTel.sampleRateHz > 0
       ? Math.round((activeDeckTel.samplePos / activeDeckTel.sampleRateHz) * 1000)
@@ -268,7 +322,7 @@ export function CueInspector({
       return;
     }
     const beatMs = Math.round(60_000 / Math.max(40, currentBpm));
-    const palette = asActiveLoop ? REKORDBOX_MEMORY_PALETTE[2] : REKORDBOX_MEMORY_PALETTE[0];
+    const palette = asActiveLoop ? REKORDBOX_MEMORY_PALETTE[1] : REKORDBOX_MEMORY_PALETTE[0];
     void onUpsertCue(track.id, {
       slot: { kind: "memory" },
       is_active_loop: asActiveLoop,
@@ -299,6 +353,9 @@ export function CueInspector({
   const memoryCues = cues
     .filter((c) => c.slot.kind === "memory")
     .sort((a, b) => a.in_time_ms - b.in_time_ms);
+  const activeLoopCount = memoryCues.filter((c) => c.is_active_loop).length;
+
+  const trackDurationMs = Math.max(1, track?.duration_ms ?? 1);
 
   return (
     <aside
@@ -351,6 +408,94 @@ export function CueInspector({
             </div>
             <div className="inspector-track-sub">{track.artist}</div>
           </div>
+
+          {/* MIR Downbeat Anchor & Clickable Phrase Seek Strip */}
+          {mir !== null && (
+            <div className="inspector-section" data-testid="mir-anchor-section">
+              <div className="inspector-section-head">
+                <span className="micro-label">
+                  <Flag size={11} /> MIR DOWNBEAT
+                </span>
+                {mir.needs_bar_one_check ? (
+                  <span className="mir-badge mir-badge-amber" data-testid="bar-one-status-badge">
+                    <AlertTriangle size={10} />
+                    <span>CHECK BAR 1</span>
+                  </span>
+                ) : (
+                  <span className="mir-badge mir-badge-green" data-testid="bar-one-status-badge">
+                    <CheckCircle2 size={10} />
+                    <span>{mir.bar_one_verified ? "BAR 1 VERIFIED" : "BAR 1 OK"}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="mir-meta-row">
+                <span className="mono-tiny">
+                  Conf {Math.round(mir.phrase_confidence_x1000 / 10)}% · E{String(mir.energy_1_10)}
+                  /10
+                  {mir.functional_role !== null
+                    ? ` · ${mir.functional_role.replace("_", " ").toUpperCase()}`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  className={`micro-btn ${mir.needs_bar_one_check ? "active-amber" : ""}`}
+                  data-testid="set-bar-one-btn"
+                  title="Anchor Bar 1 downbeat at current playhead and re-segment phrases (zero audio re-decode)"
+                  onClick={() => {
+                    void onSetTrackBarOne(track.id, playheadMs, 0);
+                  }}
+                >
+                  Set Bar 1
+                </button>
+              </div>
+
+              {mir.phrases.length > 0 && (
+                <fieldset
+                  className="phrase-seek-strip fieldset-reset"
+                  aria-label="Track Phrase Seek Strip"
+                  data-testid="phrase-seek-strip"
+                >
+                  {mir.phrases.map((phrase) => {
+                    const meta = PHRASE_VISUAL_META[phrase.label];
+                    const widthPct = Math.max(
+                      4,
+                      ((phrase.end_ms - phrase.start_ms) / trackDurationMs) * 100,
+                    );
+                    const targetDeck = matchingDeckId ?? "A";
+                    const sr =
+                      (targetDeck === "B"
+                        ? telemetry.deckB.sampleRateHz
+                        : telemetry.deckA.sampleRateHz) || track.sample_rate_hz;
+                    return (
+                      <button
+                        key={phrase.index}
+                        type="button"
+                        className="phrase-seek-seg"
+                        style={{
+                          width: `${widthPct.toFixed(2)}%`,
+                          backgroundColor: `${meta.hex}33`,
+                          borderTopColor: meta.hex,
+                          color: meta.hex,
+                        }}
+                        title={`${meta.shortLabel} · Bar ${String(phrase.start_bar + 1)}–${String(phrase.end_bar)} (${formatTimecodeMs(phrase.start_ms)})`}
+                        onClick={() => {
+                          if (matchingDeckId !== null) {
+                            void onSeekDeck(
+                              matchingDeckId,
+                              Math.round((phrase.start_ms / 1000) * sr),
+                            );
+                          }
+                        }}
+                      >
+                        <span className="phrase-seg-text">{meta.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </fieldset>
+              )}
+            </div>
+          )}
 
           {/* Beatgrid Editor */}
           <div className="inspector-section">
@@ -471,7 +616,7 @@ export function CueInspector({
             </div>
           </div>
 
-          {/* Cues & Active Loops */}
+          {/* Cues & Active Loops + CDJ Slot Budget */}
           <div className="inspector-section">
             <div className="inspector-section-head">
               <span className="micro-label">CUES &amp; LOOPS ({String(cues.length)})</span>
@@ -489,8 +634,8 @@ export function CueInspector({
                 </button>
                 <button
                   type="button"
-                  className="micro-btn active-amber"
-                  title="Add Active Loop (8 beats) at playhead"
+                  className="micro-btn active-pioneer-red"
+                  title="Add Pioneer Red Active Loop (8 beats) at playhead"
                   onClick={() => {
                     handleAddMemoryCue(true);
                   }}
@@ -499,6 +644,20 @@ export function CueInspector({
                   <span>+ActLoop</span>
                 </button>
               </div>
+            </div>
+
+            <div className="cdj-slot-budget mono" data-testid="cdj-slot-budget">
+              <span className={hotCues.length >= 8 ? "budget-warn" : ""}>
+                HOT {String(hotCues.length)}/8
+              </span>
+              <span>·</span>
+              <span className={memoryCues.length >= 10 ? "budget-warn" : ""}>
+                MEM {String(memoryCues.length)}/10
+              </span>
+              <span>·</span>
+              <span className={activeLoopCount >= 1 ? "budget-red" : ""}>
+                ACT {String(activeLoopCount)}/1
+              </span>
             </div>
 
             <div className="cue-list">

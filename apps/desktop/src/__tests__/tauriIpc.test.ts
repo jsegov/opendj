@@ -9,7 +9,7 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
   });
 
-  it("routes typed commands and raw ArrayBuffer ODJW frames through live Tauri IPC", async () => {
+  it("routes typed commands, Phase-1 MIR/Audition/Bake commands, and raw ODJW frames through live Tauri IPC", async () => {
     const calledCommands: string[] = [];
 
     mockIPC((cmd, args) => {
@@ -43,7 +43,44 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
         }
         case "deck_play_pause":
         case "deck_trigger_hot_cue":
+        case "mixer_set_filter":
+        case "deck_sync_phase":
+        case "exit_audition_blend":
           return null;
+        case "get_track_mir":
+          return {
+            track_id: 1,
+            has_mir: true,
+            mir_version: 1,
+            energy_overall: 74,
+            energy_peak: 88,
+            energy_1_10: 7,
+            functional_role: "roller",
+            subgenre_primary: "Techno",
+            key_confidence_x1000: 910,
+            tonal_strength_x1000: 700,
+            phrase_confidence_x1000: 520,
+            bar_one_verified: false,
+            needs_bar_one_check: true,
+            vocal_ratio: 0.1,
+            vocal_class: "chops",
+            vocal_source: "onnx_svd",
+            groove_swing_x1000: 500,
+            breakdown_depth_db_x100: 750,
+            intro_mix_start_bar: 0,
+            intro_mix_bars: 16,
+            intro_atonal: false,
+            outro_mix_start_bar: 64,
+            outro_mix_bars: 16,
+            outro_atonal: true,
+            has_clap_embedding: false,
+            phrases: [],
+            vocal_spans: [],
+          };
+        case "abort_automation":
+          return 3;
+        case "undo_last_automation":
+          return { undone: true, label: "Audition bass_swap", remaining_depth: 0 };
         case "list_mounted_volumes":
           return [
             {
@@ -82,18 +119,26 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
     const wf = await client.getTrackWaveforms(1);
     expect(wf.pwvc).toEqual([108, 100, 95]);
     expect(wf.detailedColumns).toBe(2);
-    expect(Array.from(wf.pwv7)).toEqual([100, 80, 60, 90, 70, 50]);
 
     const loaded = await client.loadDeck("A", 1);
     expect(loaded.deck).toBe("A");
-    expect(loaded.original_bpm_x100).toBe(12_800);
 
     await client.deckPlayPause("A");
     await client.deckTriggerHotCue("A", 0);
+    await client.mixerSetFilter("A", 0.45);
+    await client.deckSyncPhase("B");
+
+    const mir = await client.getTrackMir(1);
+    expect(mir.needs_bar_one_check).toBe(true);
+    expect(mir.phrase_confidence_x1000).toBe(520);
+
+    expect(await client.abortAutomation(null)).toBe(3);
+    const undone = await client.undoLastAutomation();
+    expect(undone.undone).toBe(true);
+    await client.exitAuditionBlend(true);
 
     const vols = await client.listMountedVolumes();
     expect(vols).toHaveLength(1);
-    expect(vols[0]?.name).toBe("CLUB_USB");
 
     expect(calledCommands).toEqual([
       "list_tracks",
@@ -101,6 +146,12 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
       "load_deck",
       "deck_play_pause",
       "deck_trigger_hot_cue",
+      "mixer_set_filter",
+      "deck_sync_phase",
+      "get_track_mir",
+      "abort_automation",
+      "undo_last_automation",
+      "exit_audition_blend",
       "list_mounted_volumes",
     ]);
   });

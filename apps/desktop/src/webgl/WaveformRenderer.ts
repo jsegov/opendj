@@ -1,6 +1,19 @@
-import type { BeatGridDto, CueRecordDto } from "../bindings";
+import type {
+  AutomationCurveSegmentDto,
+  BeatGridDto,
+  CueRecordDto,
+  TrackPhraseDto,
+  VocalSpanDto,
+} from "../bindings";
 import type { ParsedWaveformFrame } from "../ipc/binary";
-import { DEFAULT_HOT_CUE_COLORS, type WaveformMode, hexToCueColor } from "../utils/music";
+import {
+  DEFAULT_HOT_CUE_COLORS,
+  MEMORY_LOOP_HEX,
+  PHRASE_VISUAL_META,
+  PIONEER_ACTIVE_LOOP_HEX,
+  type WaveformMode,
+  hexToCueColor,
+} from "../utils/music";
 import {
   DEFAULT_BASE_VISIBLE_COLS,
   DEFAULT_PLAYHEAD_X,
@@ -10,6 +23,14 @@ import {
   packDetailTextureData,
   samplePosToColumn,
 } from "./math";
+import {
+  AUTOMATION_PARAM_STYLES,
+  FLOATS_PER_VERT,
+  MAX_OVERLAY_VERTS,
+  pushAutomationCurveSegment,
+  pushQuad,
+  sampleCurveSegmentPoints,
+} from "./overlayGeometry";
 import { SHADER_SOURCES, createShaderProgram } from "./shaders";
 
 interface DetailRenderState {
@@ -25,6 +46,13 @@ interface DetailRenderState {
   readonly loopOutMs: number | null;
   readonly beatGrid: BeatGridDto | null;
   readonly cues: readonly CueRecordDto[];
+  readonly phrases?: readonly TrackPhraseDto[];
+  readonly vocalSpans?: readonly VocalSpanDto[];
+  readonly curves?: readonly AutomationCurveSegmentDto[];
+  readonly showPhrases?: boolean;
+  readonly showVocals?: boolean;
+  readonly showCurves?: boolean;
+  readonly nowMs?: number;
 }
 
 interface DetailUniforms {
@@ -42,75 +70,21 @@ interface DetailUniforms {
   readonly loopActive: WebGLUniformLocation | null;
 }
 
-const MAX_OVERLAY_VERTS = 16_384;
-const FLOATS_PER_VERT = 6; // x, y, r, g, b, a
-
-function pushQuad(
-  buf: Float32Array,
-  offset: number,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  r: number,
-  g: number,
-  b: number,
-  a: number,
-): number {
-  if (offset + 6 * FLOATS_PER_VERT > buf.length) {
-    return offset;
-  }
-  let o = offset;
-  // Triangle 1
-  buf[o++] = x0;
-  buf[o++] = y0;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x1;
-  buf[o++] = y0;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x0;
-  buf[o++] = y1;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  // Triangle 2
-  buf[o++] = x0;
-  buf[o++] = y1;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x1;
-  buf[o++] = y0;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  buf[o++] = x1;
-  buf[o++] = y1;
-  buf[o++] = r;
-  buf[o++] = g;
-  buf[o++] = b;
-  buf[o++] = a;
-  return o;
-}
+const VOCAL_VIOLET_RGB: readonly [number, number, number] = [0xa8 / 255, 0x55 / 255, 0xf7 / 255];
 
 function resolveCueRgb(cue: CueRecordDto): readonly [number, number, number] {
+  if (cue.is_active_loop) {
+    const red = hexToCueColor(PIONEER_ACTIVE_LOOP_HEX);
+    return [red.r / 255, red.g / 255, red.b / 255];
+  }
   if (cue.color !== null) {
     return [cue.color.r / 255, cue.color.g / 255, cue.color.b / 255];
   }
   const fallbackHex =
     cue.slot.kind === "hot"
       ? (DEFAULT_HOT_CUE_COLORS[cue.slot.index % DEFAULT_HOT_CUE_COLORS.length] ?? "#28e214")
-      : cue.is_active_loop
-        ? "#ffa600"
+      : cue.out_time_ms !== null
+        ? MEMORY_LOOP_HEX
         : "#ff127b";
   const parsed = hexToCueColor(fallbackHex);
   return [parsed.r / 255, parsed.g / 255, parsed.b / 255];
@@ -372,7 +346,7 @@ export class WaveformRenderer {
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    // Pass 2: Batched Overlays (Beatgrid, Cues, Stored Active Loops, Playhead Needle)
+    // Pass 2: Batched Overlays (Phrases, PVDI Vocals, Loop/Beatgrid/Cues, Curves, Playhead)
     const floatCount = this.buildOverlayGeometry(
       state,
       width,
@@ -414,7 +388,48 @@ export class WaveformRenderer {
     const minVisibleCol = playheadCol - playheadX * visibleCols - 4;
     const maxVisibleCol = playheadCol + (1 - playheadX) * visibleCols + 4;
 
-    // 1. Live active loop boundary brackets
+    // 1. Phrase Tint Bands (top & bottom 10%, alpha 0.14)
+    if (state.showPhrases !== false && state.phrases !== undefined && state.phrases.length > 0) {
+      for (const phrase of state.phrases) {
+        const x0 = colToNormX(msToColumn(phrase.start_ms, 0, detailedFps));
+        const x1 = colToNormX(msToColumn(phrase.end_ms, 0, detailedFps));
+        const clamped0 = Math.max(0, x0);
+        const clamped1 = Math.min(1, x1);
+        if (clamped1 <= clamped0) {
+          continue;
+        }
+        const [r, g, b] = PHRASE_VISUAL_META[phrase.label].rgb;
+        offset = pushQuad(buf, offset, clamped0, 0.9, clamped1, 1.0, r, g, b, 0.14);
+        offset = pushQuad(buf, offset, clamped0, 0.0, clamped1, 0.1, r, g, b, 0.14);
+        // Subtle 2px top accent bar
+        offset = pushQuad(buf, offset, clamped0, 1 - 2 * pxH, clamped1, 1.0, r, g, b, 0.65);
+      }
+    }
+
+    // 2. PVDI Vocal Presence Ribbon (bottom 4px violet + 1px lead border)
+    if (
+      state.showVocals !== false &&
+      state.vocalSpans !== undefined &&
+      state.vocalSpans.length > 0
+    ) {
+      const [vr, vg, vb] = VOCAL_VIOLET_RGB;
+      for (const span of state.vocalSpans) {
+        const x0 = colToNormX(msToColumn(span.start_ms, 0, detailedFps));
+        const x1 = colToNormX(msToColumn(span.end_ms, 0, detailedFps));
+        const clamped0 = Math.max(0, x0);
+        const clamped1 = Math.min(1, x1);
+        if (clamped1 <= clamped0) {
+          continue;
+        }
+        const alpha = Math.min(0.9, 0.25 + 0.15 * span.peak_level);
+        offset = pushQuad(buf, offset, clamped0, 0, clamped1, 4 * pxH, vr, vg, vb, alpha);
+        if (span.vocal_class === "lead") {
+          offset = pushQuad(buf, offset, clamped0, 4 * pxH, clamped1, 5 * pxH, vr, vg, vb, 0.85);
+        }
+      }
+    }
+
+    // 3. Live active loop boundary brackets
     if (state.loopActive && state.loopInMs !== null && state.loopOutMs !== null) {
       const inX = colToNormX(msToColumn(state.loopInMs, 0, detailedFps));
       const outX = colToNormX(msToColumn(state.loopOutMs, 0, detailedFps));
@@ -442,7 +457,7 @@ export class WaveformRenderer {
       }
     }
 
-    // 2. Beatgrid ticks & red downbeat (Beat 1) bar markers
+    // 4. Beatgrid ticks & red downbeat (Beat 1) bar markers
     if (state.beatGrid !== null && state.beatGrid.entries.length > 0) {
       const minMs = Math.max(0, (minVisibleCol / detailedFps) * 1000);
       const maxMs = (maxVisibleCol / detailedFps) * 1000;
@@ -463,7 +478,6 @@ export class WaveformRenderer {
           continue;
         }
         if (beat.beat_num === 1) {
-          // Red downbeat bar line + top cap
           offset = pushQuad(buf, offset, x - pxW, 0, x + pxW, 1, 1.0, 0.231, 0.188, 0.88);
           offset = pushQuad(
             buf,
@@ -478,14 +492,13 @@ export class WaveformRenderer {
             1.0,
           );
         } else {
-          // Crisp silver beat tick
           offset = pushQuad(buf, offset, x - 0.5 * pxW, 0, x + 0.5 * pxW, 1, 0.86, 0.9, 0.96, 0.28);
           offset = pushQuad(buf, offset, x - pxW, 1 - 4 * pxH, x + pxW, 1, 0.86, 0.9, 0.96, 0.55);
         }
       }
     }
 
-    // 3. Persisted Hot Cues, Memory Cues & Active Loops
+    // 5. Persisted Hot Cues, Memory Cues & Pioneer-Red Active Loops
     for (const cue of state.cues) {
       const [r, g, b] = resolveCueRgb(cue);
       const inCol = msToColumn(cue.in_time_ms, cue.in_time_us, detailedFps);
@@ -507,25 +520,44 @@ export class WaveformRenderer {
             r,
             g,
             b,
-            cue.is_active_loop ? 0.16 : 0.09,
+            cue.is_active_loop ? 0.18 : 0.09,
           );
-          offset = pushQuad(buf, offset, segStart, 0, segEnd, 3 * pxH, r, g, b, 0.85);
+          offset = pushQuad(
+            buf,
+            offset,
+            segStart,
+            0,
+            segEnd,
+            (cue.is_active_loop ? 4 : 3) * pxH,
+            r,
+            g,
+            b,
+            0.9,
+          );
         }
       }
 
       if (inX >= -0.02 && inX <= 1.02) {
         offset = pushQuad(buf, offset, inX - pxW, 0, inX + pxW, 1, r, g, b, 0.9);
         if (cue.slot.kind === "hot") {
-          // Top hot-cue flag tab
           offset = pushQuad(buf, offset, inX, 1 - 14 * pxH, inX + 12 * pxW, 1, r, g, b, 0.98);
         } else {
-          // Bottom memory-cue flag tab
           offset = pushQuad(buf, offset, inX - 5 * pxW, 0, inX + 5 * pxW, 10 * pxH, r, g, b, 0.95);
         }
       }
     }
 
-    // 4. Center playhead cursor needle
+    // 6. Automation Curves, Ghost Curves & Preempted Manual Curves
+    if (state.showCurves !== false && state.curves !== undefined && state.curves.length > 0) {
+      const nowMs = state.nowMs ?? performance.now();
+      for (const seg of state.curves) {
+        const startX = colToNormX(msToColumn(seg.start_ms, 0, detailedFps));
+        const endX = colToNormX(msToColumn(seg.end_ms, 0, detailedFps));
+        offset = pushAutomationCurveSegment(buf, offset, seg, startX, endX, width, height, nowMs);
+      }
+    }
+
+    // 7. Center playhead cursor needle (drawn last on top)
     offset = pushQuad(
       buf,
       offset,
@@ -580,9 +612,25 @@ export class WaveformRenderer {
       state.effectiveBpm,
       state.originalBpm,
     );
+    const colToNormX = (col: number): number => playheadX + (col - playheadCol) / visibleCols;
 
     ctx.fillStyle = "#0d1117";
     ctx.fillRect(0, 0, width, height);
+
+    // Phrase tint bands
+    if (state.showPhrases !== false && state.phrases !== undefined) {
+      for (const phrase of state.phrases) {
+        const x0 = Math.max(0, colToNormX(msToColumn(phrase.start_ms, 0, detailedFps))) * width;
+        const x1 = Math.min(1, colToNormX(msToColumn(phrase.end_ms, 0, detailedFps))) * width;
+        if (x1 <= x0) continue;
+        ctx.save();
+        ctx.fillStyle = PHRASE_VISUAL_META[phrase.label].hex;
+        ctx.globalAlpha = 0.14;
+        ctx.fillRect(x0, 0, x1 - x0, height * 0.12);
+        ctx.fillRect(x0, height * 0.88, x1 - x0, height * 0.12);
+        ctx.restore();
+      }
+    }
 
     // Center axis
     ctx.fillStyle = "#2e3643";
@@ -628,6 +676,52 @@ export class WaveformRenderer {
         }
       }
       ctx.globalAlpha = 1;
+    }
+
+    // PVDI vocal ribbon fallback
+    if (state.showVocals !== false && state.vocalSpans !== undefined) {
+      ctx.save();
+      ctx.fillStyle = "#a855f7";
+      for (const span of state.vocalSpans) {
+        const x0 = Math.max(0, colToNormX(msToColumn(span.start_ms, 0, detailedFps))) * width;
+        const x1 = Math.min(1, colToNormX(msToColumn(span.end_ms, 0, detailedFps))) * width;
+        if (x1 <= x0) continue;
+        ctx.globalAlpha = Math.min(0.9, 0.25 + 0.15 * span.peak_level);
+        ctx.fillRect(x0, height - 4, x1 - x0, 4);
+      }
+      ctx.restore();
+    }
+
+    // Automation curve polylines fallback
+    if (state.showCurves !== false && state.curves !== undefined) {
+      for (const seg of state.curves) {
+        const startX = colToNormX(msToColumn(seg.start_ms, 0, detailedFps));
+        const endX = colToNormX(msToColumn(seg.end_ms, 0, detailedFps));
+        if (endX < -0.05 || startX > 1.05) continue;
+        const pts = sampleCurveSegmentPoints(seg, startX, endX, width);
+        if (pts.length < 2) continue;
+        const style = AUTOMATION_PARAM_STYLES[seg.param];
+        const isPreempted =
+          seg.visual_state === "preempted_manual" || seg.visual_state === "aborted";
+        ctx.save();
+        ctx.strokeStyle = isPreempted ? "#94a3b8" : style.hex;
+        ctx.lineWidth = style.thicknessPx;
+        ctx.globalAlpha = isPreempted ? 0.25 : style.alpha;
+        if (seg.visual_state === "ghost_pending" || isPreempted) {
+          ctx.setLineDash([8, 5]);
+        }
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i += 1) {
+          const p = pts[i];
+          if (p === undefined) continue;
+          const cx = p.x * width;
+          const cy = (1 - p.y) * height;
+          if (i === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // Playhead cursor

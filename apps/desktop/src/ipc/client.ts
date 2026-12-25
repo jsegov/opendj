@@ -4,9 +4,16 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   events,
   type AnalysisProgressEvent,
+  type AuditionSessionDto,
+  type AuditionStateEvent,
+  type BakeCuesPreviewDto,
+  type BakeCuesRequestDto,
+  type BakeCuesResultDto,
+  type BarOneReanchorResultDto,
   type BeatAnalysisModeDto,
   type BeatGridDto,
   type BeatGridEditOp,
+  type ConfirmBakeCuesRequestDto,
   type CueInputDto,
   type CueRecordDto,
   type DeckIdDto,
@@ -21,9 +28,15 @@ import {
   type PlaylistTrackDto,
   type QuantizeResolutionDto,
   type Result,
+  type StageAuditionRequestDto,
   type TrackDetailDto,
+  type TrackMirDetailDto,
   type TrackPageDto,
   type TrackQueryDto,
+  type TransitionPreviewDto,
+  type TransitionPreviewRequestDto,
+  type TransitionRecipeDto,
+  type UndoAutomationResultDto,
   type VolumeInfoDto,
   commands,
 } from "../bindings";
@@ -64,6 +77,7 @@ export interface OpenDjClient {
   deckSetPitch(deck: DeckIdDto, rate: number): Promise<void>;
   deckSetKeyLock(deck: DeckIdDto, enabled: boolean): Promise<void>;
   deckSync(deck: DeckIdDto): Promise<void>;
+  deckSyncPhase(deck: DeckIdDto): Promise<void>;
   deckBeatJump(deck: DeckIdDto, beats: number): Promise<void>;
   deckTriggerHotCue(deck: DeckIdDto, slot: number): Promise<void>;
   deckSetHotCue(deck: DeckIdDto, slot: number): Promise<void>;
@@ -76,6 +90,7 @@ export interface OpenDjClient {
     resolution: QuantizeResolutionDto,
   ): Promise<void>;
   mixerSetEq(deck: DeckIdDto, low: number, mid: number, high: number): Promise<void>;
+  mixerSetFilter(deck: DeckIdDto, value: number): Promise<void>;
   mixerSetFader(deck: DeckIdDto, value: number): Promise<void>;
   mixerSetCrossfader(value: number): Promise<void>;
   mixerSetMaster(value: number): Promise<void>;
@@ -84,6 +99,21 @@ export interface OpenDjClient {
   upsertCue(trackId: number, cue: CueInputDto): Promise<CueRecordDto>;
   deleteCue(trackId: number, cueId: number): Promise<boolean>;
   updateBeatGrid(trackId: number, op: BeatGridEditOp): Promise<BeatGridDto>;
+  // Phase-1 MIR, Bar-1 Reanchor, Audition Blend & CDJ Cue Bake commands
+  getTrackMir(trackId: number): Promise<TrackMirDetailDto>;
+  setTrackBarOne(trackId: number, timeMs: number, timeUs: number): Promise<BarOneReanchorResultDto>;
+  computeTransitionPreview(req: TransitionPreviewRequestDto): Promise<TransitionPreviewDto>;
+  stageAuditionBlend(req: StageAuditionRequestDto): Promise<AuditionSessionDto>;
+  playAuditionBlend(): Promise<AuditionSessionDto>;
+  rewindAuditionBlend(preRollBars: number | null): Promise<AuditionSessionDto>;
+  updateAuditionRecipe(recipe: TransitionRecipeDto): Promise<AuditionSessionDto>;
+  exitAuditionBlend(restoreDecks: boolean): Promise<void>;
+  previewBakeCues(req: BakeCuesRequestDto): Promise<BakeCuesPreviewDto>;
+  confirmBakeCues(req: ConfirmBakeCuesRequestDto): Promise<BakeCuesResultDto>;
+  abortAutomation(groupId: number | null): Promise<number>;
+  undoLastAutomation(): Promise<UndoAutomationResultDto>;
+  onAuditionState(handler: (event: AuditionStateEvent) => void): Promise<() => void>;
+  // USB Sync & dialogs
   listMountedVolumes(): Promise<VolumeInfoDto[]>;
   previewUsbExport(request: ExportRequestDto): Promise<ExportPreviewDto>;
   runUsbExport(
@@ -192,6 +222,10 @@ class TauriBackendClient implements OpenDjClient {
     unwrapResult(await commands.deckSync(deck));
   }
 
+  async deckSyncPhase(deck: DeckIdDto): Promise<void> {
+    unwrapResult(await commands.deckSyncPhase(deck));
+  }
+
   async deckBeatJump(deck: DeckIdDto, beats: number): Promise<void> {
     unwrapResult(await commands.deckBeatJump(deck, beats));
   }
@@ -226,6 +260,10 @@ class TauriBackendClient implements OpenDjClient {
 
   async mixerSetEq(deck: DeckIdDto, low: number, mid: number, high: number): Promise<void> {
     unwrapResult(await commands.mixerSetEq(deck, low, mid, high));
+  }
+
+  async mixerSetFilter(deck: DeckIdDto, value: number): Promise<void> {
+    unwrapResult(await commands.mixerSetFilter(deck, value));
   }
 
   async mixerSetFader(deck: DeckIdDto, value: number): Promise<void> {
@@ -276,6 +314,65 @@ class TauriBackendClient implements OpenDjClient {
 
   async updateBeatGrid(trackId: number, op: BeatGridEditOp): Promise<BeatGridDto> {
     return unwrapResult(await commands.updateBeatGrid(trackId, op));
+  }
+
+  async getTrackMir(trackId: number): Promise<TrackMirDetailDto> {
+    return unwrapResult(await commands.getTrackMir(trackId));
+  }
+
+  async setTrackBarOne(
+    trackId: number,
+    timeMs: number,
+    timeUs: number,
+  ): Promise<BarOneReanchorResultDto> {
+    return unwrapResult(await commands.setTrackBarOne(trackId, timeMs, timeUs));
+  }
+
+  async computeTransitionPreview(req: TransitionPreviewRequestDto): Promise<TransitionPreviewDto> {
+    return unwrapResult(await commands.computeTransitionPreview(req));
+  }
+
+  async stageAuditionBlend(req: StageAuditionRequestDto): Promise<AuditionSessionDto> {
+    return unwrapResult(await commands.stageAuditionBlend(req));
+  }
+
+  async playAuditionBlend(): Promise<AuditionSessionDto> {
+    return unwrapResult(await commands.playAuditionBlend());
+  }
+
+  async rewindAuditionBlend(preRollBars: number | null): Promise<AuditionSessionDto> {
+    return unwrapResult(await commands.rewindAuditionBlend(preRollBars));
+  }
+
+  async updateAuditionRecipe(recipe: TransitionRecipeDto): Promise<AuditionSessionDto> {
+    return unwrapResult(await commands.updateAuditionRecipe(recipe));
+  }
+
+  async exitAuditionBlend(restoreDecks: boolean): Promise<void> {
+    unwrapResult(await commands.exitAuditionBlend(restoreDecks));
+  }
+
+  async previewBakeCues(req: BakeCuesRequestDto): Promise<BakeCuesPreviewDto> {
+    return unwrapResult(await commands.previewBakeCues(req));
+  }
+
+  async confirmBakeCues(req: ConfirmBakeCuesRequestDto): Promise<BakeCuesResultDto> {
+    return unwrapResult(await commands.confirmBakeCues(req));
+  }
+
+  async abortAutomation(groupId: number | null): Promise<number> {
+    return unwrapResult(await commands.abortAutomation(groupId));
+  }
+
+  async undoLastAutomation(): Promise<UndoAutomationResultDto> {
+    return unwrapResult(await commands.undoLastAutomation());
+  }
+
+  async onAuditionState(handler: (event: AuditionStateEvent) => void): Promise<() => void> {
+    const unlisten = await events.auditionStateEvent.listen((event) => {
+      handler(event.payload);
+    });
+    return unlisten;
   }
 
   async listMountedVolumes(): Promise<VolumeInfoDto[]> {

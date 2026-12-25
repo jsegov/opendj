@@ -1,37 +1,81 @@
-import type {
-  AnalysisProgressEvent,
-  BeatEntryDto,
-  BeatGridDto,
-  BeatGridEditOp,
-  CueInputDto,
-  CueRecordDto,
-  DeckIdDto,
-  ExportPreviewDto,
-  ExportProgressEvent,
-  ExportRequestDto,
-  ExportSummaryDto,
-  ExportWarningDto,
-  FolderImportStartDto,
-  ImportSummaryDto,
-  LoadedDeckInfoDto,
-  PlaylistDto,
-  PlaylistTrackDto,
-  QuantizeResolutionDto,
-  TrackDetailDto,
-  TrackDto,
-  TrackFileFormatDto,
-  TrackPageDto,
-  TrackQueryDto,
-  VolumeInfoDto,
-} from "../bindings";
-import { REKORDBOX_MEMORY_PALETTE } from "../utils/music";
 import {
+  type AnalysisProgressEvent,
+  type AuditionSessionDto,
+  type AuditionStateEvent,
+  type AutomationCurveSegmentDto,
+  BAR_ONE_CHECK_CONFIDENCE_THRESHOLD,
+  type BakeCuesPreviewDto,
+  type BakeCuesRequestDto,
+  type BakeCuesResultDto,
+  type BakeItemStatusDto,
+  type BakeResolutionDto,
+  type BarOneReanchorResultDto,
+  type BeatEntryDto,
+  type BeatGridDto,
+  type BeatGridEditOp,
+  type ConfirmBakeCuesRequestDto,
+  type CueInputDto,
+  type CueRecordDto,
+  type CurveVisualStateDto,
+  type DeckAutomationParamDto,
+  type DeckIdDto,
+  type ExportPreviewDto,
+  type ExportProgressEvent,
+  type ExportRequestDto,
+  type ExportSummaryDto,
+  type ExportWarningDto,
+  type FolderImportStartDto,
+  type FunctionalRoleDto,
+  type HardwareTargetProfileDto,
+  type ImportSummaryDto,
+  type LoadedDeckInfoDto,
+  type ModeCompatDto,
+  type PhraseLabelDto,
+  type PlaylistDto,
+  type PlaylistTrackDto,
+  type ProposedCueBakeItemDto,
+  type QuantizeResolutionDto,
+  type RampCurveDto,
+  type StageAuditionRequestDto,
+  type TrackCueBakePlanDto,
+  type TrackDetailDto,
+  type TrackDto,
+  type TrackFileFormatDto,
+  type TrackMirDetailDto,
+  type TrackPageDto,
+  type TrackPhraseDto,
+  type TrackQueryDto,
+  type TransitionArchetypeDto,
+  type TransitionLintDto,
+  type TransitionPreviewDto,
+  type TransitionPreviewRequestDto,
+  type TransitionRecipeDto,
+  type UndoAutomationResultDto,
+  type VocalClassDto,
+  type VocalSpanDto,
+  type VolumeInfoDto,
+} from "../bindings";
+import {
+  REKORDBOX_MEMORY_PALETTE,
+  computeEffectivePitchKey,
+  evalRampCurve,
+  evaluateHarmonicRelation,
+  formatCents,
+} from "../utils/music";
+import {
+  AUTOMATED_PARAM_EQ_HIGH,
+  AUTOMATED_PARAM_EQ_LOW,
+  AUTOMATED_PARAM_EQ_MID,
+  AUTOMATED_PARAM_FADER,
+  AUTOMATED_PARAM_FILTER,
+  AUTOMATED_PARAM_PITCH_RATIO,
+  AUTOMATED_PARAM_TRIM_DB,
   type DeckTelemetryFrame,
   type ParsedWaveformFrame,
   type TelemetryFrame,
   createEmptyDeckTelemetry,
   encodeOdjwFrame,
-  encodeTelemetryFrame,
+  encodeTelemetryFrameV2,
   parseOdjwFrame,
   parseTelemetryFrame,
 } from "./binary";
@@ -136,6 +180,13 @@ const KEY_PAIRS: readonly (readonly [string, string])[] = [
 ];
 
 const FORMATS: readonly TrackFileFormatDto[] = ["flac", "wav", "aiff", "mp3", "m4a_aac"];
+const ROLES: readonly FunctionalRoleDto[] = [
+  "opener",
+  "roller",
+  "bridge",
+  "peak_weapon",
+  "breather",
+];
 
 interface SimulatedDeckState {
   trackId: number | null;
@@ -156,7 +207,64 @@ interface SimulatedDeckState {
   eqLow: number;
   eqMid: number;
   eqHigh: number;
+  eqLowKill: boolean;
+  eqMidKill: boolean;
+  eqHighKill: boolean;
+  filterPosition: number;
+  filterQX100: number;
   fader: number;
+  trimDb: number;
+  syncLocked: boolean;
+  syncAlignDownbeat: boolean;
+  autoGainEnabled: boolean;
+}
+
+interface SimRamp {
+  readonly groupId: number;
+  readonly deck: DeckIdDto;
+  readonly param: DeckAutomationParamDto;
+  readonly clockDeck: DeckIdDto;
+  readonly triggerDeck: DeckIdDto;
+  readonly triggerFrame: number;
+  readonly durationFrames: number;
+  readonly startValue: number;
+  readonly endValue: number;
+  readonly killStart: boolean;
+  readonly killEnd: boolean;
+  readonly curve: RampCurveDto;
+  started: boolean;
+  startClockFrame: number;
+  completed: boolean;
+}
+
+interface SimScheduledAction {
+  readonly groupId: number;
+  readonly triggerDeck: DeckIdDto;
+  readonly triggerFrame: number;
+  readonly kind: "start_deck_b" | "engage_loop_a" | "exit_loop_a";
+  readonly frameArg?: number;
+  readonly loopInMs?: number;
+  readonly loopOutMs?: number;
+  readonly keyLockArg?: boolean;
+  executed: boolean;
+}
+
+interface SimTransportSnapshot {
+  readonly deckA: SimulatedDeckState;
+  readonly deckB: SimulatedDeckState;
+  readonly crossfader: number;
+  readonly masterGainDb: number;
+}
+
+interface SimUndoEntry {
+  readonly groupId: number;
+  readonly label: string;
+  readonly snapshot: SimTransportSnapshot;
+  readonly prevSession: AuditionSessionDto | null;
+}
+
+interface PendingPreviewBake {
+  readonly preview: BakeCuesPreviewDto;
 }
 
 interface InternalPlaylist {
@@ -166,6 +274,29 @@ interface InternalPlaylist {
   isFolder: boolean;
   sortOrder: number;
   trackIds: number[];
+}
+
+function paramToMaskBit(param: DeckAutomationParamDto): number {
+  switch (param) {
+    case "eq_low":
+      return AUTOMATED_PARAM_EQ_LOW;
+    case "eq_mid":
+      return AUTOMATED_PARAM_EQ_MID;
+    case "eq_high":
+      return AUTOMATED_PARAM_EQ_HIGH;
+    case "filter":
+      return AUTOMATED_PARAM_FILTER;
+    case "fader":
+      return AUTOMATED_PARAM_FADER;
+    case "trim_db":
+      return AUTOMATED_PARAM_TRIM_DB;
+    case "pitch_ratio":
+      return AUTOMATED_PARAM_PITCH_RATIO;
+  }
+}
+
+function cloneDeckState(deck: SimulatedDeckState): SimulatedDeckState {
+  return { ...deck };
 }
 
 function createBeatGrid(bpm: number, durationMs: number): BeatGridDto {
@@ -192,11 +323,188 @@ function createBeatGrid(bpm: number, durationMs: number): BeatGridDto {
   };
 }
 
+function buildPhrasesForTrack(
+  track: TrackDto,
+  grid: BeatGridDto,
+  barOffsetShift = 0,
+): { phrases: TrackPhraseDto[]; vocalSpans: VocalSpanDto[] } {
+  const totalBeats = Math.max(32, grid.entries.length);
+  const totalBars = Math.max(8, Math.floor(totalBeats / 4));
+  const bpm = track.bpm ?? 128;
+  const beatMs = 60_000 / bpm;
+  const hasLeadVocal = track.id % 2 === 0;
+  const hasChops = track.id % 3 === 1;
+
+  const beatToMs = (beatIdx: number): number => {
+    const entry = grid.entries[beatIdx];
+    if (entry !== undefined) {
+      return entry.time_ms;
+    }
+    return Math.min(track.duration_ms, Math.round(beatIdx * beatMs));
+  };
+
+  const template: readonly { readonly bars: number; readonly label: PhraseLabelDto }[] = [
+    { bars: 16, label: "intro" },
+    { bars: 16, label: "groove" },
+    { bars: 16, label: "verse" },
+    { bars: 8, label: "breakdown" },
+    { bars: 8, label: "buildup" },
+    { bars: 16, label: "drop" },
+    { bars: 16, label: "groove" },
+  ];
+
+  const phrases: TrackPhraseDto[] = [];
+  const vocalSpans: VocalSpanDto[] = [];
+  let curBar = Math.max(0, Math.min(4, barOffsetShift));
+  let idx = 0;
+
+  for (const item of template) {
+    if (curBar >= totalBars - 8) {
+      break;
+    }
+    const endBar = Math.min(totalBars - 8, curBar + item.bars);
+    if (endBar <= curBar) {
+      break;
+    }
+    const startBeat = curBar * 4;
+    const endBeat = endBar * 4;
+    const startMs = beatToMs(startBeat);
+    const endMs = Math.max(startMs + 500, beatToMs(endBeat));
+    const isVocalPhrase =
+      (item.label === "verse" && hasLeadVocal) ||
+      (item.label === "breakdown" && (hasLeadVocal || hasChops)) ||
+      (item.label === "drop" && hasChops);
+    const vocalClass: VocalClassDto =
+      item.label === "verse" && hasLeadVocal ? "lead" : isVocalPhrase ? "chops" : "instrumental";
+    const vocalRatio = vocalClass === "lead" ? 0.68 : vocalClass === "chops" ? 0.28 : 0.0;
+    const energy =
+      item.label === "drop"
+        ? 88
+        : item.label === "buildup"
+          ? 74
+          : item.label === "groove"
+            ? 72
+            : item.label === "verse"
+              ? 64
+              : item.label === "breakdown"
+                ? 36
+                : 46;
+    const isAtonal = item.label === "intro" && track.id % 4 === 0;
+
+    phrases.push({
+      index: idx++,
+      start_bar: curBar,
+      end_bar: endBar,
+      start_beat: startBeat,
+      end_beat: endBeat,
+      start_ms: startMs,
+      end_ms: endMs,
+      label: item.label,
+      energy,
+      energy_norm: energy / 100,
+      vocal_ratio: vocalRatio,
+      vocal_class: vocalClass,
+      tonal_strength_x1000: isAtonal ? 210 : 720,
+      is_atonal: isAtonal,
+      is_mix_in_ok: item.label === "intro" || item.label === "groove",
+      is_mix_out_ok: item.label === "groove",
+    });
+
+    if (vocalClass !== "instrumental") {
+      const spanStart = startMs + Math.round((endMs - startMs) * 0.12);
+      const spanEnd = endMs - Math.round((endMs - startMs) * 0.12);
+      if (spanEnd > spanStart) {
+        vocalSpans.push({
+          start_ms: spanStart,
+          end_ms: spanEnd,
+          peak_level: vocalClass === "lead" ? 4 : 2,
+          vocal_class: vocalClass,
+        });
+      }
+    }
+    curBar = endBar;
+  }
+
+  if (curBar < totalBars) {
+    const startBeat = curBar * 4;
+    const endBeat = totalBars * 4;
+    const startMs = beatToMs(startBeat);
+    const endMs = Math.max(startMs + 500, track.duration_ms);
+    const outroAtonal = track.id % 3 === 0;
+    phrases.push({
+      index: idx,
+      start_bar: curBar,
+      end_bar: totalBars,
+      start_beat: startBeat,
+      end_beat: endBeat,
+      start_ms: startMs,
+      end_ms: endMs,
+      label: "outro",
+      energy: 42,
+      energy_norm: 0.42,
+      vocal_ratio: 0,
+      vocal_class: "instrumental",
+      tonal_strength_x1000: outroAtonal ? 220 : 610,
+      is_atonal: outroAtonal,
+      is_mix_in_ok: false,
+      is_mix_out_ok: true,
+    });
+  }
+
+  return { phrases, vocalSpans };
+}
+
+function buildSeededMir(track: TrackDto, grid: BeatGridDto): TrackMirDetailDto {
+  const { phrases, vocalSpans } = buildPhrasesForTrack(track, grid, 0);
+  const lowConf = track.id % 5 === 0;
+  const phraseConf = lowConf ? 520 : 840 + (track.id % 140);
+  const barOneVerified = !lowConf && track.id % 3 === 0;
+  const energyOverall = 54 + ((track.id * 11) % 38);
+  const energyPeak = Math.min(99, energyOverall + 12);
+  const energy1to10 = Math.max(1, Math.min(10, Math.round(energyOverall / 10)));
+  const introPhrase = phrases[0];
+  const outroPhrase = phrases[phrases.length - 1];
+  const hasLead = vocalSpans.some((v) => v.vocal_class === "lead");
+  const hasAnyVocal = vocalSpans.length > 0;
+  const vocalClass: VocalClassDto = hasLead ? "lead" : hasAnyVocal ? "chops" : "instrumental";
+
+  return {
+    track_id: track.id,
+    has_mir: true,
+    mir_version: 1,
+    energy_overall: energyOverall,
+    energy_peak: energyPeak,
+    energy_1_10: energy1to10,
+    functional_role: ROLES[track.id % ROLES.length] ?? "roller",
+    subgenre_primary: track.genre,
+    key_confidence_x1000: 820 + (track.id % 160),
+    tonal_strength_x1000: 680,
+    phrase_confidence_x1000: phraseConf,
+    bar_one_verified: barOneVerified,
+    needs_bar_one_check: !barOneVerified && phraseConf < BAR_ONE_CHECK_CONFIDENCE_THRESHOLD,
+    vocal_ratio: hasLead ? 0.32 : hasAnyVocal ? 0.14 : 0.0,
+    vocal_class: vocalClass,
+    vocal_source: hasAnyVocal ? "onnx_svd" : "dsp_fallback",
+    groove_swing_x1000: 500 + (track.id % 4) * 18,
+    breakdown_depth_db_x100: 640 + (track.id % 5) * 90,
+    intro_mix_start_bar: introPhrase?.start_bar ?? 0,
+    intro_mix_bars:
+      introPhrase !== undefined ? Math.max(8, introPhrase.end_bar - introPhrase.start_bar) : 16,
+    intro_atonal: introPhrase?.is_atonal ?? false,
+    outro_mix_start_bar: outroPhrase?.start_bar ?? 64,
+    outro_mix_bars:
+      outroPhrase !== undefined ? Math.max(8, outroPhrase.end_bar - outroPhrase.start_bar) : 16,
+    outro_atonal: outroPhrase?.is_atonal ?? false,
+    has_clap_embedding: false,
+    phrases,
+    vocal_spans: vocalSpans,
+  };
+}
+
 function buildSyntheticWaveformBuffer(track: TrackDto): ArrayBuffer {
   const detailedFps = 150;
   const sampleRateHz = track.sample_rate_hz;
   const durationMs = track.duration_ms;
-  // Cap synthetic detailed columns to ~45s worth for snappy memory in preview while still covering real track length proportionally.
   const totalCols = Math.max(900, Math.min(12_000, Math.ceil((durationMs / 1000) * detailedFps)));
   const bpm = track.bpm ?? 128;
   const colsPerBeat = (60 / bpm) * detailedFps;
@@ -311,13 +619,22 @@ function createInitialSimDeck(): SimulatedDeckState {
     eqLow: 0,
     eqMid: 0,
     eqHigh: 0,
+    eqLowKill: false,
+    eqMidKill: false,
+    eqHighKill: false,
+    filterPosition: 0,
+    filterQX100: 141,
     fader: 1.0,
+    trimDb: 0,
+    syncLocked: false,
+    syncAlignDownbeat: false,
+    autoGainEnabled: true,
   };
 }
 
 /**
  * Browser-preview & Playwright E2E adapter activated ONLY when `window.__TAURI_INTERNALS__` is absent.
- * Uses the exact same `ODJW` & 152-byte binary telemetry wire codecs as live Rust Tauri IPC.
+ * Uses the exact same `ODJW` & **280-byte `ODJT` V2** binary telemetry codecs as live Rust Tauri IPC.
  */
 export class PreviewBackendAdapter implements OpenDjClient {
   readonly isNativeTauri = false;
@@ -325,11 +642,14 @@ export class PreviewBackendAdapter implements OpenDjClient {
   private readonly tracks: TrackDto[] = [];
   private readonly beatGrids = new Map<number, BeatGridDto>();
   private readonly cues = new Map<number, CueRecordDto[]>();
+  private readonly mirMap = new Map<number, TrackMirDetailDto>();
   private readonly waveformCache = new Map<number, ArrayBuffer>();
   private readonly playlists: InternalPlaylist[] = [];
   private nextCueId = 1000;
   private nextPlaylistId = 100;
   private nextTrackId = 2000;
+  private nextAutomationGroupId = 1;
+  private nextPreviewBakeId = 1;
 
   private readonly decks: Record<DeckIdDto, SimulatedDeckState> = {
     A: createInitialSimDeck(),
@@ -337,14 +657,31 @@ export class PreviewBackendAdapter implements OpenDjClient {
   };
   private crossfader = 0;
   private masterGainDb = 0;
+  private masterMonitorDuckDb = 0;
+  private activeAutomationGroup = 0;
+  private automationSequence = 0;
+  private activeRamps: SimRamp[] = [];
+  private scheduledActions: SimScheduledAction[] = [];
+  private readonly undoStack: SimUndoEntry[] = [];
+  private bookmark0: SimTransportSnapshot | null = null;
+  private auditionSession: AuditionSessionDto | null = null;
+  private readonly pendingBakePreviews = new Map<string, PendingPreviewBake>();
+
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
   private lastTickMs = performance.now();
   private analysisListeners = new Set<(event: AnalysisProgressEvent) => void>();
   private fileDropListeners = new Set<(event: FileDropEvent) => void>();
+  private auditionListeners = new Set<(event: AuditionStateEvent) => void>();
   private analysisCancelled = false;
 
   constructor() {
     this.seedLibrary();
+  }
+
+  private emitAuditionEvent(event: AuditionStateEvent): void {
+    for (const listener of this.auditionListeners) {
+      listener(event);
+    }
   }
 
   private seedLibrary(): void {
@@ -401,7 +738,6 @@ export class PreviewBackendAdapter implements OpenDjClient {
         const beatMs = Math.round(60_000 / bpm);
         const green = REKORDBOX_MEMORY_PALETTE[4];
         const red = REKORDBOX_MEMORY_PALETTE[1];
-        const orange = REKORDBOX_MEMORY_PALETTE[2];
         const blue = REKORDBOX_MEMORY_PALETTE[6];
         this.cues.set(id, [
           {
@@ -462,13 +798,13 @@ export class PreviewBackendAdapter implements OpenDjClient {
             out_time_ms: beatMs * 112,
             out_time_us: 0,
             color:
-              orange !== undefined
+              red !== undefined
                 ? {
-                    color_id: orange.colorId,
+                    color_id: red.colorId,
                     color_table_index: null,
-                    r: orange.r,
-                    g: orange.g,
-                    b: orange.b,
+                    r: red.r,
+                    g: red.g,
+                    b: red.b,
                   }
                 : null,
             comment: "Outro Active Loop",
@@ -507,7 +843,11 @@ export class PreviewBackendAdapter implements OpenDjClient {
     );
   }
 
-  private ensureTrackArtifacts(track: TrackDto): { grid: BeatGridDto; cues: CueRecordDto[] } {
+  private ensureTrackArtifacts(track: TrackDto): {
+    grid: BeatGridDto;
+    cues: CueRecordDto[];
+    mir: TrackMirDetailDto;
+  } {
     let grid = this.beatGrids.get(track.id);
     if (grid === undefined) {
       grid = createBeatGrid(track.bpm ?? 128, track.duration_ms);
@@ -518,7 +858,27 @@ export class PreviewBackendAdapter implements OpenDjClient {
       cues = [];
       this.cues.set(track.id, cues);
     }
-    return { grid, cues };
+    let mir = this.mirMap.get(track.id);
+    if (mir === undefined) {
+      mir = buildSeededMir(track, grid);
+      this.mirMap.set(track.id, mir);
+    }
+    return { grid, cues, mir };
+  }
+
+  private beatToMs(track: TrackDto, grid: BeatGridDto, beatIdx: number): number {
+    const entry = grid.entries[beatIdx];
+    if (entry !== undefined) {
+      return entry.time_ms;
+    }
+    const bpm = Math.max(20, track.bpm ?? 128);
+    return Math.min(track.duration_ms, Math.round((beatIdx * 60_000) / bpm));
+  }
+
+  private beatToFrame(track: TrackDto, grid: BeatGridDto, beatIdx: number): number {
+    const ms = this.beatToMs(track, grid, beatIdx);
+    const maxFrames = Math.max(1, Math.round((track.duration_ms / 1000) * track.sample_rate_hz));
+    return Math.min(maxFrames - 1, Math.round((ms / 1000) * track.sample_rate_hz));
   }
 
   private buildPlaylistTree(parentId: number | null): PlaylistDto[] {
@@ -542,22 +902,77 @@ export class PreviewBackendAdapter implements OpenDjClient {
       });
   }
 
-  private deckToTelemetry(deck: SimulatedDeckState): DeckTelemetryFrame {
+  private computeDeckBeatInfo(deck: SimulatedDeckState): {
+    beatPhase: number;
+    beatIndex: number | null;
+    beatInBar: number;
+    barBeats: number;
+  } {
+    if (deck.trackId === null || deck.sampleRateHz <= 0) {
+      return { beatPhase: 0, beatIndex: null, beatInBar: 0, barBeats: 0 };
+    }
+    const bpm = Math.max(20, deck.originalBpmX100 / 100);
+    const framesPerBeat = (60 / bpm) * deck.sampleRateHz;
+    if (framesPerBeat <= 0) {
+      return { beatPhase: 0, beatIndex: null, beatInBar: 0, barBeats: 0 };
+    }
+    const rawBeat = Math.max(0, deck.samplePos / framesPerBeat);
+    const beatIndex = Math.floor(rawBeat);
+    const beatPhase = rawBeat - beatIndex;
+    const grid = this.beatGrids.get(deck.trackId);
+    const entry = grid?.entries[beatIndex];
+    const beatInBar = entry !== undefined ? entry.beat_num : (beatIndex % 4) + 1;
+    return { beatPhase, beatIndex, beatInBar, barBeats: 4 };
+  }
+
+  private deckToTelemetry(deckId: DeckIdDto, deck: SimulatedDeckState): DeckTelemetryFrame {
     if (deck.trackId === null) {
       return createEmptyDeckTelemetry();
     }
     const effectiveBpmX100 = Math.round(deck.originalBpmX100 * deck.playbackRate);
-    const beatPhase =
-      deck.sampleRateHz > 0
-        ? ((deck.samplePos / deck.sampleRateHz) * (effectiveBpmX100 / 6000)) % 1
-        : 0;
-    const eqEnergy =
-      Math.max(0, 1 + deck.eqLow / 60) * 0.45 +
-      Math.max(0, 1 + deck.eqMid / 60) * 0.35 +
-      Math.max(0, 1 + deck.eqHigh / 60) * 0.2;
+    const beat = this.computeDeckBeatInfo(deck);
+    const lowGain = deck.eqLowKill ? 0 : Math.max(0, 1 + deck.eqLow / 60);
+    const midGain = deck.eqMidKill ? 0 : Math.max(0, 1 + deck.eqMid / 60);
+    const highGain = deck.eqHighKill ? 0 : Math.max(0, 1 + deck.eqHigh / 60);
+    const eqEnergy = lowGain * 0.45 + midGain * 0.35 + highGain * 0.2;
+    const filterAtten = 1 - Math.abs(deck.filterPosition) * 0.35;
     const pulse = deck.playing
-      ? (0.35 + 0.55 * Math.exp(-beatPhase * 6)) * deck.fader * eqEnergy
+      ? (0.35 + 0.55 * Math.exp(-beat.beatPhase * 6)) * deck.fader * eqEnergy * filterAtten
       : 0;
+
+    let mask = 0;
+    let pendingCount = 0;
+    let deckGroup = 0;
+    let nextScheduled: number | null = null;
+
+    for (const ramp of this.activeRamps) {
+      if (ramp.completed) continue;
+      if (ramp.deck === deckId) {
+        deckGroup = ramp.groupId;
+        if (ramp.started) {
+          mask |= paramToMaskBit(ramp.param);
+        } else {
+          pendingCount += 1;
+        }
+      }
+      if (!ramp.started && ramp.triggerDeck === deckId) {
+        if (nextScheduled === null || ramp.triggerFrame < nextScheduled) {
+          nextScheduled = ramp.triggerFrame;
+        }
+      }
+    }
+
+    for (const act of this.scheduledActions) {
+      if (act.executed) continue;
+      if (act.triggerDeck === deckId) {
+        pendingCount += 1;
+        if (deckGroup === 0) deckGroup = act.groupId;
+        if (nextScheduled === null || act.triggerFrame < nextScheduled) {
+          nextScheduled = act.triggerFrame;
+        }
+      }
+    }
+
     return {
       samplePos: deck.samplePos,
       durationFrames: deck.durationFrames,
@@ -576,7 +991,207 @@ export class PreviewBackendAdapter implements OpenDjClient {
       keyLock: deck.keyLock,
       reverse: deck.reverse,
       quantizeEnabled: deck.quantizeEnabled,
+      eqLowKill: deck.eqLowKill,
+      eqMidKill: deck.eqMidKill,
+      eqHighKill: deck.eqHighKill,
+      syncLocked: deck.syncLocked,
+      syncAlignDownbeat: deck.syncAlignDownbeat,
+      autoGainEnabled: deck.autoGainEnabled,
+      automatedParamMask: mask,
+      eqLowDb: deck.eqLowKill ? -60 : deck.eqLow,
+      eqMidDb: deck.eqMidKill ? -60 : deck.eqMid,
+      eqHighDb: deck.eqHighKill ? -60 : deck.eqHigh,
+      filterPosition: deck.filterPosition,
+      filterQX100: deck.filterQX100,
+      fader: deck.fader,
+      trimDb: deck.trimDb,
+      beatPhase: beat.beatPhase,
+      beatIndex: beat.beatIndex,
+      beatInBar: beat.beatInBar,
+      barBeats: beat.barBeats,
+      pendingActionCount: Math.min(64, pendingCount),
+      activeAutomationGroup: deckGroup,
+      nextScheduledFrame: nextScheduled,
     };
+  }
+
+  private applyRampValue(
+    deck: SimulatedDeckState,
+    param: DeckAutomationParamDto,
+    value: number,
+    killed: boolean,
+  ): void {
+    switch (param) {
+      case "eq_low":
+        deck.eqLow = Math.max(-60, Math.min(6, value));
+        deck.eqLowKill = killed || value <= -59.5;
+        break;
+      case "eq_mid":
+        deck.eqMid = Math.max(-60, Math.min(6, value));
+        deck.eqMidKill = killed || value <= -59.5;
+        break;
+      case "eq_high":
+        deck.eqHigh = Math.max(-60, Math.min(6, value));
+        deck.eqHighKill = killed || value <= -59.5;
+        break;
+      case "filter":
+        deck.filterPosition = Math.max(-1, Math.min(1, value));
+        break;
+      case "fader":
+        deck.fader = Math.max(0, Math.min(1, value));
+        break;
+      case "trim_db":
+        deck.trimDb = Math.max(-24, Math.min(12, value));
+        break;
+      case "pitch_ratio":
+        deck.playbackRate = Math.max(0.5, Math.min(2.0, value));
+        break;
+    }
+  }
+
+  private preemptDeckParam(deckId: DeckIdDto, param: DeckAutomationParamDto): void {
+    let preemptedGroup = 0;
+    const remaining: SimRamp[] = [];
+    for (const ramp of this.activeRamps) {
+      if (!ramp.completed && ramp.deck === deckId && ramp.param === param) {
+        preemptedGroup = ramp.groupId;
+        continue;
+      }
+      remaining.push(ramp);
+    }
+    if (preemptedGroup === 0) {
+      return;
+    }
+    this.activeRamps = remaining;
+    this.automationSequence += 1;
+
+    if (this.auditionSession !== null) {
+      const updateCurves = (
+        curves: readonly AutomationCurveSegmentDto[],
+      ): AutomationCurveSegmentDto[] =>
+        curves.map((seg) =>
+          seg.deck === deckId &&
+          seg.param === param &&
+          (seg.visual_state === "active" || seg.visual_state === "ghost_pending")
+            ? { ...seg, visual_state: "preempted_manual" as const }
+            : seg,
+        );
+      this.auditionSession = {
+        ...this.auditionSession,
+        curves_a: updateCurves(this.auditionSession.curves_a),
+        curves_b: updateCurves(this.auditionSession.curves_b),
+      };
+    }
+
+    this.emitAuditionEvent({
+      kind: "param_taken_over",
+      automation_group_id: preemptedGroup,
+      deck: deckId,
+      param,
+    });
+  }
+
+  private stepAutomation(): void {
+    if (this.activeAutomationGroup === 0) {
+      return;
+    }
+
+    let stateChanged = false;
+
+    for (const action of this.scheduledActions) {
+      if (action.executed) continue;
+      const trigDeck = this.decks[action.triggerDeck];
+      if (!trigDeck.playing || trigDeck.samplePos < action.triggerFrame) {
+        continue;
+      }
+      action.executed = true;
+      stateChanged = true;
+      if (action.kind === "start_deck_b") {
+        const deckB = this.decks.B;
+        const deckA = this.decks.A;
+        if (action.frameArg !== undefined) {
+          deckB.samplePos = action.frameArg;
+        }
+        if (action.keyLockArg !== undefined) {
+          deckB.keyLock = action.keyLockArg;
+        }
+        if (deckA.originalBpmX100 > 0 && deckB.originalBpmX100 > 0) {
+          const targetBpm = deckA.originalBpmX100 * deckA.playbackRate;
+          deckB.playbackRate = Math.max(0.5, Math.min(2.0, targetBpm / deckB.originalBpmX100));
+        }
+        deckB.syncLocked = true;
+        deckB.syncAlignDownbeat = true;
+        deckB.playing = true;
+      } else if (action.kind === "engage_loop_a") {
+        this.decks.A.loopActive = true;
+        this.decks.A.loopInMs = action.loopInMs ?? null;
+        this.decks.A.loopOutMs = action.loopOutMs ?? null;
+      } else {
+        this.decks.A.loopActive = false;
+        this.decks.A.loopInMs = null;
+        this.decks.A.loopOutMs = null;
+      }
+    }
+
+    for (const ramp of this.activeRamps) {
+      if (ramp.completed) continue;
+      const trigDeck = this.decks[ramp.triggerDeck];
+      if (!ramp.started) {
+        if (trigDeck.playing && trigDeck.samplePos >= ramp.triggerFrame) {
+          ramp.started = true;
+          ramp.startClockFrame = this.decks[ramp.clockDeck].samplePos;
+          stateChanged = true;
+        } else {
+          continue;
+        }
+      }
+
+      const clockDeck = this.decks[ramp.clockDeck];
+      const elapsed = Math.max(0, clockDeck.samplePos - ramp.startClockFrame);
+      const t = ramp.durationFrames <= 0 ? 1 : Math.min(1, elapsed / ramp.durationFrames);
+      const w = evalRampCurve(ramp.curve, t);
+      const value = ramp.startValue + (ramp.endValue - ramp.startValue) * w;
+      const killed = t <= 0 ? ramp.killStart : t >= 1 ? ramp.killEnd : value <= -59.5;
+      this.applyRampValue(this.decks[ramp.deck], ramp.param, value, killed);
+
+      if (t >= 1) {
+        ramp.completed = true;
+        stateChanged = true;
+      }
+    }
+
+    const anyRemaining =
+      this.activeRamps.some((r) => !r.completed) || this.scheduledActions.some((a) => !a.executed);
+    if (!anyRemaining) {
+      const finishedGroup = this.activeAutomationGroup;
+      this.activeAutomationGroup = 0;
+      this.activeRamps = [];
+      this.scheduledActions = [];
+      this.automationSequence += 1;
+      if (this.auditionSession !== null && this.auditionSession.status === "playing") {
+        const markDone = (
+          curves: readonly AutomationCurveSegmentDto[],
+        ): AutomationCurveSegmentDto[] =>
+          curves.map((c) =>
+            c.visual_state === "active" || c.visual_state === "ghost_pending"
+              ? { ...c, visual_state: "completed" as const }
+              : c,
+          );
+        this.auditionSession = {
+          ...this.auditionSession,
+          status: "completed",
+          curves_a: markDone(this.auditionSession.curves_a),
+          curves_b: markDone(this.auditionSession.curves_b),
+        };
+        this.emitAuditionEvent({
+          kind: "blend_completed",
+          session_id: this.auditionSession.session_id,
+          automation_group_id: finishedGroup,
+        });
+      }
+    } else if (stateChanged) {
+      this.automationSequence += 1;
+    }
   }
 
   private advanceSimulation(nowMs: number): TelemetryFrame {
@@ -606,24 +1221,467 @@ export class PreviewBackendAdapter implements OpenDjClient {
       }
     }
 
-    const deckATel = this.deckToTelemetry(this.decks.A);
-    const deckBTel = this.deckToTelemetry(this.decks.B);
+    this.stepAutomation();
+
+    const deckATel = this.deckToTelemetry("A", this.decks.A);
+    const deckBTel = this.deckToTelemetry("B", this.decks.B);
     const gainA = Math.min(1, 1 - Math.max(0, this.crossfader));
     const gainB = Math.min(1, 1 + Math.min(0, this.crossfader));
     const masterLin = this.masterGainDb <= -60 ? 0 : 10 ** (this.masterGainDb / 20);
     const masterL = Math.min(1, (deckATel.vuLeft * gainA + deckBTel.vuLeft * gainB) * masterLin);
     const masterR = Math.min(1, (deckATel.vuRight * gainA + deckBTel.vuRight * gainB) * masterLin);
 
-    const raw = encodeTelemetryFrame({
+    const activeRampCount = this.activeRamps.filter((r) => !r.completed && r.started).length;
+    const pendingActionCount =
+      this.activeRamps.filter((r) => !r.completed && !r.started).length +
+      this.scheduledActions.filter((a) => !a.executed).length;
+
+    // Exercise the exact 280-byte ODJT V2 wire codec on every preview telemetry tick!
+    const rawV2 = encodeTelemetryFrameV2({
       hostTimestampNs: BigInt(Math.round(nowMs * 1_000_000)),
       outputSampleRateHz: 48_000,
       crossfader: this.crossfader,
       masterVuLeft: masterL,
       masterVuRight: masterR,
+      masterGainDb: this.masterGainDb,
+      masterMonitorDuckDb: this.masterMonitorDuckDb,
+      activeAutomationGroup: this.activeAutomationGroup,
+      activeRampCount: Math.min(32, activeRampCount),
+      pendingActionCount: Math.min(32, pendingActionCount),
+      crossfaderAutomated: false,
+      masterGainAutomated: false,
+      monitorDuckActive: this.masterMonitorDuckDb < -0.5,
+      undoAvailable: this.undoStack.length > 0,
+      automationSequence: this.automationSequence,
       deckA: deckATel,
       deckB: deckBTel,
     });
-    return parseTelemetryFrame(raw, nowMs);
+    return parseTelemetryFrame(rawV2, nowMs);
+  }
+
+  private evaluateModeCompat(
+    trackA: TrackDto,
+    trackB: TrackDto,
+    targetBpm: number,
+    keyLockEnabled: boolean,
+  ): ModeCompatDto {
+    const bpmA = Math.max(40, trackA.bpm ?? 128);
+    const bpmB = Math.max(40, trackB.bpm ?? 128);
+    const rateB = targetBpm / bpmB;
+    const pitchPct = (rateB - 1) * 100;
+    const pitchKey = computeEffectivePitchKey(
+      trackB.key_camelot,
+      trackB.key_classic,
+      rateB,
+      keyLockEnabled,
+    );
+    const harmonic = evaluateHarmonicRelation(trackA.key_camelot, pitchKey.effectiveCamelot);
+    const stretchExcess = keyLockEnabled ? Math.max(0, Math.abs(pitchPct) - 6.0) : 0;
+    const feasible = keyLockEnabled
+      ? Math.abs(pitchPct) <= 8.0
+      : !pitchKey.inDeadZone && Math.abs(pitchKey.semitoneShift) <= 2;
+
+    const rawScore =
+      harmonic.score -
+      Math.round(Math.abs(pitchPct) * 1.4) -
+      Math.round(stretchExcess * 6) -
+      (pitchKey.inDeadZone ? 35 : 0);
+    const score = Math.max(10, Math.min(100, rawScore));
+
+    const keyDisplay = pitchKey.effectiveCamelot ?? "--";
+    const summaryBadge = keyLockEnabled
+      ? `${targetBpm.toFixed(1)} BPM · KL ON → ${keyDisplay} (${pitchPct >= 0 ? "+" : ""}${pitchPct.toFixed(1)}%)`
+      : pitchKey.inDeadZone
+        ? `${targetBpm.toFixed(1)} BPM · KL OFF DEAD ZONE (${formatCents(pitchKey.detuneCents)})`
+        : `${targetBpm.toFixed(1)} BPM · KL OFF → ${keyDisplay} (${formatCents(pitchKey.detuneCents)})`;
+
+    return {
+      key_lock_enabled: keyLockEnabled,
+      feasible,
+      transition_mode: Math.abs(targetBpm - bpmA) > 2.5 ? "tempo_glide" : "beatmatched_blend",
+      track_a_effective_bpm: targetBpm,
+      track_b_effective_bpm: targetBpm,
+      track_b_pitch_percent: Number(pitchPct.toFixed(2)),
+      semitone_shift: pitchKey.semitoneShift,
+      detune_cents: Number(pitchKey.detuneCents.toFixed(1)),
+      in_dead_zone: pitchKey.inDeadZone,
+      effective_key_camelot: pitchKey.effectiveCamelot,
+      effective_key_classic: pitchKey.effectiveClassic,
+      harmonic_relation: harmonic.relation,
+      score_0_100: score,
+      summary_badge: summaryBadge,
+    };
+  }
+
+  private compileRecipeCurves(
+    trackA: TrackDto,
+    gridA: BeatGridDto,
+    trackB: TrackDto,
+    gridB: BeatGridDto,
+    recipe: TransitionRecipeDto,
+    groupId: number,
+    visualState: CurveVisualStateDto,
+  ): { curvesA: AutomationCurveSegmentDto[]; curvesB: AutomationCurveSegmentDto[] } {
+    const startBeatA = recipe.mix_out_bar_a * 4;
+    const startBeatB = recipe.mix_in_bar_b * 4;
+    const overlapBeats = Math.max(4, recipe.blend_bars * 4);
+    const swapBeats =
+      recipe.bass_swap_offset_bars !== null
+        ? Math.min(overlapBeats - 1, Math.max(4, recipe.bass_swap_offset_bars * 4))
+        : Math.floor(overlapBeats / 2);
+
+    const makeSeg = (
+      deck: DeckIdDto,
+      param: DeckAutomationParamDto,
+      relStart: number,
+      relEnd: number,
+      startVal: number,
+      endVal: number,
+      curve: RampCurveDto,
+      milestone: string | null = null,
+      killStart = false,
+      killEnd = false,
+    ): AutomationCurveSegmentDto => {
+      const track = deck === "A" ? trackA : trackB;
+      const grid = deck === "A" ? gridA : gridB;
+      const baseBeat = deck === "A" ? startBeatA : startBeatB;
+      const absStart = baseBeat + relStart;
+      const absEnd = baseBeat + Math.max(relStart, relEnd);
+      const startFrame = this.beatToFrame(track, grid, absStart);
+      const endFrame = Math.max(startFrame, this.beatToFrame(track, grid, absEnd));
+      const startMs = this.beatToMs(track, grid, absStart);
+      const endMs = Math.max(startMs, this.beatToMs(track, grid, absEnd));
+      return {
+        group_id: groupId,
+        deck,
+        param,
+        start_frame: startFrame,
+        end_frame: endFrame,
+        start_ms: startMs,
+        end_ms: endMs,
+        start_value: startVal,
+        end_value: endVal,
+        kill_start: killStart,
+        kill_end: killEnd,
+        curve,
+        visual_state: visualState,
+        milestone_label: milestone,
+      };
+    };
+
+    const curvesA: AutomationCurveSegmentDto[] = [];
+    const curvesB: AutomationCurveSegmentDto[] = [];
+
+    // Fader curves
+    if (recipe.archetype === "drop_swap" || recipe.archetype === "breakdown_cut") {
+      curvesA.push(
+        makeSeg("A", "fader", swapBeats, swapBeats + 1, 1.0, 0.0, "step_at_end", "DROP CUT"),
+      );
+      curvesB.push(
+        makeSeg("B", "fader", swapBeats, swapBeats + 1, 0.0, 1.0, "step_at_end", "DROP CUT"),
+      );
+    } else {
+      curvesB.push(
+        makeSeg(
+          "B",
+          "fader",
+          0,
+          Math.max(4, Math.floor(overlapBeats * 0.4)),
+          0.0,
+          1.0,
+          "equal_power",
+        ),
+      );
+      curvesA.push(
+        makeSeg(
+          "A",
+          "fader",
+          Math.max(4, Math.floor(overlapBeats * 0.55)),
+          overlapBeats,
+          1.0,
+          0.0,
+          "equal_power",
+        ),
+      );
+    }
+
+    // Bass Swap curves
+    if (recipe.bass_swap_offset_bars !== null) {
+      const swapDur = Math.min(4, Math.max(1, Math.floor(overlapBeats / 8)));
+      curvesA.push(
+        makeSeg(
+          "A",
+          "eq_low",
+          swapBeats,
+          swapBeats + swapDur,
+          0,
+          -60,
+          "s_curve",
+          "LOW SWAP",
+          false,
+          true,
+        ),
+      );
+      curvesB.push(makeSeg("B", "eq_low", 0, swapBeats, -60, -60, "linear", null, true, true));
+      curvesB.push(
+        makeSeg(
+          "B",
+          "eq_low",
+          swapBeats,
+          swapBeats + swapDur,
+          -60,
+          0,
+          "s_curve",
+          "LOW SWAP",
+          true,
+          false,
+        ),
+      );
+    }
+
+    // Mid-band vocal scoop on Deck B
+    if (recipe.eq_mid_scoop_b_db < -0.5) {
+      curvesB.push(
+        makeSeg(
+          "B",
+          "eq_mid",
+          0,
+          swapBeats,
+          recipe.eq_mid_scoop_b_db,
+          recipe.eq_mid_scoop_b_db,
+          "linear",
+          "MID SCOOP",
+        ),
+      );
+      curvesB.push(
+        makeSeg(
+          "B",
+          "eq_mid",
+          swapBeats,
+          Math.min(overlapBeats, swapBeats + 8),
+          recipe.eq_mid_scoop_b_db,
+          0,
+          "linear",
+        ),
+      );
+    }
+
+    // Filter sweeps
+    if (Math.abs(recipe.filter_sweep_a) > 0.02) {
+      curvesA.push(
+        makeSeg(
+          "A",
+          "filter",
+          0,
+          overlapBeats,
+          0,
+          recipe.filter_sweep_a,
+          "ease_in",
+          recipe.filter_sweep_a > 0 ? "HPF WASHOUT" : "LPF CUT",
+        ),
+      );
+    }
+    if (Math.abs(recipe.filter_sweep_b) > 0.02) {
+      curvesB.push(
+        makeSeg(
+          "B",
+          "filter",
+          0,
+          Math.max(4, swapBeats),
+          recipe.filter_sweep_b,
+          0,
+          "ease_out",
+          recipe.filter_sweep_b < 0 ? "LPF REVEAL" : "HPF IN",
+        ),
+      );
+    }
+
+    // Optional BPM glide
+    if (recipe.bpm_glide_bars > 0) {
+      const bpmA = Math.max(40, trackA.bpm ?? 128);
+      const targetRatio = Math.max(0.5, Math.min(2.0, recipe.target_bpm / bpmA));
+      curvesA.push(
+        makeSeg(
+          "A",
+          "pitch_ratio",
+          0,
+          recipe.bpm_glide_bars * 4,
+          1.0,
+          targetRatio,
+          "s_curve",
+          "BPM GLIDE",
+        ),
+      );
+    }
+
+    return { curvesA, curvesB };
+  }
+
+  private lintRecipe(
+    trackA: TrackDto,
+    mirA: TrackMirDetailDto,
+    _trackB: TrackDto,
+    mirB: TrackMirDetailDto,
+    recipe: TransitionRecipeDto,
+    compatOff: ModeCompatDto,
+  ): TransitionLintDto[] {
+    const diags: TransitionLintDto[] = [];
+    const totalBarsA = Math.max(
+      16,
+      Math.floor(((trackA.duration_ms / 1000) * ((trackA.bpm ?? 128) / 60)) / 4),
+    );
+
+    if (
+      mirA.vocal_class !== "instrumental" &&
+      mirB.vocal_class !== "instrumental" &&
+      recipe.eq_mid_scoop_b_db > -6
+    ) {
+      diags.push({
+        code: "e001_vocal_clash",
+        severity: "error",
+        message: "Potential vocal overlap in blend window; scoop incoming Mid EQ by -12 dB.",
+        start_rel_beat: 0,
+        end_rel_beat: Math.max(4, Math.floor(recipe.blend_bars * 2)),
+        offending_beats: Math.max(4, Math.floor(recipe.blend_bars * 2)),
+        auto_fix_label: "Apply -12 dB Mid Scoop",
+        auto_fix_recipe: {
+          ...recipe,
+          archetype: "vocal_mid_scoop",
+          eq_mid_scoop_b_db: -12,
+        },
+      });
+    }
+
+    if (
+      recipe.bass_swap_offset_bars === null &&
+      recipe.archetype !== "drop_swap" &&
+      recipe.archetype !== "breakdown_cut"
+    ) {
+      diags.push({
+        code: "e002_sub_bass_overlap",
+        severity: "error",
+        message: "Both sub-bass bands active simultaneously; insert midpoint Bass Swap.",
+        start_rel_beat: 0,
+        end_rel_beat: recipe.blend_bars * 4,
+        offending_beats: recipe.blend_bars * 4,
+        auto_fix_label: "Insert Midpoint Bass Swap",
+        auto_fix_recipe: {
+          ...recipe,
+          bass_swap_offset_bars: Math.max(4, Math.floor(recipe.blend_bars / 2)),
+        },
+      });
+    }
+
+    if (!recipe.key_lock_b && compatOff.in_dead_zone) {
+      diags.push({
+        code: "e005_pitch_or_detune_limit",
+        severity: "error",
+        message: `Key Lock OFF detunes Track B by ${formatCents(compatOff.detune_cents)} (quarter-tone dead zone).`,
+        start_rel_beat: null,
+        end_rel_beat: null,
+        offending_beats: recipe.blend_bars * 4,
+        auto_fix_label: "Switch to Key Lock ON",
+        auto_fix_recipe: {
+          ...recipe,
+          key_lock_b: true,
+        },
+      });
+    }
+
+    if (
+      recipe.mix_out_bar_a + recipe.blend_bars > totalBarsA &&
+      recipe.outro_loop_a_bars === null
+    ) {
+      diags.push({
+        code: "w007_tail_overrun",
+        severity: "warning",
+        message: "Transition overruns outgoing track tail without an Outro Active Loop.",
+        start_rel_beat: Math.max(0, (totalBarsA - recipe.mix_out_bar_a) * 4),
+        end_rel_beat: recipe.blend_bars * 4,
+        offending_beats: (recipe.mix_out_bar_a + recipe.blend_bars - totalBarsA) * 4,
+        auto_fix_label: "Enable 8-Bar Outro Loop",
+        auto_fix_recipe: {
+          ...recipe,
+          archetype: "outro_active_loop",
+          transition_mode: "loop_bridge",
+          outro_loop_a_bars: 8,
+        },
+      });
+    }
+
+    return diags;
+  }
+
+  private buildDefaultRecipes(
+    _trackA: TrackDto,
+    mirA: TrackMirDetailDto,
+    _trackB: TrackDto,
+    mirB: TrackMirDetailDto,
+    targetBpm: number,
+    recommendedKeyLock: boolean,
+  ): TransitionRecipeDto[] {
+    const mixOutBar = Math.max(8, Math.min(mirA.outro_mix_start_bar, 64));
+    const mixInBar = mirB.intro_mix_start_bar;
+
+    const bassSwap: TransitionRecipeDto = {
+      archetype: "bass_swap",
+      transition_mode: "beatmatched_blend",
+      mix_out_bar_a: mixOutBar,
+      mix_in_bar_b: mixInBar,
+      blend_bars: 16,
+      bass_swap_offset_bars: 8,
+      key_lock_b: recommendedKeyLock,
+      target_bpm: targetBpm,
+      bpm_glide_bars: 0,
+      outro_loop_a_bars: null,
+      eq_mid_scoop_b_db: 0,
+      filter_sweep_a: 0,
+      filter_sweep_b: 0,
+      overrides: [],
+      label: "Classic 16-Bar Bass Swap",
+      rationale: "Phrase-aligned equal-power fader crossfade with Bar 9 sub-bass isolator swap.",
+    };
+
+    const outroLoop: TransitionRecipeDto = {
+      archetype: "outro_active_loop",
+      transition_mode: "loop_bridge",
+      mix_out_bar_a: mixOutBar,
+      mix_in_bar_b: mixInBar,
+      blend_bars: 16,
+      bass_swap_offset_bars: 8,
+      key_lock_b: recommendedKeyLock,
+      target_bpm: targetBpm,
+      bpm_glide_bars: 0,
+      outro_loop_a_bars: 8,
+      eq_mid_scoop_b_db: -9,
+      filter_sweep_a: 0.45,
+      filter_sweep_b: 0,
+      overrides: [],
+      label: "Outro Active Loop Bridge",
+      rationale: "Locks an 8-bar outgoing drum loop bed while sculpting the incoming intro.",
+    };
+
+    const vocalScoop: TransitionRecipeDto = {
+      archetype: "vocal_mid_scoop",
+      transition_mode: "beatmatched_blend",
+      mix_out_bar_a: mixOutBar,
+      mix_in_bar_b: mixInBar,
+      blend_bars: 16,
+      bass_swap_offset_bars: 8,
+      key_lock_b: recommendedKeyLock,
+      target_bpm: targetBpm,
+      bpm_glide_bars: 0,
+      outro_loop_a_bars: null,
+      eq_mid_scoop_b_db: -12,
+      filter_sweep_a: 0.55,
+      filter_sweep_b: -0.35,
+      overrides: [],
+      label: "Vocal Mid-Scoop + Filter",
+      rationale:
+        "Clears 300 Hz–3.5 kHz vocal masking with -12 dB mid scoop and subtle HPF washout.",
+    };
+
+    return [outroLoop, bassSwap, vocalScoop];
   }
 
   listTracks(query: TrackQueryDto): Promise<TrackPageDto> {
@@ -749,6 +1807,941 @@ export class PreviewBackendAdapter implements OpenDjClient {
       track,
       beat_grid: grid,
       cues: [...cues],
+    });
+  }
+
+  getTrackMir(trackId: number): Promise<TrackMirDetailDto> {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (track === undefined) {
+      return Promise.reject(new Error(`Track ${String(trackId)} not found`));
+    }
+    const { mir } = this.ensureTrackArtifacts(track);
+    return Promise.resolve({
+      ...mir,
+      phrases: [...mir.phrases],
+      vocal_spans: [...mir.vocal_spans],
+    });
+  }
+
+  setTrackBarOne(
+    trackId: number,
+    timeMs: number,
+    timeUs: number,
+  ): Promise<BarOneReanchorResultDto> {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (track === undefined) {
+      return Promise.reject(new Error(`Track ${String(trackId)} not found`));
+    }
+    const { grid, mir } = this.ensureTrackArtifacts(track);
+    const targetUs = timeMs * 1000 + timeUs;
+    let nearestIdx = 0;
+    let bestDiff = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < grid.entries.length; i += 1) {
+      const e = grid.entries[i];
+      if (e === undefined) continue;
+      const diff = Math.abs(e.time_ms * 1000 + e.time_us - targetUs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        nearestIdx = i;
+      }
+    }
+    const beatNumOffset = ((nearestIdx % 4) + 4) % 4;
+    const updatedGrid: BeatGridDto = {
+      ...grid,
+      beat_num_offset: beatNumOffset,
+      entries: grid.entries.map((entry, idx) => ({
+        ...entry,
+        beat_num: ((((idx - nearestIdx) % 4) + 4) % 4) + 1,
+      })),
+    };
+    this.beatGrids.set(trackId, updatedGrid);
+
+    const { phrases, vocalSpans } = buildPhrasesForTrack(
+      track,
+      updatedGrid,
+      Math.floor(nearestIdx / 4) % 4,
+    );
+    const updatedMir: TrackMirDetailDto = {
+      ...mir,
+      bar_one_verified: true,
+      needs_bar_one_check: false,
+      phrase_confidence_x1000: Math.max(910, mir.phrase_confidence_x1000),
+      phrases,
+      vocal_spans: vocalSpans,
+    };
+    this.mirMap.set(trackId, updatedMir);
+
+    let syncedDecks = 0;
+    if (this.decks.A.trackId === trackId) syncedDecks += 1;
+    if (this.decks.B.trackId === trackId) syncedDecks += 1;
+
+    return Promise.resolve({
+      beat_grid: updatedGrid,
+      mir: updatedMir,
+      synced_decks: syncedDecks,
+      anlz_patched: true,
+    });
+  }
+
+  computeTransitionPreview(req: TransitionPreviewRequestDto): Promise<TransitionPreviewDto> {
+    const trackA = this.tracks.find((t) => t.id === req.track_a_id);
+    const trackB = this.tracks.find((t) => t.id === req.track_b_id);
+    if (trackA === undefined || trackB === undefined) {
+      return Promise.reject(new Error("Track A or Track B not found for transition preview"));
+    }
+    const artA = this.ensureTrackArtifacts(trackA);
+    const artB = this.ensureTrackArtifacts(trackB);
+    const targetBpm = req.target_bpm ?? req.recipe_override?.target_bpm ?? trackA.bpm ?? 128;
+
+    const compatOn = this.evaluateModeCompat(trackA, trackB, targetBpm, true);
+    const compatOff = this.evaluateModeCompat(trackA, trackB, targetBpm, false);
+    const recommendedKeyLock =
+      compatOn.feasible && (!compatOff.feasible || compatOn.score_0_100 >= compatOff.score_0_100);
+
+    const recipes = this.buildDefaultRecipes(
+      trackA,
+      artA.mir,
+      trackB,
+      artB.mir,
+      targetBpm,
+      recommendedKeyLock,
+    );
+    const activeRecipe = req.recipe_override ?? recipes[0];
+    if (activeRecipe === undefined) {
+      return Promise.reject(new Error("Failed to construct transition recipe"));
+    }
+
+    const { curvesA, curvesB } = this.compileRecipeCurves(
+      trackA,
+      artA.grid,
+      trackB,
+      artB.grid,
+      activeRecipe,
+      0,
+      "planned",
+    );
+    const diagnostics = this.lintRecipe(
+      trackA,
+      artA.mir,
+      trackB,
+      artB.mir,
+      activeRecipe,
+      compatOff,
+    );
+
+    return Promise.resolve({
+      style_profile_id: req.style_profile_id ?? "house_marathon",
+      target_bpm: activeRecipe.target_bpm,
+      compat_key_lock_on: compatOn,
+      compat_key_lock_off: compatOff,
+      recommended_key_lock: recommendedKeyLock,
+      recipes,
+      active_recipe: activeRecipe,
+      curves_a: curvesA,
+      curves_b: curvesB,
+      diagnostics,
+    });
+  }
+
+  async stageAuditionBlend(req: StageAuditionRequestDto): Promise<AuditionSessionDto> {
+    const trackA = this.tracks.find((t) => t.id === req.track_a_id);
+    const trackB = this.tracks.find((t) => t.id === req.track_b_id);
+    if (trackA === undefined || trackB === undefined) {
+      throw new Error("Track A or Track B not found for audition blend");
+    }
+
+    if (this.auditionSession === null) {
+      this.bookmark0 = {
+        deckA: cloneDeckState(this.decks.A),
+        deckB: cloneDeckState(this.decks.B),
+        crossfader: this.crossfader,
+        masterGainDb: this.masterGainDb,
+      };
+    }
+
+    this.activeRamps = [];
+    this.scheduledActions = [];
+    this.activeAutomationGroup = 0;
+
+    if (this.decks.A.trackId !== trackA.id) {
+      await this.loadDeck("A", trackA.id);
+    }
+    if (this.decks.B.trackId !== trackB.id) {
+      await this.loadDeck("B", trackB.id);
+    }
+
+    const artA = this.ensureTrackArtifacts(trackA);
+    const artB = this.ensureTrackArtifacts(trackB);
+    const preRollBars = Math.max(0, Math.min(32, req.pre_roll_bars));
+    const mixOutBeatA = req.recipe.mix_out_bar_a * 4;
+    const preRollBeatA = Math.max(0, mixOutBeatA - preRollBars * 4);
+    const mixInBeatB = req.recipe.mix_in_bar_b * 4;
+
+    const preRollFrameA = this.beatToFrame(trackA, artA.grid, preRollBeatA);
+    const mixOutFrameA = this.beatToFrame(trackA, artA.grid, mixOutBeatA);
+    const mixInFrameB = this.beatToFrame(trackB, artB.grid, mixInBeatB);
+
+    const deckA = this.decks.A;
+    const deckB = this.decks.B;
+    deckA.samplePos = preRollFrameA;
+    deckA.playing = false;
+    deckA.loopActive = false;
+    deckA.loopInMs = null;
+    deckA.loopOutMs = null;
+    deckA.fader = 1.0;
+    deckA.eqLow = 0;
+    deckA.eqMid = 0;
+    deckA.eqHigh = 0;
+    deckA.eqLowKill = false;
+    deckA.eqMidKill = false;
+    deckA.eqHighKill = false;
+    deckA.filterPosition = 0;
+    const bpmA = Math.max(40, trackA.bpm ?? 128);
+    deckA.playbackRate = Math.max(0.5, Math.min(2.0, req.recipe.target_bpm / bpmA));
+
+    deckB.samplePos = mixInFrameB;
+    deckB.playing = false;
+    deckB.keyLock = req.recipe.key_lock_b;
+    deckB.fader = 0.0;
+    deckB.eqLow = req.recipe.bass_swap_offset_bars !== null ? -60 : 0;
+    deckB.eqLowKill = req.recipe.bass_swap_offset_bars !== null;
+    deckB.eqMid = req.recipe.eq_mid_scoop_b_db;
+    deckB.eqMidKill = req.recipe.eq_mid_scoop_b_db <= -59.5;
+    deckB.eqHigh = 0;
+    deckB.eqHighKill = false;
+    deckB.filterPosition = req.recipe.filter_sweep_b;
+    const bpmB = Math.max(40, trackB.bpm ?? 128);
+    deckB.playbackRate = Math.max(0.5, Math.min(2.0, req.recipe.target_bpm / bpmB));
+
+    const compatOn = this.evaluateModeCompat(trackA, trackB, req.recipe.target_bpm, true);
+    const compatOff = this.evaluateModeCompat(trackA, trackB, req.recipe.target_bpm, false);
+    const { curvesA, curvesB } = this.compileRecipeCurves(
+      trackA,
+      artA.grid,
+      trackB,
+      artB.grid,
+      req.recipe,
+      0,
+      "ghost_pending",
+    );
+    const diagnostics = this.lintRecipe(trackA, artA.mir, trackB, artB.mir, req.recipe, compatOff);
+
+    const session: AuditionSessionDto = {
+      session_id: this.auditionSession?.session_id ?? `audition-${String(Date.now())}`,
+      automation_group_id: 0,
+      status: "staged",
+      track_a_id: trackA.id,
+      track_b_id: trackB.id,
+      pre_roll_bars: preRollBars,
+      style_profile_id: req.style_profile_id ?? "house_marathon",
+      deck_a_pre_roll_frame: preRollFrameA,
+      deck_a_mix_out_frame: mixOutFrameA,
+      deck_b_mix_in_frame: mixInFrameB,
+      recipe: req.recipe,
+      compat_key_lock_on: compatOn,
+      compat_key_lock_off: compatOff,
+      curves_a: curvesA,
+      curves_b: curvesB,
+      diagnostics,
+      can_restore_previous: this.bookmark0 !== null,
+    };
+    this.auditionSession = session;
+    this.automationSequence += 1;
+    return session;
+  }
+
+  playAuditionBlend(): Promise<AuditionSessionDto> {
+    const prev = this.auditionSession;
+    if (prev === null) {
+      return Promise.reject(new Error("No audition blend staged"));
+    }
+    const trackA = this.tracks.find((t) => t.id === prev.track_a_id);
+    const trackB = this.tracks.find((t) => t.id === prev.track_b_id);
+    if (trackA === undefined || trackB === undefined) {
+      return Promise.reject(new Error("Audition tracks missing"));
+    }
+    const artA = this.ensureTrackArtifacts(trackA);
+    const artB = this.ensureTrackArtifacts(trackB);
+
+    const groupId = this.nextAutomationGroupId++;
+    this.undoStack.push({
+      groupId,
+      label: `Audition ${prev.recipe.archetype}`,
+      snapshot: {
+        deckA: cloneDeckState(this.decks.A),
+        deckB: cloneDeckState(this.decks.B),
+        crossfader: this.crossfader,
+        masterGainDb: this.masterGainDb,
+      },
+      prevSession: prev,
+    });
+    if (this.undoStack.length > 32) {
+      this.undoStack.shift();
+    }
+
+    const { curvesA, curvesB } = this.compileRecipeCurves(
+      trackA,
+      artA.grid,
+      trackB,
+      artB.grid,
+      prev.recipe,
+      groupId,
+      "active",
+    );
+
+    const mixOutFrame = prev.deck_a_mix_out_frame;
+    const actions: SimScheduledAction[] = [
+      {
+        groupId,
+        triggerDeck: "A",
+        triggerFrame: mixOutFrame,
+        kind: "start_deck_b",
+        frameArg: prev.deck_b_mix_in_frame,
+        keyLockArg: prev.recipe.key_lock_b,
+        executed: false,
+      },
+    ];
+
+    if (prev.recipe.outro_loop_a_bars !== null && prev.recipe.outro_loop_a_bars > 0) {
+      const startBeat = prev.recipe.mix_out_bar_a * 4;
+      const loopBeats = prev.recipe.outro_loop_a_bars * 4;
+      const inMs = this.beatToMs(trackA, artA.grid, startBeat);
+      const outMs = this.beatToMs(trackA, artA.grid, startBeat + loopBeats);
+      actions.push({
+        groupId,
+        triggerDeck: "A",
+        triggerFrame: mixOutFrame,
+        kind: "engage_loop_a",
+        loopInMs: inMs,
+        loopOutMs: Math.max(inMs + 100, outMs),
+        executed: false,
+      });
+      const exitFrameB = this.beatToFrame(
+        trackB,
+        artB.grid,
+        prev.recipe.mix_in_bar_b * 4 + prev.recipe.blend_bars * 4,
+      );
+      actions.push({
+        groupId,
+        triggerDeck: "B",
+        triggerFrame: exitFrameB,
+        kind: "exit_loop_a",
+        executed: false,
+      });
+    }
+
+    const ramps: SimRamp[] = [];
+    for (const seg of [...curvesA, ...curvesB]) {
+      const isAtMixOut =
+        (seg.deck === "A" && seg.start_frame <= mixOutFrame) ||
+        (seg.deck === "B" && seg.start_frame <= prev.deck_b_mix_in_frame);
+      ramps.push({
+        groupId,
+        deck: seg.deck,
+        param: seg.param,
+        clockDeck: seg.deck,
+        triggerDeck: isAtMixOut ? "A" : seg.deck,
+        triggerFrame: isAtMixOut ? mixOutFrame : seg.start_frame,
+        durationFrames: Math.max(1, seg.end_frame - seg.start_frame),
+        startValue: seg.start_value,
+        endValue: seg.end_value,
+        killStart: seg.kill_start,
+        killEnd: seg.kill_end,
+        curve: seg.curve,
+        started: false,
+        startClockFrame: 0,
+        completed: false,
+      });
+    }
+
+    this.activeAutomationGroup = groupId;
+    this.activeRamps = ramps;
+    this.scheduledActions = actions;
+    this.decks.A.playing = true;
+    this.automationSequence += 1;
+
+    const updated: AuditionSessionDto = {
+      ...prev,
+      automation_group_id: groupId,
+      status: "playing",
+      curves_a: curvesA,
+      curves_b: curvesB,
+    };
+    this.auditionSession = updated;
+    return Promise.resolve(updated);
+  }
+
+  async rewindAuditionBlend(preRollBars: number | null): Promise<AuditionSessionDto> {
+    const prev = this.auditionSession;
+    if (prev === null) {
+      throw new Error("No active audition blend to rewind");
+    }
+    await this.stageAuditionBlend({
+      track_a_id: prev.track_a_id,
+      track_b_id: prev.track_b_id,
+      recipe: prev.recipe,
+      pre_roll_bars: preRollBars ?? prev.pre_roll_bars,
+      style_profile_id: prev.style_profile_id,
+    });
+    return this.playAuditionBlend();
+  }
+
+  async updateAuditionRecipe(recipe: TransitionRecipeDto): Promise<AuditionSessionDto> {
+    const prev = this.auditionSession;
+    if (prev === null) {
+      throw new Error("No active audition blend to update");
+    }
+    const wasPlaying = prev.status === "playing";
+    const staged = await this.stageAuditionBlend({
+      track_a_id: prev.track_a_id,
+      track_b_id: prev.track_b_id,
+      recipe,
+      pre_roll_bars: prev.pre_roll_bars,
+      style_profile_id: prev.style_profile_id,
+    });
+    return wasPlaying ? this.playAuditionBlend() : staged;
+  }
+
+  exitAuditionBlend(restoreDecks: boolean): Promise<void> {
+    this.activeRamps = [];
+    this.scheduledActions = [];
+    this.activeAutomationGroup = 0;
+    this.auditionSession = null;
+    if (restoreDecks && this.bookmark0 !== null) {
+      this.decks.A = cloneDeckState(this.bookmark0.deckA);
+      this.decks.B = cloneDeckState(this.bookmark0.deckB);
+      this.crossfader = this.bookmark0.crossfader;
+      this.masterGainDb = this.bookmark0.masterGainDb;
+    }
+    this.bookmark0 = null;
+    this.automationSequence += 1;
+    return Promise.resolve();
+  }
+
+  previewBakeCues(req: BakeCuesRequestDto): Promise<BakeCuesPreviewDto> {
+    let trackAId: number;
+    let trackBId: number;
+    let recipe: TransitionRecipeDto;
+    if (req.target.kind === "audition_current") {
+      if (this.auditionSession === null) {
+        return Promise.reject(new Error("No active audition blend to bake"));
+      }
+      trackAId = this.auditionSession.track_a_id;
+      trackBId = this.auditionSession.track_b_id;
+      recipe = this.auditionSession.recipe;
+    } else {
+      trackAId = req.target.track_a_id;
+      trackBId = req.target.track_b_id;
+      recipe = req.target.recipe;
+    }
+
+    const trackA = this.tracks.find((t) => t.id === trackAId);
+    const trackB = this.tracks.find((t) => t.id === trackBId);
+    if (trackA === undefined || trackB === undefined) {
+      return Promise.reject(new Error("Tracks not found for cue bake"));
+    }
+
+    const artA = this.ensureTrackArtifacts(trackA);
+    const artB = this.ensureTrackArtifacts(trackB);
+    const profile: HardwareTargetProfileDto = req.hardware_profile;
+    const hotCap = profile === "rekordbox_desktop" ? 16 : 8;
+    const memCap = 10;
+    const actCap = 1;
+
+    const buildTrackPlan = (
+      track: TrackDto,
+      existingCues: readonly CueRecordDto[],
+      proposedInputs: readonly {
+        kind: ProposedCueBakeItemDto["kind"];
+        beatIndex: number;
+        cue: CueInputDto;
+      }[],
+    ): TrackCueBakePlanDto => {
+      const hotUsed = existingCues.filter((c) => c.slot.kind === "hot").length;
+      const memoryUsed = existingCues.filter((c) => c.slot.kind === "memory").length;
+      const existingActiveLoop = existingCues.find((c) => c.is_active_loop) ?? null;
+      const activeLoopUsed = existingActiveLoop !== null ? 1 : 0;
+      const usedHotSlots = new Set<number>(
+        existingCues
+          .filter(
+            (c): c is CueRecordDto & { slot: { kind: "hot"; index: number } } =>
+              c.slot.kind === "hot",
+          )
+          .map((c) => c.slot.index),
+      );
+      const findFreeHotSlot = (): number | null => {
+        for (let s = 0; s < hotCap; s += 1) {
+          if (!usedHotSlots.has(s)) return s;
+        }
+        return null;
+      };
+
+      const items: ProposedCueBakeItemDto[] = proposedInputs.map((prop, idx) => {
+        const itemId = `bake-${String(track.id)}-${String(idx)}-${String(this.nextPreviewBakeId++)}`;
+        let status: BakeItemStatusDto = { kind: "ready" };
+        let existingCue: CueRecordDto | null = null;
+        let allowedResolutions: BakeResolutionDto[] = ["apply", "skip"];
+        let defaultResolution: BakeResolutionDto = "apply";
+        let suggestedFreeHotSlot: number | null = null;
+
+        if (prop.cue.is_active_loop && existingActiveLoop !== null) {
+          status = {
+            kind: "active_loop_collision",
+            existing_in_time_ms: existingActiveLoop.in_time_ms,
+            existing_comment: existingActiveLoop.comment,
+          };
+          existingCue = existingActiveLoop;
+          allowedResolutions = ["replace_existing", "downgrade_to_memory_loop", "skip"];
+          defaultResolution = "downgrade_to_memory_loop";
+        } else if (prop.cue.slot.kind === "hot") {
+          const slotIdx = prop.cue.slot.index;
+          const colliding =
+            existingCues.find((c) => c.slot.kind === "hot" && c.slot.index === slotIdx) ?? null;
+          if (slotIdx >= hotCap) {
+            suggestedFreeHotSlot = findFreeHotSlot();
+            status = { kind: "cdj_pad_out_of_range", slot_index: slotIdx, max_hot_cues: hotCap };
+            allowedResolutions =
+              suggestedFreeHotSlot !== null ? ["relocate_to_next_free_slot", "skip"] : ["skip"];
+            defaultResolution =
+              suggestedFreeHotSlot !== null ? "relocate_to_next_free_slot" : "skip";
+          } else if (colliding !== null) {
+            suggestedFreeHotSlot = findFreeHotSlot();
+            status = {
+              kind: "hot_cue_slot_overwrite",
+              slot_index: slotIdx,
+              existing_in_time_ms: colliding.in_time_ms,
+              existing_comment: colliding.comment,
+            };
+            existingCue = colliding;
+            allowedResolutions =
+              suggestedFreeHotSlot !== null
+                ? ["replace_existing", "relocate_to_next_free_slot", "skip"]
+                : ["replace_existing", "skip"];
+            defaultResolution =
+              suggestedFreeHotSlot !== null ? "relocate_to_next_free_slot" : "skip";
+          }
+        } else {
+          const nearMem =
+            existingCues.find(
+              (c) => c.slot.kind === "memory" && Math.abs(c.in_time_ms - prop.cue.in_time_ms) <= 5,
+            ) ?? null;
+          if (nearMem !== null) {
+            status = {
+              kind: "memory_cue_time_collision",
+              existing_in_time_ms: nearMem.in_time_ms,
+              existing_comment: nearMem.comment,
+            };
+            existingCue = nearMem;
+            allowedResolutions = ["replace_existing", "skip"];
+            defaultResolution = "skip";
+          } else if (memoryUsed >= memCap) {
+            status = {
+              kind: "slot_cap_exceeded",
+              category: "memory_cue",
+              existing_count: memoryUsed,
+              proposed_count: memoryUsed + 1,
+              cap: memCap,
+            };
+            allowedResolutions = ["skip"];
+            defaultResolution = "skip";
+          }
+        }
+
+        return {
+          item_id: itemId,
+          kind: prop.kind,
+          beat_index: prop.beatIndex,
+          cue: prop.cue,
+          status,
+          existing_cue: existingCue,
+          allowed_resolutions: allowedResolutions,
+          default_resolution: defaultResolution,
+          suggested_free_hot_slot: suggestedFreeHotSlot,
+        };
+      });
+
+      return {
+        track_id: track.id,
+        track_uuid: track.uuid,
+        title: track.title,
+        artist: track.artist,
+        hot_used: hotUsed,
+        hot_cap: hotCap,
+        memory_used: memoryUsed,
+        memory_cap: memCap,
+        active_loop_used: activeLoopUsed,
+        active_loop_cap: actCap,
+        existing_active_loop: existingActiveLoop,
+        has_conflicts: items.some((it) => it.status.kind !== "ready"),
+        items,
+      };
+    };
+
+    const red = REKORDBOX_MEMORY_PALETTE[1];
+    const orange = REKORDBOX_MEMORY_PALETTE[2];
+    const green = REKORDBOX_MEMORY_PALETTE[4];
+    const aqua = REKORDBOX_MEMORY_PALETTE[5];
+
+    const mixOutBeatA = recipe.mix_out_bar_a * 4;
+    const mixOutMsA = this.beatToMs(trackA, artA.grid, mixOutBeatA);
+    const outgoingProposals: {
+      kind: ProposedCueBakeItemDto["kind"];
+      beatIndex: number;
+      cue: CueInputDto;
+    }[] = [];
+
+    if (recipe.outro_loop_a_bars !== null && recipe.outro_loop_a_bars > 0) {
+      const loopBeats = recipe.outro_loop_a_bars * 4;
+      const loopOutMs = this.beatToMs(trackA, artA.grid, mixOutBeatA + loopBeats);
+      outgoingProposals.push({
+        kind: "outro_active_loop",
+        beatIndex: mixOutBeatA,
+        cue: {
+          slot: { kind: "memory" },
+          is_active_loop: true,
+          in_time_ms: mixOutMsA,
+          in_time_us: 0,
+          out_time_ms: Math.max(mixOutMsA + 250, loopOutMs),
+          out_time_us: 0,
+          color:
+            red !== undefined
+              ? { color_id: red.colorId, color_table_index: null, r: red.r, g: red.g, b: red.b }
+              : null,
+          comment: `Outro Loop (${String(loopBeats)} beats)`,
+          loop_fraction: { numerator: loopBeats, denominator: 1 },
+        },
+      });
+    } else {
+      outgoingProposals.push({
+        kind: "mix_out_memory",
+        beatIndex: mixOutBeatA,
+        cue: {
+          slot: { kind: "memory" },
+          is_active_loop: false,
+          in_time_ms: mixOutMsA,
+          in_time_us: 0,
+          out_time_ms: null,
+          out_time_us: 0,
+          color:
+            orange !== undefined
+              ? {
+                  color_id: orange.colorId,
+                  color_table_index: null,
+                  r: orange.r,
+                  g: orange.g,
+                  b: orange.b,
+                }
+              : null,
+          comment: `Mix Out (${recipe.archetype})`,
+          loop_fraction: null,
+        },
+      });
+    }
+
+    const mixInBeatB = recipe.mix_in_bar_b * 4;
+    const mixInMsB = this.beatToMs(trackB, artB.grid, mixInBeatB);
+    const incomingProposals: {
+      kind: ProposedCueBakeItemDto["kind"];
+      beatIndex: number;
+      cue: CueInputDto;
+    }[] = [
+      {
+        kind: "mix_in_memory",
+        beatIndex: mixInBeatB,
+        cue: {
+          slot: { kind: "memory" },
+          is_active_loop: false,
+          in_time_ms: mixInMsB,
+          in_time_us: 0,
+          out_time_ms: null,
+          out_time_us: 0,
+          color:
+            green !== undefined
+              ? {
+                  color_id: green.colorId,
+                  color_table_index: null,
+                  r: green.r,
+                  g: green.g,
+                  b: green.b,
+                }
+              : null,
+          comment: `Mix In (${recipe.archetype})`,
+          loop_fraction: null,
+        },
+      },
+    ];
+
+    if (recipe.bass_swap_offset_bars !== null) {
+      const swapBeatB = mixInBeatB + recipe.bass_swap_offset_bars * 4;
+      incomingProposals.push({
+        kind: "swap_hot_cue",
+        beatIndex: swapBeatB,
+        cue: {
+          slot: { kind: "hot", index: 0 },
+          is_active_loop: false,
+          in_time_ms: this.beatToMs(trackB, artB.grid, swapBeatB),
+          in_time_us: 0,
+          out_time_ms: null,
+          out_time_us: 0,
+          color:
+            aqua !== undefined
+              ? { color_id: 0, color_table_index: 30, r: aqua.r, g: aqua.g, b: aqua.b }
+              : null,
+          comment: "Bass Swap Pivot",
+          loop_fraction: null,
+        },
+      });
+    }
+
+    const plans = [
+      buildTrackPlan(trackA, artA.cues, outgoingProposals),
+      buildTrackPlan(trackB, artB.cues, incomingProposals),
+    ];
+
+    let totalAdding = 0;
+    let totalConflicts = 0;
+    let totalOverCap = 0;
+    for (const plan of plans) {
+      for (const item of plan.items) {
+        if (item.status.kind === "ready") {
+          totalAdding += 1;
+        } else {
+          totalConflicts += 1;
+          if (
+            item.status.kind === "slot_cap_exceeded" ||
+            item.status.kind === "cdj_pad_out_of_range"
+          ) {
+            totalOverCap += 1;
+          }
+        }
+      }
+    }
+
+    const previewId = `preview-${String(this.nextPreviewBakeId++)}`;
+    const preview: BakeCuesPreviewDto = {
+      preview_id: previewId,
+      hardware_profile: profile,
+      tracks: plans,
+      total_adding: totalAdding,
+      total_conflicts: totalConflicts,
+      total_over_cap: totalOverCap,
+    };
+    this.pendingBakePreviews.set(previewId, { preview });
+    return Promise.resolve(preview);
+  }
+
+  confirmBakeCues(req: ConfirmBakeCuesRequestDto): Promise<BakeCuesResultDto> {
+    const pending = this.pendingBakePreviews.get(req.preview_id);
+    if (pending === undefined) {
+      return Promise.reject(new Error(`Bake preview '${req.preview_id}' not found`));
+    }
+
+    const decisionByTrack = new Map<number, Map<string, BakeResolutionDto>>();
+    for (const tr of req.resolutions) {
+      const m = new Map<string, BakeResolutionDto>();
+      for (const d of tr.item_decisions) {
+        m.set(d.item_id, d.resolution);
+      }
+      decisionByTrack.set(tr.track_id, m);
+    }
+
+    let cuesWritten = 0;
+    let cuesReplaced = 0;
+    let cuesRelocated = 0;
+    let cuesDowngraded = 0;
+    let cuesSkipped = 0;
+    const updatedTrackIds: number[] = [];
+
+    for (const trackPlan of pending.preview.tracks) {
+      const existing = [...(this.cues.get(trackPlan.track_id) ?? [])];
+      const decisions = decisionByTrack.get(trackPlan.track_id);
+      let trackTouched = false;
+
+      for (const item of trackPlan.items) {
+        const res = decisions?.get(item.item_id) ?? item.default_resolution;
+        if (res === "skip") {
+          cuesSkipped += 1;
+          continue;
+        }
+
+        if (res === "apply") {
+          existing.push({
+            id: this.nextCueId++,
+            track_id: trackPlan.track_id,
+            ...item.cue,
+          });
+          cuesWritten += 1;
+          trackTouched = true;
+        } else if (res === "replace_existing") {
+          const nextFiltered = existing.filter((c) => {
+            if (item.cue.is_active_loop && c.is_active_loop) return false;
+            if (
+              item.cue.slot.kind === "hot" &&
+              c.slot.kind === "hot" &&
+              c.slot.index === item.cue.slot.index
+            ) {
+              return false;
+            }
+            if (
+              item.cue.slot.kind === "memory" &&
+              c.slot.kind === "memory" &&
+              Math.abs(c.in_time_ms - item.cue.in_time_ms) <= 5
+            ) {
+              return false;
+            }
+            return true;
+          });
+          existing.length = 0;
+          existing.push(...nextFiltered, {
+            id: this.nextCueId++,
+            track_id: trackPlan.track_id,
+            ...item.cue,
+          });
+          cuesWritten += 1;
+          cuesReplaced += 1;
+          trackTouched = true;
+        } else if (res === "relocate_to_next_free_slot") {
+          const targetSlot = item.suggested_free_hot_slot;
+          if (targetSlot !== null) {
+            existing.push({
+              id: this.nextCueId++,
+              track_id: trackPlan.track_id,
+              ...item.cue,
+              slot: { kind: "hot", index: targetSlot },
+            });
+            cuesWritten += 1;
+            cuesRelocated += 1;
+            trackTouched = true;
+          } else {
+            cuesSkipped += 1;
+          }
+        } else {
+          // downgrade_to_memory_loop
+          const orange = REKORDBOX_MEMORY_PALETTE[2];
+          existing.push({
+            id: this.nextCueId++,
+            track_id: trackPlan.track_id,
+            ...item.cue,
+            is_active_loop: false,
+            color:
+              orange !== undefined
+                ? {
+                    color_id: orange.colorId,
+                    color_table_index: null,
+                    r: orange.r,
+                    g: orange.g,
+                    b: orange.b,
+                  }
+                : item.cue.color,
+          });
+          cuesWritten += 1;
+          cuesDowngraded += 1;
+          trackTouched = true;
+        }
+      }
+
+      if (trackTouched) {
+        this.cues.set(trackPlan.track_id, existing);
+        updatedTrackIds.push(trackPlan.track_id);
+      }
+    }
+
+    this.pendingBakePreviews.delete(req.preview_id);
+    return Promise.resolve({
+      cues_written: cuesWritten,
+      cues_replaced: cuesReplaced,
+      cues_relocated: cuesRelocated,
+      cues_downgraded: cuesDowngraded,
+      cues_skipped: cuesSkipped,
+      updated_track_ids: updatedTrackIds,
+    });
+  }
+
+  abortAutomation(groupId: number | null): Promise<number> {
+    const targetGroup = groupId ?? this.activeAutomationGroup;
+    const cancelledRamps = this.activeRamps.filter(
+      (r) => !r.completed && (groupId === null || r.groupId === groupId),
+    ).length;
+    const cancelledActions = this.scheduledActions.filter(
+      (a) => !a.executed && (groupId === null || a.groupId === groupId),
+    ).length;
+
+    if (groupId === null || groupId === this.activeAutomationGroup) {
+      this.activeRamps = [];
+      this.scheduledActions = [];
+      this.activeAutomationGroup = 0;
+    } else {
+      this.activeRamps = this.activeRamps.filter((r) => r.groupId !== groupId);
+      this.scheduledActions = this.scheduledActions.filter((a) => a.groupId !== groupId);
+    }
+
+    if (this.auditionSession !== null && this.auditionSession.status === "playing") {
+      const markAborted = (
+        curves: readonly AutomationCurveSegmentDto[],
+      ): AutomationCurveSegmentDto[] =>
+        curves.map((c) =>
+          c.visual_state === "active" || c.visual_state === "ghost_pending"
+            ? { ...c, visual_state: "aborted" as const }
+            : c,
+        );
+      this.auditionSession = {
+        ...this.auditionSession,
+        status: "aborted",
+        curves_a: markAborted(this.auditionSession.curves_a),
+        curves_b: markAborted(this.auditionSession.curves_b),
+      };
+    }
+
+    if (targetGroup !== 0) {
+      this.automationSequence += 1;
+      this.emitAuditionEvent({
+        kind: "automation_aborted",
+        automation_group_id: targetGroup,
+      });
+    }
+
+    return Promise.resolve(cancelledRamps + cancelledActions);
+  }
+
+  undoLastAutomation(): Promise<UndoAutomationResultDto> {
+    const entry = this.undoStack.pop();
+    if (entry === undefined) {
+      return Promise.resolve({
+        undone: false,
+        label: null,
+        remaining_depth: 0,
+      });
+    }
+
+    this.activeRamps = [];
+    this.scheduledActions = [];
+    this.activeAutomationGroup = 0;
+    this.decks.A = cloneDeckState(entry.snapshot.deckA);
+    this.decks.B = cloneDeckState(entry.snapshot.deckB);
+    this.crossfader = entry.snapshot.crossfader;
+    this.masterGainDb = entry.snapshot.masterGainDb;
+    if (entry.prevSession !== null) {
+      this.auditionSession = entry.prevSession;
+    }
+    this.automationSequence += 1;
+
+    this.emitAuditionEvent({
+      kind: "automation_undone",
+      remaining_depth: this.undoStack.length,
+      label: entry.label,
+    });
+
+    return Promise.resolve({
+      undone: true,
+      label: entry.label,
+      remaining_depth: this.undoStack.length,
+    });
+  }
+
+  onAuditionState(handler: (event: AuditionStateEvent) => void): Promise<() => void> {
+    this.auditionListeners.add(handler);
+    return Promise.resolve(() => {
+      this.auditionListeners.delete(handler);
     });
   }
 
@@ -883,7 +2876,7 @@ export class PreviewBackendAdapter implements OpenDjClient {
       const newId = this.nextTrackId++;
       this.tracks.unshift({
         id: newId,
-        uuid: `00000000-0000-4000-9000-${String(newId).padStart(12, "0")}`,
+        uuid: `00000000-0000-4000-8000-${String(newId).padStart(12, "0")}`,
         file_path: `${path}/Imported_Track_${String(step)}.flac`,
         file_format: "flac",
         file_size_bytes: 42_000_000,
@@ -996,6 +2989,8 @@ export class PreviewBackendAdapter implements OpenDjClient {
     deck.loopActive = false;
     deck.loopInMs = null;
     deck.loopOutMs = null;
+    deck.syncLocked = false;
+    deck.syncAlignDownbeat = false;
 
     return Promise.resolve({
       deck: deckId,
@@ -1045,6 +3040,7 @@ export class PreviewBackendAdapter implements OpenDjClient {
   deckSetPitch(deckId: DeckIdDto, rate: number): Promise<void> {
     const deck = this.decks[deckId];
     deck.playbackRate = Math.max(0.5, Math.min(2.0, rate));
+    this.preemptDeckParam(deckId, "pitch_ratio");
     return Promise.resolve();
   }
 
@@ -1059,6 +3055,18 @@ export class PreviewBackendAdapter implements OpenDjClient {
     if (follower.originalBpmX100 > 0 && leader.originalBpmX100 > 0 && leader.trackId !== null) {
       const targetBpm = leader.originalBpmX100 * leader.playbackRate;
       follower.playbackRate = Math.max(0.5, Math.min(2.0, targetBpm / follower.originalBpmX100));
+    }
+    return Promise.resolve();
+  }
+
+  deckSyncPhase(deckId: DeckIdDto): Promise<void> {
+    const follower = this.decks[deckId];
+    const leader = this.decks[deckId === "A" ? "B" : "A"];
+    if (follower.originalBpmX100 > 0 && leader.originalBpmX100 > 0 && leader.trackId !== null) {
+      const targetBpm = leader.originalBpmX100 * leader.playbackRate;
+      follower.playbackRate = Math.max(0.5, Math.min(2.0, targetBpm / follower.originalBpmX100));
+      follower.syncLocked = true;
+      follower.syncAlignDownbeat = true;
     }
     return Promise.resolve();
   }
@@ -1175,14 +3183,30 @@ export class PreviewBackendAdapter implements OpenDjClient {
 
   mixerSetEq(deckId: DeckIdDto, low: number, mid: number, high: number): Promise<void> {
     const deck = this.decks[deckId];
+    const prevLow = deck.eqLowKill ? -60 : deck.eqLow;
+    const prevMid = deck.eqMidKill ? -60 : deck.eqMid;
+    const prevHigh = deck.eqHighKill ? -60 : deck.eqHigh;
     deck.eqLow = low;
     deck.eqMid = mid;
     deck.eqHigh = high;
+    deck.eqLowKill = low <= -48;
+    deck.eqMidKill = mid <= -48;
+    deck.eqHighKill = high <= -48;
+    if (Math.abs(low - prevLow) > 0.05) this.preemptDeckParam(deckId, "eq_low");
+    if (Math.abs(mid - prevMid) > 0.05) this.preemptDeckParam(deckId, "eq_mid");
+    if (Math.abs(high - prevHigh) > 0.05) this.preemptDeckParam(deckId, "eq_high");
+    return Promise.resolve();
+  }
+
+  mixerSetFilter(deckId: DeckIdDto, value: number): Promise<void> {
+    this.decks[deckId].filterPosition = Math.max(-1, Math.min(1, value));
+    this.preemptDeckParam(deckId, "filter");
     return Promise.resolve();
   }
 
   mixerSetFader(deckId: DeckIdDto, value: number): Promise<void> {
     this.decks[deckId].fader = Math.max(0, Math.min(1, value));
+    this.preemptDeckParam(deckId, "fader");
     return Promise.resolve();
   }
 
@@ -1547,5 +3571,32 @@ export class PreviewBackendAdapter implements OpenDjClient {
 
   pickXmlFile(): Promise<string | null> {
     return Promise.resolve("/Music/OpenDJ/rekordbox.xml");
+  }
+}
+
+export function describeArchetype(archetype: TransitionArchetypeDto): string {
+  switch (archetype) {
+    case "bass_swap":
+      return "Bass Swap";
+    case "vocal_mid_scoop":
+      return "Vocal Scoop";
+    case "outro_active_loop":
+      return "Outro Loop";
+    case "hpf_washout":
+      return "HPF Washout";
+    case "lpf_reveal":
+      return "LPF Reveal";
+    case "drop_swap":
+      return "Drop Swap";
+    case "tempo_glide_blend":
+      return "BPM Glide";
+    case "breakdown_cut":
+      return "Break Cut";
+    case "double_drop":
+      return "Double Drop";
+    case "quick_cut":
+      return "Quick Cut";
+    case "custom":
+      return "Custom";
   }
 }

@@ -1,6 +1,8 @@
-import { Disc3, FolderInput, PanelRight, Upload, Usb, X } from "lucide-react";
+import { Disc3, FolderInput, PanelRight, Sparkles, Upload, Usb, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { AnalysisProgressEvent } from "./bindings";
+import { AuditionBanner } from "./components/AuditionBanner";
+import { BakeCuesModal } from "./components/BakeCuesModal";
 import { CueInspector } from "./components/CueInspector";
 import { DeckPanel } from "./components/DeckPanel";
 import { ImportModal } from "./components/ImportModal";
@@ -9,6 +11,7 @@ import { MixerStrip } from "./components/MixerStrip";
 import { PlaylistSidebar } from "./components/PlaylistSidebar";
 import { StackedWaveforms } from "./components/StackedWaveforms";
 import { SyncManagerModal } from "./components/SyncManagerModal";
+import { TransitionRecipePopover } from "./components/TransitionRecipePopover";
 import { type OpenDjClient, createOpenDjClient } from "./ipc/client";
 import { useStudioState } from "./state/useStudioState";
 import type { KeyNotationMode } from "./utils/music";
@@ -33,6 +36,16 @@ export function App({ client: injectedClient }: AppProps) {
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [dropNotice, setDropNotice] = useState<string | null>(null);
   const [dropProgress, setDropProgress] = useState<AnalysisProgressEvent | null>(null);
+
+  const trackAId = studio.decks.A.detail?.track.id ?? null;
+  const trackBId = studio.decks.B.detail?.track.id ?? null;
+  const canStartAudition = trackAId !== null && trackBId !== null;
+
+  const handleStartAudition = useCallback((): void => {
+    if (trackAId !== null && trackBId !== null) {
+      void studio.audition.startAuditionBlend(trackAId, trackBId);
+    }
+  }, [studio.audition, trackAId, trackBId]);
 
   const handleDroppedPaths = useCallback(
     async (droppedPaths: readonly string[]): Promise<void> => {
@@ -169,11 +182,27 @@ export function App({ client: injectedClient }: AppProps) {
     };
   }, [client, studio]);
 
-  // Global Pro DJ Keyboard Shortcuts (Space / Q / W / 1–8 hot cues / Zoom +/-)
+  // Global Pro DJ & Phase-1 Audition Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (showImport || showSync) {
-        if (event.key === "Escape") {
+      if (event.key === "Escape") {
+        const hasActiveAuto =
+          studio.telemetryRef.current.activeAutomationGroup !== 0 ||
+          studio.audition.session?.status === "playing";
+        if (hasActiveAuto) {
+          event.preventDefault();
+          void studio.audition.abortActiveAutomation();
+          return;
+        }
+        if (studio.audition.showBakeModal) {
+          studio.audition.closeBakeModal();
+          return;
+        }
+        if (studio.audition.showRecipePopover) {
+          studio.audition.setShowRecipePopover(false);
+          return;
+        }
+        if (showImport || showSync) {
           setShowImport(false);
           setShowSync(false);
         }
@@ -188,6 +217,27 @@ export function App({ client: injectedClient }: AppProps) {
           target.tagName === "SELECT" ||
           target.isContentEditable)
       ) {
+        return;
+      }
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        void studio.audition.undoAutomation();
+        return;
+      }
+
+      if (showImport || showSync || studio.audition.showBakeModal) {
+        return;
+      }
+
+      if (
+        (event.key === "r" || event.key === "R") &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        studio.audition.session !== null
+      ) {
+        event.preventDefault();
+        void studio.audition.rewindAudition();
         return;
       }
 
@@ -255,6 +305,17 @@ export function App({ client: injectedClient }: AppProps) {
               </button>
             ))}
           </fieldset>
+
+          <button
+            type="button"
+            className={`btn-ghost btn-sm ${studio.audition.session !== null ? "btn-active-cyan" : ""}`}
+            data-testid="open-audition-btn"
+            disabled={!canStartAudition || studio.audition.busy}
+            onClick={handleStartAudition}
+          >
+            <Sparkles size={14} />
+            <span>Audition Blend</span>
+          </button>
 
           <button
             type="button"
@@ -330,6 +391,56 @@ export function App({ client: injectedClient }: AppProps) {
         </div>
       )}
 
+      {/* Docked Phase-1 Audition Blend Banner & Recipe Popover */}
+      {studio.audition.session !== null && (
+        <AuditionBanner
+          session={studio.audition.session}
+          preview={studio.audition.preview}
+          isDeckPlaying={studio.telemetryUi.deckA.playing || studio.telemetryUi.deckB.playing}
+          hasActiveAutomation={studio.telemetryUi.activeAutomationGroup !== 0}
+          undoAvailable={studio.telemetryUi.undoAvailable}
+          busy={studio.audition.busy}
+          recipePopoverOpen={studio.audition.showRecipePopover}
+          onSelectPreset={(preset) => {
+            void studio.audition.selectPreset(preset);
+          }}
+          onTogglePlay={() => {
+            void studio.audition.togglePlayAudition(studio.telemetryRef.current);
+          }}
+          onRewind={() => {
+            void studio.audition.rewindAudition();
+          }}
+          onToggleTuneRecipe={() => {
+            studio.audition.setShowRecipePopover((prev) => !prev);
+          }}
+          onOpenBakeCues={() => {
+            void studio.audition.openBakeModal();
+          }}
+          onUndo={() => {
+            void studio.audition.undoAutomation();
+          }}
+          onAbort={() => {
+            void studio.audition.abortActiveAutomation();
+          }}
+          onExitRestore={() => {
+            void studio.audition.exitAudition(true);
+          }}
+        />
+      )}
+
+      {studio.audition.session !== null && studio.audition.showRecipePopover && (
+        <TransitionRecipePopover
+          session={studio.audition.session}
+          busy={studio.audition.busy}
+          onUpdateRecipe={(next) => {
+            void studio.audition.updateRecipe(next);
+          }}
+          onClose={() => {
+            studio.audition.setShowRecipePopover(false);
+          }}
+        />
+      )}
+
       {/* Dual-Deck Stacked 120 fps WebGL2 Waveforms */}
       <StackedWaveforms
         decks={studio.decks}
@@ -343,6 +454,8 @@ export function App({ client: injectedClient }: AppProps) {
         }}
         activeDeck={studio.activeDeck}
         onSelectDeck={studio.setActiveDeck}
+        curvesA={studio.audition.session?.curves_a ?? []}
+        curvesB={studio.audition.session?.curves_b ?? []}
       />
 
       {/* Performance Deck A | Center Isolator Mixer | Deck B */}
@@ -353,6 +466,8 @@ export function App({ client: injectedClient }: AppProps) {
           deckState={studio.decks.A}
           telemetry={studio.telemetryUi.deckA}
           keyNotation={studio.keyNotation}
+          canAuditionBlend={canStartAudition}
+          onStartAuditionBlend={handleStartAudition}
           onFocus={() => {
             studio.setActiveDeck("A");
           }}
@@ -364,6 +479,9 @@ export function App({ client: injectedClient }: AppProps) {
           }}
           onSync={() => {
             void studio.syncDeck("A");
+          }}
+          onSyncPhase={() => {
+            void studio.syncDeckPhase("A");
           }}
           onToggleKeyLock={(enabled) => {
             void studio.setDeckKeyLock("A", enabled);
@@ -397,6 +515,7 @@ export function App({ client: injectedClient }: AppProps) {
         <MixerStrip
           deckA={studio.decks.A}
           deckB={studio.decks.B}
+          telemetryRef={studio.telemetryRef}
           telemetry={studio.telemetryUi}
           crossfader={studio.crossfader}
           masterGainDb={studio.masterGainDb}
@@ -405,6 +524,9 @@ export function App({ client: injectedClient }: AppProps) {
           }}
           onToggleEqKill={(deck, band) => {
             void studio.toggleDeckEqKill(deck, band);
+          }}
+          onSetFilter={(deck, val) => {
+            void studio.setDeckFilter(deck, val);
           }}
           onSetFader={(deck, val) => {
             void studio.setDeckFader(deck, val);
@@ -434,6 +556,9 @@ export function App({ client: injectedClient }: AppProps) {
           }}
           onSync={() => {
             void studio.syncDeck("B");
+          }}
+          onSyncPhase={() => {
+            void studio.syncDeckPhase("B");
           }}
           onToggleKeyLock={(enabled) => {
             void studio.setDeckKeyLock("B", enabled);
@@ -503,15 +628,37 @@ export function App({ client: injectedClient }: AppProps) {
         {showInspector && (
           <CueInspector
             selectedDetail={studio.selectedTrackDetail}
+            selectedMir={studio.selectedTrackMir}
             deckADetail={studio.decks.A.detail}
+            deckAMir={studio.decks.A.mir}
             deckBDetail={studio.decks.B.detail}
+            deckBMir={studio.decks.B.mir}
             telemetry={studio.telemetryUi}
             onUpsertCue={studio.upsertTrackCue}
             onDeleteCue={studio.deleteTrackCue}
             onEditBeatGrid={studio.editTrackBeatGrid}
+            onSetTrackBarOne={studio.reanchorTrackBarOne}
+            onSeekDeck={studio.seekDeckFrame}
           />
         )}
       </main>
+
+      {studio.audition.showBakeModal && (
+        <BakeCuesModal
+          profile={studio.audition.bakeProfile}
+          preview={studio.audition.bakePreview}
+          result={studio.audition.bakeResult}
+          loading={studio.audition.bakeLoading}
+          error={studio.audition.bakeError}
+          onChangeProfile={(prof) => {
+            void studio.audition.changeBakeProfile(prof);
+          }}
+          onConfirm={(req) => {
+            void studio.audition.confirmBake(req);
+          }}
+          onClose={studio.audition.closeBakeModal}
+        />
+      )}
 
       {showImport && (
         <ImportModal
