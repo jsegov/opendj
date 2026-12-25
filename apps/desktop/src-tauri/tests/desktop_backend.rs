@@ -39,7 +39,8 @@ use opendj_desktop::commands::cues::{
     delete_cue_service, update_beat_grid_service, upsert_cue_service,
 };
 use opendj_desktop::commands::export::{
-    inspect_volume_dir, preview_usb_export_service, run_usb_export_service,
+    inspect_volume_dir, parse_macos_diskutil_is_external_drive, preview_usb_export_service,
+    run_usb_export_service,
 };
 use opendj_desktop::commands::library::{
     add_tracks_to_playlist_service, create_playlist_service, delete_playlist_service,
@@ -52,7 +53,7 @@ use opendj_desktop::dto::{
     AnalysisProgressEvent, BeatAnalysisModeDto, BeatGridEditOp, CueColorDto, CueInputDto,
     CueSlotDto, DeckIdDto, ExportPhaseDto, ExportRequestDto, ExportWarningDto, FlashProfileDto,
     LoopFractionDto, PlaylistLimitPolicyDto, QuantizeResolutionDto, ReconcilePolicyDto,
-    SortDirectionDto, SortSpecDto, TrackQueryDto, TrackSortColumnDto,
+    SortDirectionDto, SortSpecDto, TrackFileFormatDto, TrackQueryDto, TrackSortColumnDto,
 };
 use opendj_desktop::logging::{
     LOG_BACKUP_FILE_NAME, LOG_FILE_NAME, TeeMakeWriter, prepare_log_file,
@@ -1115,4 +1116,89 @@ fn startup_migrates_inline_artwork_blobs_to_cache_and_compacts_db() -> TestResul
     );
 
     Ok(())
+}
+
+#[test]
+fn specta_enum_variants_match_serde_json_wire_format() -> TestResult {
+    let tmp = tempdir()?;
+    let bindings_path = tmp.path().join("bindings.ts");
+    export_typescript_bindings(&bindings_path)?;
+    let bindings = fs::read_to_string(&bindings_path)?;
+
+    for variant in [FlashProfileDto::Usb3Fat32, FlashProfileDto::HighSpeedSsd] {
+        let wire = serde_json::to_string(&variant)?;
+        assert!(
+            bindings.contains(&wire),
+            "bindings.ts missing serde wire literal {wire} for {variant:?}"
+        );
+    }
+
+    for variant in [
+        TrackFileFormatDto::Mp3,
+        TrackFileFormatDto::Flac,
+        TrackFileFormatDto::Wav,
+        TrackFileFormatDto::Aiff,
+        TrackFileFormatDto::M4aAac,
+        TrackFileFormatDto::M4aAlac,
+        TrackFileFormatDto::Ogg,
+    ] {
+        let wire = serde_json::to_string(&variant)?;
+        assert!(
+            bindings.contains(&wire),
+            "bindings.ts missing serde wire literal {wire} for {variant:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn macos_diskutil_parser_rejects_disk_images_readonly_and_internal_volumes() {
+    let readonly_dmg = "\
+   Volume Name:               Antigravity
+   Protocol:                  Disk Image
+   Media Read-Only:           Yes
+   Volume Read-Only:          Yes (read-only mount flag set)
+   Device Location:           External
+   Removable Media:           Removable
+";
+    assert!(!parse_macos_diskutil_is_external_drive(readonly_dmg));
+
+    let writable_dmg = "\
+   Volume Name:               ScratchImage
+   Protocol:                  Disk Image
+   Media Read-Only:           No
+   Volume Read-Only:          No
+   Device Location:           External
+";
+    assert!(!parse_macos_diskutil_is_external_drive(writable_dmg));
+
+    let internal_volume = "\
+   Volume Name:               Data
+   Protocol:                  Apple Fabric
+   Media Read-Only:           No
+   Volume Read-Only:          No
+   Device Location:           Internal
+";
+    assert!(!parse_macos_diskutil_is_external_drive(internal_volume));
+
+    let usb_stick = "\
+   Volume Name:               PIONEER_USB
+   Protocol:                  USB
+   Media Read-Only:           No
+   Volume Read-Only:          No
+   Device Location:           External
+   Removable Media:           Removable
+";
+    assert!(parse_macos_diskutil_is_external_drive(usb_stick));
+
+    let thunderbolt_ssd = "\
+   Volume Name:               DJ_NVME_SSD
+   Protocol:                  PCI-Express
+   Media Read-Only:           No
+   Volume Read-Only:          No
+   Device Location:           External
+   Removable Media:           Fixed
+";
+    assert!(parse_macos_diskutil_is_external_drive(thunderbolt_ssd));
 }

@@ -1173,7 +1173,7 @@ export type FlashProfileDto =
 /**
  * USB 3.0 FAT32 thumb drive (`Q = 1` strictly sequential streaming).
  */
-"usb_3_fat_32" | 
+"usb3_fat32" | 
 /**
  * High-speed USB 3.2 Gen 2 / `NVMe` portable SSD (`Q = 4` concurrent writers).
  */
@@ -1597,7 +1597,7 @@ export type TrackFileFormatDto =
 /**
  * MP3 audio.
  */
-"mp_3" | 
+"mp3" | 
 /**
  * FLAC lossless audio.
  */
@@ -1613,11 +1613,11 @@ export type TrackFileFormatDto =
 /**
  * M4A AAC audio.
  */
-"m_4a_aac" | 
+"m4a_aac" | 
 /**
  * M4A Apple Lossless audio.
  */
-"m_4a_alac" | 
+"m4a_alac" | 
 /**
  * Ogg Vorbis/Opus audio.
  */

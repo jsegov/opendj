@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, HardDrive, RefreshCw, Usb, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ExportPhaseDto,
   ExportPreviewDto,
@@ -79,13 +79,14 @@ export function SyncManagerModal({ client, playlists, onClose }: SyncManagerModa
   const leafPlaylists = useMemo(() => flattenLeafPlaylists(playlists), [playlists]);
 
   const [volumes, setVolumes] = useState<readonly VolumeInfoDto[]>([]);
+  const knownVolumePathsRef = useRef<ReadonlySet<string>>(new Set());
   const [selectedRoot, setSelectedRoot] = useState<string>("");
   const [selectedPlaylistNames, setSelectedPlaylistNames] = useState<ReadonlySet<string>>(
     () => new Set(leafPlaylists.map((p) => p.name)),
   );
   const [limitPolicy, setLimitPolicy] = useState<PlaylistLimitPolicyDto>("auto_split");
   const [reconcilePolicy, setReconcilePolicy] = useState<ReconcilePolicyDto>("merge_existing");
-  const [flashProfile, setFlashProfile] = useState<FlashProfileDto>("usb_3_fat_32");
+  const [flashProfile, setFlashProfile] = useState<FlashProfileDto>("usb3_fat32");
 
   const [preview, setPreview] = useState<ExportPreviewDto | null>(null);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
@@ -97,10 +98,19 @@ export function SyncManagerModal({ client, playlists, onClose }: SyncManagerModa
   const loadVolumes = useCallback(async (): Promise<void> => {
     try {
       const list = await client.listMountedVolumes();
+      const nextPaths = new Set(list.map((v) => v.mount_path));
+      const prevAutoPaths = knownVolumePathsRef.current;
+      knownVolumePathsRef.current = nextPaths;
       setVolumes(list);
       setSelectedRoot((prev) => {
-        if (prev.length > 0) return prev;
-        return list[0]?.mount_path ?? "";
+        if (prev.length === 0) {
+          return list[0]?.mount_path ?? "";
+        }
+        // If a previously auto-detected USB was unplugged, switch to the next mounted drive or clear.
+        if (prevAutoPaths.has(prev) && !nextPaths.has(prev)) {
+          return list[0]?.mount_path ?? "";
+        }
+        return prev;
       });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -381,7 +391,7 @@ export function SyncManagerModal({ client, playlists, onClose }: SyncManagerModa
                         setFlashProfile(e.target.value as FlashProfileDto);
                       }}
                     >
-                      <option value="usb_3_fat_32">USB 3.0 FAT32 (Sequential Q=1)</option>
+                      <option value="usb3_fat32">USB 3.0 FAT32 (Sequential Q=1)</option>
                       <option value="high_speed_ssd">High-Speed SSD (Parallel Q=4)</option>
                     </select>
                   </label>

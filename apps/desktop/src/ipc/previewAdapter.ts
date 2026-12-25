@@ -135,7 +135,7 @@ const KEY_PAIRS: readonly (readonly [string, string])[] = [
   ["11B", "A"],
 ];
 
-const FORMATS: readonly TrackFileFormatDto[] = ["flac", "wav", "aiff", "mp_3", "m_4a_aac"];
+const FORMATS: readonly TrackFileFormatDto[] = ["flac", "wav", "aiff", "mp3", "m4a_aac"];
 
 interface SimulatedDeckState {
   trackId: number | null;
@@ -367,7 +367,7 @@ export class PreviewBackendAdapter implements OpenDjClient {
       this.tracks.push({
         id,
         uuid: `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`,
-        file_path: `/Music/OpenDJ/${artist}/${title}.${format === "mp_3" ? "mp3" : format}`,
+        file_path: `/Music/OpenDJ/${artist}/${title}.${format === "mp3" ? "mp3" : format}`,
         file_format: format,
         file_size_bytes: 38_000_000 + (i % 25) * 1_500_000,
         title,
@@ -380,7 +380,7 @@ export class PreviewBackendAdapter implements OpenDjClient {
         duration_ms: durationMs,
         sample_rate_hz: 44_100,
         channels: 2,
-        bitrate_kbps: format === "mp_3" ? 320 : 1411,
+        bitrate_kbps: format === "mp3" ? 320 : 1411,
         bpm,
         bpm_x100: Math.round(bpm * 100),
         key_camelot: keyPair[0],

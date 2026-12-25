@@ -124,6 +124,7 @@ impl From<QuantizeResolutionDto> for QuantizeResolution {
 #[serde(rename_all = "snake_case")]
 pub enum TrackFileFormatDto {
     /// MP3 audio.
+    #[serde(rename = "mp3")]
     Mp3,
     /// FLAC lossless audio.
     Flac,
@@ -132,8 +133,10 @@ pub enum TrackFileFormatDto {
     /// AIFF PCM audio.
     Aiff,
     /// M4A AAC audio.
+    #[serde(rename = "m4a_aac")]
     M4aAac,
     /// M4A Apple Lossless audio.
+    #[serde(rename = "m4a_alac")]
     M4aAlac,
     /// Ogg Vorbis/Opus audio.
     Ogg,
@@ -1082,8 +1085,10 @@ impl From<ReconcilePolicy> for ReconcilePolicyDto {
 pub enum FlashProfileDto {
     /// USB 3.0 FAT32 thumb drive (`Q = 1` strictly sequential streaming).
     #[default]
+    #[serde(rename = "usb3_fat32")]
     Usb3Fat32,
     /// High-speed USB 3.2 Gen 2 / `NVMe` portable SSD (`Q = 4` concurrent writers).
+    #[serde(rename = "high_speed_ssd")]
     HighSpeedSsd,
 }
 

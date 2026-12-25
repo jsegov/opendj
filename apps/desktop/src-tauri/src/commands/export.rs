@@ -44,7 +44,8 @@ pub fn inspect_volume_dir(mount_path: &Path) -> Option<VolumeInfoDto> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| mount_path.display().to_string());
 
-    let (total_bytes, free_bytes) = query_volume_space(mount_path).unwrap_or((0, 0));
+    let (total_bytes, free_bytes) =
+        query_volume_space(mount_path).map_or((0, 0), |info| (info.total_bytes, info.free_bytes));
 
     let pdb_path = drive_rel_to_host_path(mount_path, EXPORT_PDB_DRIVE_PATH).ok();
     let manifest_path = drive_rel_to_host_path(mount_path, MANIFEST_DRIVE_PATH).ok();
@@ -98,6 +99,9 @@ pub fn list_mounted_volumes_service() -> Result<Vec<VolumeInfoDto>> {
             {
                 continue;
             }
+            if !is_exportable_external_volume(&path) {
+                continue;
+            }
             if let Some(info) = inspect_volume_dir(&path) {
                 volumes.push(info);
             }
@@ -108,9 +112,97 @@ pub fn list_mounted_volumes_service() -> Result<Vec<VolumeInfoDto>> {
     Ok(volumes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VolumeSpaceInfo {
+    total_bytes: u64,
+    free_bytes: u64,
+    read_only: bool,
+}
+
+fn is_exportable_external_volume(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let Some(space) = query_volume_space(path) else {
+        return false;
+    };
+    if space.read_only || space.total_bytes == 0 {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        is_macos_physical_external_volume(path)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_physical_external_volume(path: &Path) -> bool {
+    let Ok(output) = std::process::Command::new("/usr/sbin/diskutil")
+        .arg("info")
+        .arg(path)
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_macos_diskutil_is_external_drive(&stdout)
+}
+
+/// Parses `diskutil info <mount_point>` output and returns `true` only for writable, physical
+/// external drives (USB flash drives, SD cards, Thunderbolt/USB-C SSDs), rejecting virtual `.dmg`
+/// disk images, read-only mounts, and internal system partitions.
+#[must_use]
+pub fn parse_macos_diskutil_is_external_drive(diskutil_output: &str) -> bool {
+    let mut protocol: Option<&str> = None;
+    let mut device_location: Option<&str> = None;
+    let mut volume_read_only = false;
+    let mut media_read_only = false;
+
+    for line in diskutil_output.lines() {
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        match key {
+            "Protocol" => protocol = Some(val),
+            "Device Location" => device_location = Some(val),
+            "Volume Read-Only" => {
+                volume_read_only = val.to_ascii_lowercase().starts_with("yes");
+            }
+            "Media Read-Only" => {
+                media_read_only = val.to_ascii_lowercase().starts_with("yes");
+            }
+            _ => {}
+        }
+    }
+
+    if volume_read_only || media_read_only {
+        return false;
+    }
+
+    if let Some(proto) = protocol {
+        let proto_lower = proto.to_ascii_lowercase();
+        if proto_lower.contains("disk image") || proto_lower.contains("virtual") {
+            return false;
+        }
+    }
+
+    device_location.is_some_and(|loc| loc.eq_ignore_ascii_case("External"))
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn query_volume_space(path: &Path) -> Option<(u64, u64)> {
+fn query_volume_space(path: &Path) -> Option<VolumeSpaceInfo> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -137,15 +229,17 @@ fn query_volume_space(path: &Path) -> Option<(u64, u64)> {
     let total_blocks = u64::from(stat.f_blocks);
     #[allow(clippy::useless_conversion)]
     let avail_blocks = u64::from(stat.f_bavail);
+    let read_only = (stat.f_flag & libc::ST_RDONLY) != 0;
 
-    Some((
-        total_blocks.saturating_mul(block_size),
-        avail_blocks.saturating_mul(block_size),
-    ))
+    Some(VolumeSpaceInfo {
+        total_bytes: total_blocks.saturating_mul(block_size),
+        free_bytes: avail_blocks.saturating_mul(block_size),
+        read_only,
+    })
 }
 
 #[cfg(not(unix))]
-fn query_volume_space(_path: &Path) -> Option<(u64, u64)> {
+fn query_volume_space(_path: &Path) -> Option<VolumeSpaceInfo> {
     None
 }
 
@@ -156,6 +250,12 @@ fn query_volume_space(_path: &Path) -> Option<(u64, u64)> {
 /// Builds an [`ExportConfig`] from an [`ExportRequestDto`] after validating `target_root`.
 fn build_export_config(state: &AppState, request: &ExportRequestDto) -> Result<ExportConfig> {
     let target_root = validate_export_target_path(&request.target_root)?;
+    if query_volume_space(&target_root).is_some_and(|info| info.read_only) {
+        return Err(BackendError::InvalidArgument(format!(
+            "target volume '{}' is mounted read-only and cannot be used for USB export",
+            target_root.display()
+        )));
+    }
     let mut cfg = ExportConfig::new(target_root, state.anlz_cache_dir().to_path_buf());
     cfg.playlist_names.clone_from(&request.playlist_names);
     cfg.playlist_limit_policy = request.playlist_limit_policy.into();
