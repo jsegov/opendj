@@ -265,6 +265,8 @@ fn write_local_anlz_triplet(
             None
         },
         vocal_presence: None,
+        mir_features: None,
+        phrases: Vec::new(),
     };
 
     let (prefix, rest) = track_uuid.local_anlz_shard();

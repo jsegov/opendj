@@ -8,6 +8,7 @@ members = [
   "crates/opendj-db",
   "crates/opendj-audio",
   "crates/opendj-export",
+  "crates/opendj-planner",
   "apps/cli",
   "apps/desktop/src-tauri",
 ]
@@ -27,6 +28,7 @@ opendj-analyzer = { path = "crates/opendj-analyzer", version = "0.1.0" }
 opendj-db = { path = "crates/opendj-db", version = "0.1.0" }
 opendj-audio = { path = "crates/opendj-audio", version = "0.1.0" }
 opendj-export = { path = "crates/opendj-export", version = "0.1.0" }
+opendj-planner = { path = "crates/opendj-planner", version = "0.1.0" }
 assert_no_alloc = { version = "1.1", default-features = false }
 bytes = "1.12"
 cc = "1.14"

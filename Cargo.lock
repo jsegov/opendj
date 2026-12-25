@@ -3042,6 +3042,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendj-planner"
+version = "0.1.0"
+dependencies = [
+ "opendj-core",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

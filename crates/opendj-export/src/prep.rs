@@ -540,6 +540,8 @@ pub fn prepare_single_anlz(job: &AnlzPrepJob<'_>) -> Result<PreparedAnlzPayload>
         seek_table: None,
         song_structure: None,
         vocal_presence: None,
+        mir_features: None,
+        phrases: Vec::new(),
     };
 
     let raw_dat = AnlzFile::build_dat(&bundle)?.to_bytes()?;

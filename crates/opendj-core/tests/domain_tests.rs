@@ -602,6 +602,8 @@ fn track_metadata_and_analysis_bundle_serde_roundtrip() -> TestResult {
             sample_rate_hz: 22_050,
             levels: vec![0, 1, 2, 3, 4],
         }),
+        mir_features: None,
+        phrases: Vec::new(),
     };
     bundle.validate()?;
     assert_eq!(PVBR_ENTRY_COUNT, 401);

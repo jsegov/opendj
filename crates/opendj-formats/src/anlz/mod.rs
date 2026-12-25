@@ -934,6 +934,8 @@ mod tests {
                 sample_rate_hz: 22_050,
                 levels: vec![0, 1, 2, 3, 4, 2, 0],
             }),
+            mir_features: None,
+            phrases: Vec::new(),
         })
     }
 
@@ -1055,6 +1057,8 @@ mod tests {
                 }],
             }),
             vocal_presence: None,
+            mir_features: None,
+            phrases: Vec::new(),
         };
 
         let local_dat = AnlzFile::build_dat(&bundle)?.to_bytes()?;

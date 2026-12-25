@@ -140,6 +140,8 @@ pub fn analyze_decoder_with_tracker(
         seek_table: inline.seek_table,
         song_structure: None,
         vocal_presence: None,
+        mir_features: None,
+        phrases: Vec::new(),
     };
     bundle.validate()?;
     Ok(bundle)

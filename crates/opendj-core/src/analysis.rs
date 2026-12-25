@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AudioHash, BeatGrid, CoreError, Cue, MusicalKey, SeekTable, TrackId, WaveformSet};
+use crate::{
+    AudioHash, BeatGrid, CoreError, Cue, MusicalKey, SeekTable, TrackId, TrackMirFeatures,
+    TrackPhrase, WaveformSet,
+};
 
 /// Song structure mood classification (`PSSI +0x12`) selecting the phrase label vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -151,8 +154,8 @@ impl VocalPresence {
 }
 
 /// Complete per-track analysis payload uniting beatgrid, key, loudness, waveforms, cues,
-/// seek tables, song structure, and vocal presence.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// seek tables, song structure, vocal presence, MIR features, and segmented phrases.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AnalysisBundle {
     /// Stable track identifier.
     pub track_id: TrackId,
@@ -180,13 +183,20 @@ pub struct AnalysisBundle {
     pub song_structure: Option<SongStructure>,
     /// Optional per-frame vocal presence (`PVDI`).
     pub vocal_presence: Option<VocalPresence>,
+    /// Optional Pass-1 MIR descriptors and beat-feature cache (`track_mir_features`).
+    #[serde(default)]
+    pub mir_features: Option<TrackMirFeatures>,
+    /// Optional segmented 0-indexed musical phrases (`track_phrases`).
+    #[serde(default)]
+    pub phrases: Vec<TrackPhrase>,
 }
 
 impl AnalysisBundle {
     /// Validates all nested domain invariants in this bundle.
     ///
     /// # Errors
-    /// Returns the first [`CoreError`] encountered across beatgrid, waveforms, cues, or vocal data.
+    /// Returns the first [`CoreError`] encountered across beatgrid, waveforms, cues, vocal data,
+    /// MIR features, or phrases.
     pub fn validate(&self) -> Result<(), CoreError> {
         if let Some(grid) = &self.beat_grid {
             grid.validate()?;
@@ -197,6 +207,12 @@ impl AnalysisBundle {
         }
         if let Some(vocal) = &self.vocal_presence {
             vocal.validate()?;
+        }
+        if let Some(mir) = &self.mir_features {
+            mir.validate()?;
+        }
+        for phrase in &self.phrases {
+            phrase.validate()?;
         }
         Ok(())
     }

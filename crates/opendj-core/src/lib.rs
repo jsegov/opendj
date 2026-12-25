@@ -4,17 +4,22 @@
 //! exact rekordbox 7 / `DeviceSQL` wire contracts without leaking binary parsing concerns.
 
 pub mod analysis;
+pub mod automation;
 pub mod beatgrid;
 pub mod cue;
 pub mod error;
 pub mod id;
 pub mod key;
+pub mod mir;
 pub mod playlist;
 pub mod track;
 pub mod waveform;
 
 pub use analysis::{
     AnalysisBundle, LoudnessInfo, PhraseEntry, PhraseMood, SongStructure, VocalPresence,
+};
+pub use automation::{
+    AutomationGroupId, DeckAutomationParam, EqBand, RampCurve, VOICE_DUCK_GROUP_ID,
 };
 pub use beatgrid::{BeatAnalysisMode, BeatEntry, BeatGrid};
 pub use cue::{
@@ -25,6 +30,14 @@ pub use cue::{
 pub use error::CoreError;
 pub use id::{AudioHash, TrackId};
 pub use key::{KeyNotation, MusicalKey};
+pub use mir::{
+    ATONAL_TONAL_STRENGTH_THRESHOLD_X1000, BAR_ONE_CHECK_CONFIDENCE_THRESHOLD,
+    BEAT_FEATURE_BYTES_V1, BEAT_FEATURES_BLOB_VERSION_V1, BEAT_FEATURES_HEADER_BYTES,
+    BeatFeatureFrame, CHROMA_BINS, CHROMA_BLOB_BYTES, CURRENT_MIR_VERSION, EmbeddingQuant,
+    EmbeddingScope, FunctionalRole, MirPhraseSummaryPatch, PhraseLabel, TrackMirFeatures,
+    TrackPhrase, VocalClass, VocalSource, energy_100_to_1_10, pack_beat_features, pack_chroma,
+    unpack_beat_features, unpack_chroma, validate_beat_features_blob,
+};
 pub use playlist::{LEGACY_DEVICESQL_MAX_PLAYLIST_TRACKS, PlaylistNode};
 pub use track::{TrackFileFormat, TrackMetadata};
 pub use waveform::{
