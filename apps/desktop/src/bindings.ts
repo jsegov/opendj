@@ -1201,15 +1201,23 @@ export type AiSettingsStatusDto = {
  */
 provider: AiProviderKindDto; 
 /**
- * Primary model for the root Set IDE orchestrator (e.g., `"gemini-2.5-pro"`).
+ * Primary model for the root Set IDE orchestrator (e.g., `"gemini-4-neon"`).
  */
 primary_model: string; 
 /**
- * Fast model for bounded parallel subagent fan-out (e.g., `"gemini-2.5-flash"`).
+ * Thinking effort level for the primary orchestrator (`medium` default on Gemini 4 Neon).
+ */
+primary_thinking_level: AiThinkingLevelDto; 
+/**
+ * Fast model for bounded parallel subagent fan-out (e.g., `"gemini-helium"`).
  */
 fast_model: string; 
 /**
- * Voice model reserved for Phase 3 Gemini Live set-prep sessions.
+ * Thinking effort level for fast parallel subagents (`low` default on Gemini Helium).
+ */
+fast_thinking_level: AiThinkingLevelDto; 
+/**
+ * Voice model reserved for Phase 3 Gemini Live set-prep sessions (`"gemini-live-1"`).
  */
 voice_model: string; 
 /**
@@ -1276,6 +1284,35 @@ export type AiSpanStatusDto =
  * Span was intentionally skipped by policy or hook (`"skipped"`).
  */
 "skipped"
+/**
+ * Configurable reasoning / thinking effort tier applied via Rig `GenerationOptions::reasoning`
+ * (e.g., Gemini `thinkingConfig.thinkingLevel`).
+ */
+export type AiThinkingLevelDto = 
+/**
+ * Defer to the model's built-in default thinking level.
+ */
+"default" | 
+/**
+ * Minimal reasoning (fast Helium/Flash-Lite tier; not supported on Gemini 4 Neon).
+ */
+"minimal" | 
+/**
+ * Low reasoning effort (fast interactive turns & parallel fan-out).
+ */
+"low" | 
+/**
+ * Medium reasoning effort (balanced default for Gemini 4 Neon).
+ */
+"medium" | 
+/**
+ * High reasoning effort for deeper multi-step set engineering.
+ */
+"high" | 
+/**
+ * Extra-high reasoning effort.
+ */
+"xhigh"
 /**
  * Complete trace waterfall inspection payload returned by `get_ai_trace_detail`.
  */
@@ -5573,9 +5610,17 @@ provider: AiProviderKindDto;
  */
 primary_model: string | null; 
 /**
+ * Optional updated primary model thinking level.
+ */
+primary_thinking_level: AiThinkingLevelDto | null; 
+/**
  * Optional updated fast subagent model identifier.
  */
 fast_model: string | null; 
+/**
+ * Optional updated fast subagent thinking level.
+ */
+fast_thinking_level: AiThinkingLevelDto | null; 
 /**
  * Optional updated voice model identifier.
  */

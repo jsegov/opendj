@@ -12,7 +12,8 @@ use opendj_core::AiProviderKind;
 use rig_agent::AgentBuilder;
 use rig_agent::handlers::Handlers;
 use rig_core::completion::{
-    CompletionRequest, CompletionResponse, FinishReason, ModelRef, ProviderCapabilities, Usage,
+    CompletionRequest, CompletionResponse, FinishReason, GenerationOptions, ModelRef,
+    OnUnsupported, ProviderCapabilities, Usage,
 };
 use rig_core::effect::{
     Answered, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey, family,
@@ -265,10 +266,26 @@ impl LlmBackend for RigLlmBackend {
             }
         };
 
-        Ok(builder
+        let thinking_level = if owner == "root" {
+            self.config.primary_thinking_level
+        } else {
+            self.config.fast_thinking_level
+        };
+
+        let mut configured = builder
             .owner(owner)
             .name(owner)
-            .record_content_telemetry(self.config.record_content_telemetry))
+            .record_content_telemetry(self.config.record_content_telemetry);
+
+        if let Some(effort) = thinking_level.to_rig_effort() {
+            configured = configured.options(
+                GenerationOptions::new()
+                    .reasoning(effort)
+                    .on_unsupported(OnUnsupported::Ignore),
+            );
+        }
+
+        Ok(configured)
     }
 }
 

@@ -186,9 +186,11 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
         case "delete_ai_api_key":
           return {
             provider: "gemini",
-            primary_model: "gemini-2.5-pro",
-            fast_model: "gemini-2.5-flash",
-            voice_model: "gemini-2.5-flash-native-audio-preview-12-2025",
+            primary_model: "gemini-4-neon",
+            primary_thinking_level: "medium",
+            fast_model: "gemini-helium",
+            fast_thinking_level: "low",
+            voice_model: "gemini-live-1",
             base_url: null,
             enable_context_cache: true,
             otlp_endpoint: null,
@@ -229,7 +231,9 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
     await client.updateAiSettings({
       provider: "gemini",
       primary_model: null,
+      primary_thinking_level: "medium",
       fast_model: null,
+      fast_thinking_level: "low",
       voice_model: null,
       base_url: null,
       clear_base_url: null,

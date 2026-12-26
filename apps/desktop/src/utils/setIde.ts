@@ -2,6 +2,7 @@ import type {
   AiFeedbackTagDto,
   AiProviderKindDto,
   AiSpanKindDto,
+  AiThinkingLevelDto,
   AiTraceSpanDto,
   SetLengthTargetDto,
   TransitionArchetypeDto,
@@ -18,35 +19,55 @@ export const DURATION_PRESETS: readonly { readonly minutes: number; readonly lab
   { minutes: 480, label: "8h" },
 ];
 
+export const THINKING_LEVEL_OPTIONS: readonly {
+  readonly level: AiThinkingLevelDto;
+  readonly label: string;
+}[] = [
+  { level: "default", label: "Model Default" },
+  { level: "minimal", label: "Minimal (Helium / Flash-Lite)" },
+  { level: "low", label: "Low" },
+  { level: "medium", label: "Medium" },
+  { level: "high", label: "High" },
+  { level: "xhigh", label: "Extra High (xhigh)" },
+];
+
 export const AI_PROVIDER_META: readonly {
   readonly kind: AiProviderKindDto;
   readonly label: string;
   readonly defaultPrimary: string;
+  readonly defaultPrimaryThinking: AiThinkingLevelDto;
   readonly defaultFast: string;
+  readonly defaultFastThinking: AiThinkingLevelDto;
   readonly defaultVoice: string;
   readonly requiresKey: boolean;
 }[] = [
   {
     kind: "gemini",
     label: "Gemini (BYOK)",
-    defaultPrimary: "gemini-2.5-pro",
-    defaultFast: "gemini-2.5-flash",
-    defaultVoice: "gemini-2.5-flash-native-audio-preview-12-2025",
+    defaultPrimary: "gemini-4-neon",
+    defaultPrimaryThinking: "medium",
+    defaultFast: "gemini-helium",
+    defaultFastThinking: "low",
+    defaultVoice: "gemini-live-1",
     requiresKey: true,
   },
   {
     kind: "anthropic",
     label: "Anthropic",
     defaultPrimary: "claude-sonnet-4-5",
+    defaultPrimaryThinking: "default",
     defaultFast: "claude-haiku-4-5",
-    defaultVoice: "gemini-2.5-flash-native-audio-preview-12-2025",
+    defaultFastThinking: "default",
+    defaultVoice: "gemini-live-1",
     requiresKey: true,
   },
   {
     kind: "openai",
     label: "OpenAI",
     defaultPrimary: "gpt-4.1",
+    defaultPrimaryThinking: "default",
     defaultFast: "gpt-4.1-mini",
+    defaultFastThinking: "default",
     defaultVoice: "gpt-4o-realtime-preview",
     requiresKey: true,
   },
@@ -54,7 +75,9 @@ export const AI_PROVIDER_META: readonly {
     kind: "local_openai_compat",
     label: "Local OpenAI-Compat",
     defaultPrimary: "qwen2.5:14b",
+    defaultPrimaryThinking: "default",
     defaultFast: "qwen2.5:7b",
+    defaultFastThinking: "default",
     defaultVoice: "local-voice",
     requiresKey: false,
   },
@@ -62,7 +85,9 @@ export const AI_PROVIDER_META: readonly {
     kind: "mock",
     label: "Mock (Zero-Network)",
     defaultPrimary: "mock-set-ide-v1",
+    defaultPrimaryThinking: "default",
     defaultFast: "mock-critic-v1",
+    defaultFastThinking: "default",
     defaultVoice: "mock-voice-v1",
     requiresKey: false,
   },

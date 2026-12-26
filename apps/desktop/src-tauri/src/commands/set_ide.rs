@@ -1228,7 +1228,9 @@ pub fn get_ai_settings_service(state: &AppState) -> Result<AiSettingsStatusDto> 
     Ok(AiSettingsStatusDto {
         provider: cfg.provider.into(),
         primary_model: cfg.primary_model,
+        primary_thinking_level: cfg.primary_thinking_level.into(),
         fast_model: cfg.fast_model,
+        fast_thinking_level: cfg.fast_thinking_level.into(),
         voice_model: cfg.voice_model,
         base_url: cfg.base_url,
         enable_context_cache: cfg.enable_context_cache,
@@ -1254,8 +1256,14 @@ pub fn update_ai_settings_service(
     if let Some(ref model) = req.primary_model {
         model.trim().clone_into(&mut cfg.primary_model);
     }
+    if let Some(level) = req.primary_thinking_level {
+        cfg.primary_thinking_level = level.into();
+    }
     if let Some(ref model) = req.fast_model {
         model.trim().clone_into(&mut cfg.fast_model);
+    }
+    if let Some(level) = req.fast_thinking_level {
+        cfg.fast_thinking_level = level.into();
     }
     if let Some(ref model) = req.voice_model {
         model.trim().clone_into(&mut cfg.voice_model);
@@ -1295,7 +1303,9 @@ pub fn update_ai_settings_service(
     tracing::info!(
         provider = %provider,
         primary_model = %cfg.primary_model,
+        primary_thinking_level = cfg.primary_thinking_level.as_str(),
         fast_model = %cfg.fast_model,
+        fast_thinking_level = cfg.fast_thinking_level.as_str(),
         enable_context_cache = cfg.enable_context_cache,
         has_otlp_endpoint = cfg.otlp_endpoint.is_some(),
         api_key_updated,

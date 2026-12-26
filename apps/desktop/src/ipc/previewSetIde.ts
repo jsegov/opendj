@@ -435,9 +435,11 @@ export class PreviewSetIdeEngine {
 
   // Non-secret settings + write-only secret map (NEVER echoed in AiSettingsStatusDto!)
   private aiProvider: AiProviderKindDto = "gemini";
-  private primaryModel = "gemini-2.5-pro";
-  private fastModel = "gemini-2.5-flash";
-  private voiceModel = "gemini-2.5-flash-native-audio-preview-12-2025";
+  private primaryModel = "gemini-4-neon";
+  private primaryThinkingLevel: AiSettingsStatusDto["primary_thinking_level"] = "medium";
+  private fastModel = "gemini-helium";
+  private fastThinkingLevel: AiSettingsStatusDto["fast_thinking_level"] = "low";
+  private voiceModel = "gemini-live-1";
   private baseUrl: string | null = null;
   private enableContextCache = true;
   private otlpEndpoint: string | null = null;
@@ -503,7 +505,7 @@ export class PreviewSetIdeEngine {
         status: "ok",
         attributes_json: JSON.stringify({
           "gen_ai.system": "gemini",
-          "gen_ai.request.model": "gemini-2.5-pro",
+          "gen_ai.request.model": "gemini-4-neon",
           "opendj.plan_id": solved.id,
           "opendj.style_profile": solved.style_profile_id,
         }),
@@ -522,10 +524,10 @@ export class PreviewSetIdeEngine {
         trace_id: traceId,
         parent_span_id: rootSpanId,
         span_kind: "llm_call",
-        name: "gemini-2.5-pro",
+        name: "gemini-4-neon",
         status: "ok",
         attributes_json: JSON.stringify({
-          "gen_ai.request.model": "gemini-2.5-pro",
+          "gen_ai.request.model": "gemini-4-neon",
           "gen_ai.usage.cached_tokens": 920,
           "gemini.thought_signature_present": true,
         }),
@@ -570,7 +572,7 @@ export class PreviewSetIdeEngine {
         name: "critic:pacing",
         status: "ok",
         attributes_json: JSON.stringify({
-          "gen_ai.request.model": "gemini-2.5-flash",
+          "gen_ai.request.model": "gemini-helium",
           "opendj.fanout.semaphore_permits": 5,
         }),
         input_json: JSON.stringify({ acts: solved.acts.length, slots: solved.slots.length }),
@@ -592,7 +594,7 @@ export class PreviewSetIdeEngine {
         name: "critic:cultural_coherence",
         status: "ok",
         attributes_json: JSON.stringify({
-          "gen_ai.request.model": "gemini-2.5-flash",
+          "gen_ai.request.model": "gemini-helium",
           "opendj.clap.embeddings_used": true,
         }),
         input_json: JSON.stringify({ style_profile_id: "house_marathon" }),
@@ -635,7 +637,7 @@ export class PreviewSetIdeEngine {
         plan_id: solved.id,
         turn_id: "turn-seed-0001",
         provider: "gemini",
-        model: "gemini-2.5-pro",
+        model: "gemini-4-neon",
         status: "ok",
         prompt_summary: solved.prompt,
         context_hash: "a7c9e2f108b4d63e11209c44fa08931d",
@@ -2300,7 +2302,9 @@ export class PreviewSetIdeEngine {
     return {
       provider: this.aiProvider,
       primary_model: this.primaryModel,
+      primary_thinking_level: this.primaryThinkingLevel,
       fast_model: this.fastModel,
+      fast_thinking_level: this.fastThinkingLevel,
       voice_model: this.voiceModel,
       base_url: this.baseUrl,
       enable_context_cache: this.enableContextCache,
@@ -2314,8 +2318,14 @@ export class PreviewSetIdeEngine {
     if (request.primary_model !== null && request.primary_model.trim().length > 0) {
       this.primaryModel = request.primary_model.trim();
     }
+    if (request.primary_thinking_level !== null) {
+      this.primaryThinkingLevel = request.primary_thinking_level;
+    }
     if (request.fast_model !== null && request.fast_model.trim().length > 0) {
       this.fastModel = request.fast_model.trim();
+    }
+    if (request.fast_thinking_level !== null) {
+      this.fastThinkingLevel = request.fast_thinking_level;
     }
     if (request.voice_model !== null && request.voice_model.trim().length > 0) {
       this.voiceModel = request.voice_model.trim();

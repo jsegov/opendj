@@ -79,9 +79,9 @@ use opendj_desktop::commands::traces::{
 };
 use opendj_desktop::commands::waveforms::get_track_waveforms_bytes;
 use opendj_desktop::dto::{
-    AiFeedbackTagDto, AiProviderKindDto, AiSpanKindDto, AiSpanStatusDto, AiTraceSourceDto,
-    AiTraceStatusDto, AnalysisProgressEvent, ApplySetProposalRequest, ArcShapeDto,
-    AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto, BakeCuesTargetDto,
+    AiFeedbackTagDto, AiProviderKindDto, AiSpanKindDto, AiSpanStatusDto, AiThinkingLevelDto,
+    AiTraceSourceDto, AiTraceStatusDto, AnalysisProgressEvent, ApplySetProposalRequest,
+    ArcShapeDto, AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto, BakeCuesTargetDto,
     BakeItemDecisionDto, BakeItemStatusDto, BakeResolutionDto, BeatAnalysisModeDto, BeatGridEditOp,
     CancelSetIdeTurnRequest, ClarifyingQuestionBatchDto, ConfirmBakeCuesRequestDto,
     CreateSetPlanRequest, CueCapCategoryDto, CueColorDto, CueInputDto, CueSlotDto,
@@ -1498,6 +1498,16 @@ fn assert_serde_specta_enum_parity() -> TestResult {
         AiProviderKindDto::OpenAi,
         AiProviderKindDto::LocalOpenAiCompat,
         AiProviderKindDto::Mock,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiThinkingLevelDto::Default,
+        AiThinkingLevelDto::Minimal,
+        AiThinkingLevelDto::Low,
+        AiThinkingLevelDto::Medium,
+        AiThinkingLevelDto::High,
+        AiThinkingLevelDto::XHigh,
     ] {
         check(serde_json::to_string(&v)?, &format!("{v:?}"));
     }
@@ -3237,8 +3247,10 @@ async fn phase2_ai_settings_keychain_secret_hygiene_traces_feedback_and_eval_exp
         &state,
         &UpdateAiSettingsRequest {
             provider: AiProviderKindDto::Gemini,
-            primary_model: Some("gemini-2.5-pro".to_owned()),
-            fast_model: Some("gemini-2.5-flash".to_owned()),
+            primary_model: Some("gemini-4-neon".to_owned()),
+            primary_thinking_level: Some(AiThinkingLevelDto::Medium),
+            fast_model: Some("gemini-helium".to_owned()),
+            fast_thinking_level: Some(AiThinkingLevelDto::Low),
             voice_model: None,
             base_url: None,
             clear_base_url: None,

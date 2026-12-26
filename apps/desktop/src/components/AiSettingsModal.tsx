@@ -3,12 +3,13 @@ import { useEffect, useState } from "react";
 import type {
   AiProviderKindDto,
   AiSettingsStatusDto,
+  AiThinkingLevelDto,
   EmbeddingProgressEventDto,
   EmbeddingStatusDto,
   PlaylistDto,
   UpdateAiSettingsRequest,
 } from "../bindings";
-import { AI_PROVIDER_META, providerDisplayName } from "../utils/setIde";
+import { AI_PROVIDER_META, THINKING_LEVEL_OPTIONS, providerDisplayName } from "../utils/setIde";
 
 interface AiSettingsModalProps {
   readonly settings: AiSettingsStatusDto | null;
@@ -48,12 +49,16 @@ export function AiSettingsModal({
 }: AiSettingsModalProps) {
   const [provider, setProvider] = useState<AiProviderKindDto>(settings?.provider ?? "gemini");
   const [primaryModel, setPrimaryModel] = useState<string>(
-    settings?.primary_model ?? "gemini-2.5-pro",
+    settings?.primary_model ?? "gemini-4-neon",
   );
-  const [fastModel, setFastModel] = useState<string>(settings?.fast_model ?? "gemini-2.5-flash");
-  const [voiceModel, setVoiceModel] = useState<string>(
-    settings?.voice_model ?? "gemini-2.5-flash-native-audio-preview-12-2025",
+  const [primaryThinkingLevel, setPrimaryThinkingLevel] = useState<AiThinkingLevelDto>(
+    settings?.primary_thinking_level ?? "medium",
   );
+  const [fastModel, setFastModel] = useState<string>(settings?.fast_model ?? "gemini-helium");
+  const [fastThinkingLevel, setFastThinkingLevel] = useState<AiThinkingLevelDto>(
+    settings?.fast_thinking_level ?? "low",
+  );
+  const [voiceModel, setVoiceModel] = useState<string>(settings?.voice_model ?? "gemini-live-1");
   const [baseUrl, setBaseUrl] = useState<string>(settings?.base_url ?? "");
   const [enableContextCache, setEnableContextCache] = useState<boolean>(
     settings?.enable_context_cache ?? true,
@@ -67,7 +72,9 @@ export function AiSettingsModal({
     if (settings === null) return;
     setProvider(settings.provider);
     setPrimaryModel(settings.primary_model);
+    setPrimaryThinkingLevel(settings.primary_thinking_level);
     setFastModel(settings.fast_model);
+    setFastThinkingLevel(settings.fast_thinking_level);
     setVoiceModel(settings.voice_model);
     setBaseUrl(settings.base_url ?? "");
     setEnableContextCache(settings.enable_context_cache);
@@ -85,7 +92,9 @@ export function AiSettingsModal({
     const meta = AI_PROVIDER_META.find((m) => m.kind === next);
     if (meta !== undefined && next !== settings?.provider) {
       setPrimaryModel(meta.defaultPrimary);
+      setPrimaryThinkingLevel(meta.defaultPrimaryThinking);
       setFastModel(meta.defaultFast);
+      setFastThinkingLevel(meta.defaultFastThinking);
       setVoiceModel(meta.defaultVoice);
     }
   };
@@ -98,7 +107,9 @@ export function AiSettingsModal({
     onSave({
       provider,
       primary_model: primaryModel.trim() || null,
+      primary_thinking_level: primaryThinkingLevel,
       fast_model: fastModel.trim() || null,
+      fast_thinking_level: fastThinkingLevel,
       voice_model: voiceModel.trim() || null,
       base_url: trimmedBase.length > 0 ? trimmedBase : null,
       clear_base_url: trimmedBase.length === 0,
@@ -197,6 +208,23 @@ export function AiSettingsModal({
                   />
                 </label>
                 <label className="policy-field">
+                  <span>Primary Thinking Level</span>
+                  <select
+                    className="studio-input mono"
+                    value={primaryThinkingLevel}
+                    data-testid="ai-primary-thinking-select"
+                    onChange={(e) => {
+                      setPrimaryThinkingLevel(e.target.value as AiThinkingLevelDto);
+                    }}
+                  >
+                    {THINKING_LEVEL_OPTIONS.map((opt) => (
+                      <option key={opt.level} value={opt.level}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="policy-field">
                   <span>Fast Fan-Out Subagent Model</span>
                   <input
                     type="text"
@@ -207,6 +235,23 @@ export function AiSettingsModal({
                       setFastModel(e.target.value);
                     }}
                   />
+                </label>
+                <label className="policy-field">
+                  <span>Fast Fan-Out Thinking Level</span>
+                  <select
+                    className="studio-input mono"
+                    value={fastThinkingLevel}
+                    data-testid="ai-fast-thinking-select"
+                    onChange={(e) => {
+                      setFastThinkingLevel(e.target.value as AiThinkingLevelDto);
+                    }}
+                  >
+                    {THINKING_LEVEL_OPTIONS.map((opt) => (
+                      <option key={opt.level} value={opt.level}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </label>
                 <label className="policy-field">
                   <span>Voice Model (Reserved for Phase 3 Live)</span>

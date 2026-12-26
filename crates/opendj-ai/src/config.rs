@@ -10,14 +10,82 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AiError, Result};
 
-/// Default primary reasoning model for root Set IDE agent planning (Gemini BYOK default).
-pub const DEFAULT_PRIMARY_MODEL: &str = "gemini-2.5-pro";
+/// Default primary reasoning model for root Set IDE agent planning (Gemini 4 Neon BYOK default).
+pub const DEFAULT_PRIMARY_MODEL: &str = "gemini-4-neon";
 
-/// Default fast model for bounded parallel subagent fan-out (recipes, rationales, critics).
-pub const DEFAULT_FAST_MODEL: &str = "gemini-2.5-flash";
+/// Default thinking effort for the primary Set IDE agent (`medium` balances depth & speed on Neon).
+pub const DEFAULT_PRIMARY_THINKING_LEVEL: AiThinkingLevel = AiThinkingLevel::Medium;
 
-/// Default real-time voice copilot model (Phase 3 Gemini Live native audio).
-pub const DEFAULT_VOICE_MODEL: &str = "gemini-2.5-flash-native-audio-preview-12-2025";
+/// Default fast model for bounded parallel subagent fan-out (Gemini Helium: recipes, rationales,
+/// critics).
+pub const DEFAULT_FAST_MODEL: &str = "gemini-helium";
+
+/// Default thinking effort for fast parallel fan-out subagents (`low` keeps subagents snappy).
+pub const DEFAULT_FAST_THINKING_LEVEL: AiThinkingLevel = AiThinkingLevel::Low;
+
+/// Default real-time voice copilot model (Phase 3 Gemini Live production audio model).
+pub const DEFAULT_VOICE_MODEL: &str = "gemini-live-1";
+
+/// Configurable reasoning / thinking effort tier mapped to Rig's `GenerationOptions::reasoning`
+/// (e.g., Gemini `generationConfig.thinkingConfig.thinkingLevel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiThinkingLevel {
+    /// Defer to the provider / model default thinking level without sending an explicit override.
+    #[default]
+    Default,
+    /// Minimal reasoning for fastest latency (supported on `gemini-helium` / Flash-Lite, NOT Neon).
+    Minimal,
+    /// Low reasoning effort (fast interactive planning & parallel fan-out).
+    Low,
+    /// Medium reasoning effort (balanced default for `gemini-4-neon` Set IDE orchestration).
+    Medium,
+    /// High reasoning effort for complex multi-step sets.
+    High,
+    /// Extra-high reasoning effort (supported on Gemini 4 Neon / Helium).
+    #[serde(rename = "xhigh")]
+    XHigh,
+}
+
+impl AiThinkingLevel {
+    /// All canonical variants in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+    ];
+
+    /// Converts this configured thinking level into a `rig-core` [`rig_core::completion::Effort`]
+    /// override (`None` for [`Self::Default`]).
+    #[must_use]
+    pub const fn to_rig_effort(self) -> Option<rig_core::completion::Effort> {
+        match self {
+            Self::Default => None,
+            Self::Minimal => Some(rig_core::completion::Effort::Minimal),
+            Self::Low => Some(rig_core::completion::Effort::Low),
+            Self::Medium => Some(rig_core::completion::Effort::Medium),
+            Self::High => Some(rig_core::completion::Effort::High),
+            Self::XHigh => Some(rig_core::completion::Effort::XHigh),
+        }
+    }
+
+    /// Returns the canonical wire string (`"default"`, `"minimal"`, `"low"`, `"medium"`, `"high"`,
+    /// `"xhigh"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
 
 /// Hard upper bound on concurrent fan-out subagents (`JoinSet` + `Semaphore`).
 pub const MAX_SUBAGENT_CONCURRENCY: usize = 5;
@@ -46,9 +114,15 @@ pub struct AiRuntimeConfig {
     /// Primary model used by the root Set IDE orchestrator loop.
     #[serde(default = "default_primary_model")]
     pub primary_model: String,
+    /// Reasoning / thinking effort level for the root Set IDE agent (`medium` default on Neon).
+    #[serde(default = "default_primary_thinking_level")]
+    pub primary_thinking_level: AiThinkingLevel,
     /// Fast model used by bounded `JoinSet` parallel fan-out subagents.
     #[serde(default = "default_fast_model")]
     pub fast_model: String,
+    /// Reasoning / thinking effort level for parallel fan-out subagents (`low` default on Helium).
+    #[serde(default = "default_fast_thinking_level")]
+    pub fast_thinking_level: AiThinkingLevel,
     /// Voice model identifier reserved for Phase 3 Gemini Live set-prep voice sessions.
     #[serde(default = "default_voice_model")]
     pub voice_model: String,
@@ -79,8 +153,16 @@ fn default_primary_model() -> String {
     DEFAULT_PRIMARY_MODEL.to_owned()
 }
 
+const fn default_primary_thinking_level() -> AiThinkingLevel {
+    DEFAULT_PRIMARY_THINKING_LEVEL
+}
+
 fn default_fast_model() -> String {
     DEFAULT_FAST_MODEL.to_owned()
+}
+
+const fn default_fast_thinking_level() -> AiThinkingLevel {
+    DEFAULT_FAST_THINKING_LEVEL
 }
 
 fn default_voice_model() -> String {
@@ -108,7 +190,9 @@ impl Default for AiRuntimeConfig {
         Self {
             provider: AiProviderKind::Gemini,
             primary_model: default_primary_model(),
+            primary_thinking_level: default_primary_thinking_level(),
             fast_model: default_fast_model(),
+            fast_thinking_level: default_fast_thinking_level(),
             voice_model: default_voice_model(),
             base_url: None,
             enable_context_cache: true,
@@ -128,7 +212,9 @@ impl AiRuntimeConfig {
         Self {
             provider: AiProviderKind::Mock,
             primary_model: "mock-primary".to_owned(),
+            primary_thinking_level: AiThinkingLevel::Default,
             fast_model: "mock-fast".to_owned(),
+            fast_thinking_level: AiThinkingLevel::Default,
             voice_model: "mock-voice".to_owned(),
             base_url: None,
             enable_context_cache: false,
@@ -168,6 +254,18 @@ impl AiRuntimeConfig {
         if self.fast_model.trim().is_empty() {
             return Err(AiError::Provider("fast_model must not be empty".to_owned()));
         }
+        if self.provider == AiProviderKind::Gemini {
+            validate_gemini_thinking_level(
+                "primary_thinking_level",
+                &self.primary_model,
+                self.primary_thinking_level,
+            )?;
+            validate_gemini_thinking_level(
+                "fast_thinking_level",
+                &self.fast_model,
+                self.fast_thinking_level,
+            )?;
+        }
         if let Some(url) = &self.base_url {
             validate_non_secret_endpoint("base_url", url)?;
         }
@@ -176,6 +274,24 @@ impl AiRuntimeConfig {
         }
         Ok(())
     }
+}
+
+fn validate_gemini_thinking_level(
+    field_name: &str,
+    model_name: &str,
+    level: AiThinkingLevel,
+) -> Result<()> {
+    let lower = model_name.trim().to_ascii_lowercase();
+    let disallows_minimal = lower.starts_with("gemini-4-neon")
+        || lower.starts_with("gemini-4-carbon")
+        || lower.starts_with("gemini-4-argon")
+        || lower.starts_with("gemini-4-hydrogen");
+    if disallows_minimal && level == AiThinkingLevel::Minimal {
+        return Err(AiError::Provider(format!(
+            "{field_name}='minimal' is not supported by '{model_name}'; choose 'low', 'medium', 'high', 'xhigh', or 'default'"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_non_secret_endpoint(field_name: &str, raw_url: &str) -> Result<()> {
@@ -216,7 +332,42 @@ fn url_has_embedded_credentials(trimmed_url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::AiRuntimeConfig;
+    use super::{
+        AiRuntimeConfig, AiThinkingLevel, DEFAULT_FAST_MODEL, DEFAULT_FAST_THINKING_LEVEL,
+        DEFAULT_PRIMARY_MODEL, DEFAULT_PRIMARY_THINKING_LEVEL, DEFAULT_VOICE_MODEL,
+    };
+
+    #[test]
+    fn default_config_uses_gemini4_neon_helium_and_live1() {
+        let cfg = AiRuntimeConfig::default();
+        assert_eq!(cfg.primary_model, DEFAULT_PRIMARY_MODEL);
+        assert_eq!(cfg.primary_model, "gemini-4-neon");
+        assert_eq!(cfg.primary_thinking_level, DEFAULT_PRIMARY_THINKING_LEVEL);
+        assert_eq!(cfg.primary_thinking_level, AiThinkingLevel::Medium);
+        assert_eq!(cfg.fast_model, DEFAULT_FAST_MODEL);
+        assert_eq!(cfg.fast_model, "gemini-helium");
+        assert_eq!(cfg.fast_thinking_level, DEFAULT_FAST_THINKING_LEVEL);
+        assert_eq!(cfg.fast_thinking_level, AiThinkingLevel::Low);
+        assert_eq!(cfg.voice_model, DEFAULT_VOICE_MODEL);
+        assert_eq!(cfg.voice_model, "gemini-live-1");
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_minimal_thinking_on_gemini4_neon_but_allows_on_helium() {
+        let bad_neon = AiRuntimeConfig {
+            primary_thinking_level: AiThinkingLevel::Minimal,
+            ..AiRuntimeConfig::default()
+        };
+        assert!(bad_neon.validate().is_err());
+
+        let good_helium = AiRuntimeConfig {
+            primary_thinking_level: AiThinkingLevel::Low,
+            fast_thinking_level: AiThinkingLevel::Minimal,
+            ..AiRuntimeConfig::default()
+        };
+        assert!(good_helium.validate().is_ok());
+    }
 
     #[test]
     fn validate_accepts_clean_base_url_and_otlp_endpoint() {

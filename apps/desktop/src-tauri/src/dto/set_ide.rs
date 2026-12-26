@@ -914,6 +914,53 @@ pub struct StageSetTransitionAuditionRequest {
 // Write-Only Keychain AI Settings & Stage-2 CLAP Embedding Status DTOs
 // ============================================================================
 
+/// Configurable reasoning / thinking effort tier applied via Rig `GenerationOptions::reasoning`
+/// (e.g., Gemini `thinkingConfig.thinkingLevel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum AiThinkingLevelDto {
+    /// Defer to the model's built-in default thinking level.
+    #[default]
+    Default,
+    /// Minimal reasoning (fast Helium/Flash-Lite tier; not supported on Gemini 4 Neon).
+    Minimal,
+    /// Low reasoning effort (fast interactive turns & parallel fan-out).
+    Low,
+    /// Medium reasoning effort (balanced default for Gemini 4 Neon).
+    Medium,
+    /// High reasoning effort for deeper multi-step set engineering.
+    High,
+    /// Extra-high reasoning effort.
+    #[serde(rename = "xhigh")]
+    XHigh,
+}
+
+impl From<opendj_ai::AiThinkingLevel> for AiThinkingLevelDto {
+    fn from(value: opendj_ai::AiThinkingLevel) -> Self {
+        match value {
+            opendj_ai::AiThinkingLevel::Default => Self::Default,
+            opendj_ai::AiThinkingLevel::Minimal => Self::Minimal,
+            opendj_ai::AiThinkingLevel::Low => Self::Low,
+            opendj_ai::AiThinkingLevel::Medium => Self::Medium,
+            opendj_ai::AiThinkingLevel::High => Self::High,
+            opendj_ai::AiThinkingLevel::XHigh => Self::XHigh,
+        }
+    }
+}
+
+impl From<AiThinkingLevelDto> for opendj_ai::AiThinkingLevel {
+    fn from(value: AiThinkingLevelDto) -> Self {
+        match value {
+            AiThinkingLevelDto::Default => Self::Default,
+            AiThinkingLevelDto::Minimal => Self::Minimal,
+            AiThinkingLevelDto::Low => Self::Low,
+            AiThinkingLevelDto::Medium => Self::Medium,
+            AiThinkingLevelDto::High => Self::High,
+            AiThinkingLevelDto::XHigh => Self::XHigh,
+        }
+    }
+}
+
 /// Non-secret AI provider configuration and Keychain presence status returned by
 /// `get_ai_settings`, `update_ai_settings`, and `delete_ai_api_key`.
 ///
@@ -922,11 +969,15 @@ pub struct StageSetTransitionAuditionRequest {
 pub struct AiSettingsStatusDto {
     /// Active LLM provider backend (`gemini` default).
     pub provider: AiProviderKindDto,
-    /// Primary model for the root Set IDE orchestrator (e.g., `"gemini-2.5-pro"`).
+    /// Primary model for the root Set IDE orchestrator (e.g., `"gemini-4-neon"`).
     pub primary_model: String,
-    /// Fast model for bounded parallel subagent fan-out (e.g., `"gemini-2.5-flash"`).
+    /// Thinking effort level for the primary orchestrator (`medium` default on Gemini 4 Neon).
+    pub primary_thinking_level: AiThinkingLevelDto,
+    /// Fast model for bounded parallel subagent fan-out (e.g., `"gemini-helium"`).
     pub fast_model: String,
-    /// Voice model reserved for Phase 3 Gemini Live set-prep sessions.
+    /// Thinking effort level for fast parallel subagents (`low` default on Gemini Helium).
+    pub fast_thinking_level: AiThinkingLevelDto,
+    /// Voice model reserved for Phase 3 Gemini Live set-prep sessions (`"gemini-live-1"`).
     pub voice_model: String,
     /// Optional custom API base URL (e.g., local Ollama/MLX endpoint).
     pub base_url: Option<String>,
@@ -948,8 +999,12 @@ pub struct UpdateAiSettingsRequest {
     pub provider: AiProviderKindDto,
     /// Optional updated primary model identifier.
     pub primary_model: Option<String>,
+    /// Optional updated primary model thinking level.
+    pub primary_thinking_level: Option<AiThinkingLevelDto>,
     /// Optional updated fast subagent model identifier.
     pub fast_model: Option<String>,
+    /// Optional updated fast subagent thinking level.
+    pub fast_thinking_level: Option<AiThinkingLevelDto>,
     /// Optional updated voice model identifier.
     pub voice_model: Option<String>,
     /// Optional custom base URL (trimmed; rejected if containing embedded credential params).
