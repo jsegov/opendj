@@ -38,7 +38,7 @@ use crate::tools::{derive_pitch_mode, load_catalog_from_db};
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum anonymized catalog tracks embedded in a single exported JSONL eval case.
-const MAX_EXPORTED_CATALOG_FIXTURE: usize = 64;
+const MAX_EXPORTED_CATALOG_FIXTURE: usize = 40;
 
 // =============================================================================
 // CassetteFixture (Zero-Network Regression Replay)
@@ -331,6 +331,9 @@ fn anonymize_catalog_track(
         .subgenre_primary
         .as_deref()
         .map(|s| redactor.redact_str(s));
+    for phrase in &mut copy.phrases {
+        phrase.chroma = None;
+    }
     copy
 }
 

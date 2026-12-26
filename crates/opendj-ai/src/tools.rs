@@ -563,6 +563,15 @@ pub fn planner_summary_to_catalog_track(
     let duration_sec = (summary.duration_ms / 1_000).max(30);
     let tags = extract_tags_from_json(&summary.mir.tags_json, summary.genre.as_deref());
 
+    let subgenre_primary = summary.mir.subgenre_primary.or_else(|| {
+        summary
+            .genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+    });
+
     CatalogTrack {
         track_uuid: summary.track_uuid,
         track_id: Some(summary.track_id),
@@ -586,7 +595,7 @@ pub fn planner_summary_to_catalog_track(
         intro_atonal: summary.mir.intro_atonal,
         outro_atonal: summary.mir.outro_atonal,
         functional_role: summary.mir.functional_role,
-        subgenre_primary: summary.mir.subgenre_primary,
+        subgenre_primary,
         tags,
         phrases,
     }
@@ -922,7 +931,11 @@ impl SearchLibraryTool {
                 let matches_sub = track
                     .subgenre_primary
                     .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(sub_req));
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(sub_req))
+                    || track
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_ascii_lowercase().contains(sub_req));
                 if !matches_sub {
                     continue;
                 }
@@ -1047,6 +1060,10 @@ pub struct SolveSetArcArgs {
     pub max_bpm_drift_pct: Option<f32>,
     /// Optional seed track UUID strings encouraged in the solved arc.
     pub seed_track_uuids: Option<Vec<String>>,
+    /// Optional genre/vibe affinity tags (e.g., `["tech house", "minimal", "deep tech"]` or
+    /// `["progressive house", "big room", "mainstage"]`) applied to steer solver selection and
+    /// penalize out-of-vibe genre clashes.
+    pub vibe_tags: Option<Vec<String>>,
     /// Optional JSON array string of pinned slot anchors: `[{"slot_index":0,"track_uuid":"..."}]`.
     pub pinned_slots_json: Option<String>,
 }
@@ -1149,6 +1166,18 @@ impl SolveSetArcTool {
                     .push(parse_track_uuid(&raw, "seed_track_uuids")?);
             }
         }
+        if let Some(vibe_tags) = args.vibe_tags {
+            let cleaned: Vec<String> = vibe_tags
+                .into_iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                for act in &mut arc.acts {
+                    act.vibe_tags.clone_from(&cleaned);
+                }
+            }
+        }
         if let Some(pinned_json) = args.pinned_slots_json.filter(|s| !s.trim().is_empty()) {
             let parsed: Vec<PinnedSlotSpec> = serde_json::from_str(&pinned_json)
                 .map_err(|err| ToolError::new(format!("invalid pinned_slots_json: {err}")))?;
@@ -1214,6 +1243,7 @@ impl SolveSetArcTool {
                     "track_uuid": slot.track_uuid.to_string(),
                     "title": meta.map_or("?", |t| t.title.as_str()),
                     "artist": meta.map_or("?", |t| t.artist.as_str()),
+                    "genre": meta.and_then(|t| t.subgenre_primary.as_deref()),
                     "bpm": (slot.target_bpm * 10.0).round() / 10.0,
                     "key": slot.effective_camelot,
                     "key_lock": slot.key_lock,

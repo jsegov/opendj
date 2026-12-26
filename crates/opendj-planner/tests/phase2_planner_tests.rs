@@ -1576,3 +1576,111 @@ fn pivot_key_lock_off_outgoing_and_artist_cooldown() -> TestResult {
 
     Ok(())
 }
+
+fn make_pickup_phrase(
+    phrase_index: u16,
+    start_bar: u32,
+    end_bar: u32,
+    label: opendj_core::PhraseLabel,
+    pssi_kind: u16,
+) -> opendj_core::TrackPhrase {
+    opendj_core::TrackPhrase {
+        phrase_index,
+        start_bar,
+        end_bar,
+        start_beat: start_bar * 4 + 1, // Real rekordbox pickup-beat offset (`start_beat % 4 != 0`)
+        end_beat: end_bar * 4 + 1,
+        start_ms: start_bar * 1_900 + 500,
+        end_ms: end_bar * 1_900 + 500,
+        label,
+        pssi_kind,
+        energy: 55,
+        lufs_x100: -880,
+        bass_energy: 55,
+        mid_energy: 35,
+        high_energy: 55,
+        kick_presence: 85,
+        vocal_ratio_x1000: 0,
+        vocal_class: VocalClass::Instrumental,
+        tonal_strength_x1000: 550,
+        chroma: None,
+        is_mix_in_ok: phrase_index == 0,
+        is_mix_out_ok: phrase_index > 0,
+    }
+}
+
+#[test]
+fn pickup_beat_phrases_and_genre_affinity_prevent_lint_loops_and_genre_clashes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use opendj_core::PhraseLabel;
+
+    let mut tech_tracks = Vec::new();
+    for i in 0_u8..8 {
+        let mut t = make_track(
+            7000 + u64::from(i),
+            format!("Terrace Roller {i}"),
+            format!("Tech Artist {i}"),
+            126.0 + f32::from(i % 3) * 0.5,
+            Some(MusicalKey::Am),
+            360,
+            58 + i * 3,
+            VocalClass::Instrumental,
+            Some(FunctionalRole::Roller),
+            Some("Tech House"),
+        );
+        t.phrases = vec![
+            make_pickup_phrase(0, 0, 16, PhraseLabel::Intro, 1),
+            make_pickup_phrase(1, 96, 128, PhraseLabel::Outro, 10),
+        ];
+        tech_tracks.push(t);
+    }
+
+    for i in 0_u8..6 {
+        tech_tracks.push(make_track(
+            7100 + u64::from(i),
+            format!("Big Room Outlier {i}"),
+            format!("EDM Artist {i}"),
+            126.5,
+            Some(MusicalKey::Am),
+            360,
+            65,
+            VocalClass::Instrumental,
+            Some(FunctionalRole::Roller),
+            Some("Big Room"),
+        ));
+    }
+
+    let catalog = PlannerCatalog::new(tech_tracks);
+    let style = StyleProfile::tech_house_club();
+    let arc = ArcSpec::dynamic_for_style(
+        "Pickup Beat & Genre Coherence Test",
+        "Rolling tech house",
+        &style,
+        SetLengthTarget::TrackCount(6),
+    );
+    let plan = solve_set_arc(
+        &catalog,
+        &arc,
+        &SolverConfig::default(),
+        &NoopSemanticScorer,
+    )?;
+
+    assert_eq!(plan.slots.len(), 6);
+    assert_eq!(
+        plan.lint_errors, 0,
+        "real pickup-beat phrases must not cause unfixable e003_phrase_misalign loops"
+    );
+    for slot in &plan.slots {
+        let meta = catalog
+            .get_by_uuid(slot.track_uuid)
+            .ok_or("missing slot track")?;
+        assert_eq!(
+            meta.subgenre_primary.as_deref(),
+            Some("Tech House"),
+            "solver selected genre outlier '{}' ({:?})",
+            meta.title,
+            meta.subgenre_primary
+        );
+    }
+    Ok(())
+}

@@ -698,11 +698,16 @@ fn compute_tag_affinity(track: &CatalogTrack, lowered_tags: &[String]) -> f32 {
     if lowered_tags.is_empty() {
         return 0.0;
     }
-    let mut hits = 0_u32;
     let subgenre = track
         .subgenre_primary
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
+    let has_any_genre_metadata =
+        subgenre.is_some() || track.tags.iter().any(|t| !t.trim().is_empty());
+
+    let mut hits = 0_u32;
     for needle in lowered_tags {
         let matched = subgenre.as_deref().is_some_and(|s| s.contains(needle))
             || track
@@ -713,9 +718,19 @@ fn compute_tag_affinity(track: &CatalogTrack, lowered_tags: &[String]) -> f32 {
             hits += 1;
         }
     }
-    #[allow(clippy::cast_precision_loss)]
-    {
-        (hits as f32 / lowered_tags.len() as f32).clamp(0.0, 1.0)
+
+    if hits > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let coverage = (hits as f32 / lowered_tags.len() as f32).clamp(0.0, 1.0);
+        // OR-semantics: matching ANY target genre/vibe tag scores strongly (0.80..=1.00).
+        0.80 + 0.20 * coverage
+    } else if !has_any_genre_metadata {
+        // Untagged tracks remain neutral so unannotated gems can still surface without outscoring
+        // explicit genre matches.
+        0.25
+    } else {
+        // Explicit genre/tag mismatch (e.g. Trance / Big Room / Reggaeton in a Tech House act).
+        -1.0
     }
 }
 
@@ -792,11 +807,19 @@ fn build_slot_pool(
             let role_bonus =
                 slot_role_affinity(target.slot_index, meta.role(), target.target_energy);
 
-            let slot_affinity = 0.38 * bpm_score
-                + 0.34 * energy_score
-                + 0.18 * vibe_bonus
-                + 0.10 * role_bonus
-                + seed_bonus;
+            let slot_affinity = if act_affinity.scores.is_some() {
+                0.26 * bpm_score
+                    + 0.22 * energy_score
+                    + 0.46 * vibe_bonus
+                    + 0.06 * role_bonus
+                    + seed_bonus
+            } else {
+                0.38 * bpm_score
+                    + 0.34 * energy_score
+                    + 0.18 * vibe_bonus
+                    + 0.10 * role_bonus
+                    + seed_bonus
+            };
 
             let bucket_idx = if meta.is_intro_atonal() || meta.is_outro_atonal() {
                 UNKNOWN_ATONAL_BUCKET
@@ -1159,7 +1182,7 @@ fn expand_state_for_slot(
             (state.eff_bpm, state.eff_bpm, eff_k)
         };
 
-        let mut score = edge_score + 0.35 * entry.slot_affinity;
+        let mut score = edge_score + 0.55 * entry.slot_affinity;
         if seed_indices.contains(&entry.catalog_idx) {
             score += 0.12;
         }

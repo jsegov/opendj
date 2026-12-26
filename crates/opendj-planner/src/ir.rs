@@ -315,7 +315,9 @@ impl ArcSpec {
         let bpm_span = (bpm_hi - bpm_lo).max(1.0);
         let bpm_at = |frac: f32| bpm_lo + bpm_span * frac.clamp(0.0, 1.0);
 
-        let acts = match style.default_arc_shape {
+        let default_tags = default_vibe_tags_for_style(&style.id);
+
+        let mut acts = match style.default_arc_shape {
             ArcShape::RollingWaves => vec![
                 ArcActSpec {
                     name: "Opening Groove".to_owned(),
@@ -493,6 +495,14 @@ impl ArcSpec {
             ],
         };
 
+        if !default_tags.is_empty() {
+            for act in &mut acts {
+                if act.vibe_tags.is_empty() {
+                    act.vibe_tags.clone_from(&default_tags);
+                }
+            }
+        }
+
         Self {
             title: title.into(),
             prompt: prompt.into(),
@@ -517,7 +527,34 @@ impl ArcSpec {
             SetLengthTarget::DurationMinutes(60),
         )
     }
+}
 
+fn default_vibe_tags_for_style(style_id: &str) -> Vec<String> {
+    let raw: &[&str] = match style_id {
+        "tech_house_club" => &["tech house", "minimal", "deep tech", "house"],
+        "house_marathon" => &[
+            "house",
+            "deep house",
+            "tech house",
+            "minimal",
+            "afro house",
+            "soulful",
+        ],
+        "progressive_festival" => &[
+            "progressive house",
+            "big room",
+            "mainstage",
+            "melodic house",
+            "electro",
+        ],
+        "dnb_roller" => &["drum & bass", "dnb", "jungle", "liquid"],
+        "hiphop_quickmix" => &["hip hop", "hip-hop", "rap", "r&b"],
+        _ => &[],
+    };
+    raw.iter().map(|s| (*s).to_owned()).collect()
+}
+
+impl ArcSpec {
     /// Convenience 2-hour dynamic arc builder for `style`.
     #[must_use]
     pub fn two_hour(style: &StyleProfile) -> Self {

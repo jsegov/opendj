@@ -52,6 +52,12 @@ Always ground track selections in the user's real library via `search_library`, 
 Never hallucinate track UUIDs or impossible BPM/key leaps. \
 When the prompt leaves key parameters (set duration, style/vibe, or seed tracks) underspecified, \
 call `ask_clarifying_questions` first. \
+When calling `solve_set_arc`, always pass `vibe_tags` matching the requested musical room/genre \
+(e.g., `[\"tech house\", \"minimal\", \"deep tech\"]` for underground Club Space sunrise rollers, \
+or `[\"progressive house\", \"big room\", \"mainstage\", \"melodic house\"]` for festival anthems). \
+After solving, critically inspect every slot's artist, title, and genre for cultural or vibe \
+outliers (e.g., big-room EDM, trance, pop, or reggaeton leaking into an underground tech house \
+terrace set) and swap out any jarring outliers using `search_library` + `apply_set_patch`. \
 Always verify edits with `lint_set_plan` and apply changes via `apply_set_patch` respecting \
 pinned slots (`pinned == true` slots are strictly immutable).";
 
@@ -1123,14 +1129,18 @@ impl SetIdeOrchestrator {
         let slot_digest: Vec<String> = plan
             .slots
             .iter()
-            .take(24)
+            .take(96)
             .map(|slot| {
                 let meta = self.catalog.get_by_uuid(slot.track_uuid);
+                let genre = meta
+                    .and_then(|t| t.subgenre_primary.as_deref())
+                    .unwrap_or("-");
                 format!(
-                    "#{} {} - {} ({:.1} BPM, {}, E{}, act {})",
+                    "#{} {} - {} [{}] ({:.1} BPM, {}, E{}, act {})",
                     slot.slot_index,
                     meta.map_or("?", |t| t.artist.as_str()),
                     meta.map_or("?", |t| t.title.as_str()),
+                    genre,
                     slot.target_bpm,
                     slot.effective_camelot,
                     meta.map_or(50, |t| t.energy_overall),
