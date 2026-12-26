@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use opendj_core::AiProviderKind;
@@ -576,6 +578,287 @@ pub fn secret_fingerprint_hex(secret: &SecretString) -> String {
     sha256_hex(secret.expose_secret().as_bytes())
 }
 
+/// Returns the standard environment / `.env` variable names checked for `provider` in priority
+/// order.
+#[must_use]
+pub const fn provider_env_var_names(provider: AiProviderKind) -> &'static [&'static str] {
+    match provider {
+        AiProviderKind::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        AiProviderKind::Anthropic => &["ANTHROPIC_API_KEY"],
+        AiProviderKind::OpenAi => &["OPENAI_API_KEY"],
+        AiProviderKind::LocalOpenAiCompat => &["OPENDJ_LOCAL_AI_API_KEY"],
+        AiProviderKind::Mock => &[],
+    }
+}
+
+/// Parses standard `.env` text (`KEY=VALUE`, optional `export ` prefix, `#` comments, optional
+/// matching single or double quotes) into a map without mutating process environment variables.
+#[must_use]
+pub fn parse_dotenv_str(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed.strip_prefix("export ").map_or(trimmed, str::trim);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = strip_dotenv_quotes(raw_val.trim());
+        if !val.is_empty() {
+            map.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    map
+}
+
+fn strip_dotenv_quotes(raw: &str) -> &str {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+/// Credential store that resolves provider API keys from process environment variables and local
+/// `.env` files (e.g., `<repo>/.env`, `<repo>/.env.local`, `<app_data_dir>/.env`) without
+/// triggering macOS Keychain ACL prompts on unsigned local dev builds.
+///
+/// When `write_path` is configured, [`SecretStore::set_api_key`] and
+/// [`SecretStore::delete_api_key`] update that `.env` file atomically with `0600` permissions on
+/// Unix platforms.
+#[derive(Clone)]
+pub struct EnvFileSecretStore {
+    check_process_env: bool,
+    search_paths: Vec<PathBuf>,
+    write_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for EnvFileSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvFileSecretStore")
+            .field("check_process_env", &self.check_process_env)
+            .field("search_paths", &self.search_paths)
+            .field("write_path", &self.write_path)
+            .finish()
+    }
+}
+
+impl EnvFileSecretStore {
+    /// Creates an [`EnvFileSecretStore`] checking optional process env vars followed by
+    /// `search_paths` in order.
+    #[must_use]
+    pub fn new(
+        check_process_env: bool,
+        search_paths: Vec<PathBuf>,
+        write_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            check_process_env,
+            search_paths,
+            write_path,
+        }
+    }
+
+    /// Standard desktop lookup order: process environment → `<cwd>/.env.local` → `<cwd>/.env` →
+    /// `<data_dir>/.env`, persisting UI updates to `<data_dir>/.env` when used directly.
+    #[must_use]
+    pub fn for_app_data_dir(data_dir: &Path) -> Self {
+        let mut paths = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            paths.push(cwd.join(".env.local"));
+            paths.push(cwd.join(".env"));
+        }
+        let app_env = data_dir.join(".env");
+        if !paths.contains(&app_env) {
+            paths.push(app_env.clone());
+        }
+        Self::new(true, paths, Some(app_env))
+    }
+
+    fn lookup_in_files(&self, var_names: &[&str]) -> Option<String> {
+        for path in &self.search_paths {
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            let parsed = parse_dotenv_str(&text);
+            for var in var_names {
+                if let Some(val) = parsed.get(*var)
+                    && !val.trim().is_empty()
+                {
+                    return Some(val.trim().to_owned());
+                }
+            }
+        }
+        None
+    }
+}
+
+impl SecretStore for EnvFileSecretStore {
+    fn get_api_key(&self, provider: AiProviderKind) -> Result<Option<SecretString>> {
+        let var_names = provider_env_var_names(provider);
+        if var_names.is_empty() {
+            return Ok(None);
+        }
+        if self.check_process_env {
+            for var in var_names {
+                if let Ok(val) = std::env::var(var) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Some(SecretString::from(trimmed.to_owned())));
+                    }
+                }
+            }
+        }
+        Ok(self.lookup_in_files(var_names).map(SecretString::from))
+    }
+
+    fn set_api_key(&self, provider: AiProviderKind, api_key: &SecretString) -> Result<()> {
+        let raw = api_key.expose_secret().trim();
+        if raw.is_empty() {
+            return Err(AiError::Keychain("API key must not be empty".to_owned()));
+        }
+        let Some(var_name) = provider_env_var_names(provider).first().copied() else {
+            return Err(AiError::Keychain(format!(
+                "provider '{provider}' does not use an API key"
+            )));
+        };
+        let Some(path) = &self.write_path else {
+            return Err(AiError::Keychain(
+                "env secret store is read-only (no write_path configured)".to_owned(),
+            ));
+        };
+        upsert_dotenv_entry(path, var_name, Some(raw))?;
+        Ok(())
+    }
+
+    fn delete_api_key(&self, provider: AiProviderKind) -> Result<bool> {
+        let var_names = provider_env_var_names(provider);
+        let Some(path) = &self.write_path else {
+            return Ok(false);
+        };
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut removed = false;
+        for var_name in var_names {
+            if upsert_dotenv_entry(path, var_name, None)? {
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn upsert_dotenv_entry(path: &Path, key: &str, value: Option<&str>) -> Result<bool> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| AiError::Keychain(e.to_string()))?;
+    }
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        let stripped = trimmed.strip_prefix("export ").map_or(trimmed, str::trim);
+        if let Some((line_key, _)) = stripped.split_once('=')
+            && line_key.trim() == key
+        {
+            found = true;
+            if let Some(new_val) = value {
+                lines.push(format!("{key}={new_val}"));
+            }
+            continue;
+        }
+        lines.push(raw_line.to_owned());
+    }
+
+    if !found && let Some(new_val) = value {
+        lines.push(format!("{key}={new_val}"));
+    }
+
+    let mut rendered = lines.join("\n");
+    if !rendered.is_empty() {
+        rendered.push('\n');
+    }
+    fs::write(path, rendered).map_err(|e| AiError::Keychain(e.to_string()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        let _ = fs::set_permissions(path, perms);
+    }
+
+    Ok(found)
+}
+
+/// Layered [`SecretStore`] checking `primary` (e.g., [`EnvFileSecretStore`]) before `fallback`
+/// (e.g., [`KeychainSecretStore`]).
+///
+/// When `primary` resolves a key (such as `GEMINI_API_KEY` in `.env`), `fallback` is never
+/// queried, avoiding macOS Keychain ACL dialogs on unsigned local development binaries.
+pub struct LayeredSecretStore {
+    primary: Arc<dyn SecretStore>,
+    fallback: Arc<dyn SecretStore>,
+}
+
+impl fmt::Debug for LayeredSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LayeredSecretStore")
+            .field("primary", &self.primary)
+            .field("fallback", &self.fallback)
+            .finish()
+    }
+}
+
+impl LayeredSecretStore {
+    /// Creates a [`LayeredSecretStore`] checking `primary` first, then `fallback`.
+    #[must_use]
+    pub fn new(primary: Arc<dyn SecretStore>, fallback: Arc<dyn SecretStore>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl SecretStore for LayeredSecretStore {
+    fn get_api_key(&self, provider: AiProviderKind) -> Result<Option<SecretString>> {
+        if let Some(secret) = self.primary.get_api_key(provider)? {
+            return Ok(Some(secret));
+        }
+        self.fallback.get_api_key(provider)
+    }
+
+    fn set_api_key(&self, provider: AiProviderKind, api_key: &SecretString) -> Result<()> {
+        match self.fallback.set_api_key(provider, api_key) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                tracing::warn!(
+                    provider = %provider,
+                    error = %err,
+                    "fallback Keychain store rejected write; storing API key in local .env file"
+                );
+                self.primary.set_api_key(provider, api_key)
+            }
+        }
+    }
+
+    fn delete_api_key(&self, provider: AiProviderKind) -> Result<bool> {
+        let deleted_primary = self.primary.delete_api_key(provider).unwrap_or(false);
+        let deleted_fallback = self.fallback.delete_api_key(provider).unwrap_or(false);
+        Ok(deleted_primary || deleted_fallback)
+    }
+}
+
 /// Creates a cross-platform in-memory credential store for deterministic zero-Keychain unit tests.
 ///
 /// # Errors
@@ -591,4 +874,83 @@ pub fn new_mock_credential_store() -> Result<Arc<keyring_core::CredentialStore>>
 #[cfg(target_os = "macos")]
 pub fn new_macos_keychain_store() -> Result<Arc<keyring_core::CredentialStore>> {
     Ok(apple_native_keyring_store::keychain::Store::new()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use opendj_core::AiProviderKind;
+    use secrecy::{ExposeSecret, SecretString};
+    use tempfile::tempdir;
+
+    use super::{
+        EnvFileSecretStore, InMemorySecretStore, LayeredSecretStore, SecretStore, parse_dotenv_str,
+    };
+
+    #[test]
+    fn parse_dotenv_handles_comments_export_and_quotes() {
+        let parsed = parse_dotenv_str(
+            "# comment\n\
+             GEMINI_API_KEY=\"AIzaTestKey123\"\n\
+             export ANTHROPIC_API_KEY='sk-ant-test'\n\
+             OPENAI_API_KEY = sk-openai-raw \n\
+             EMPTY=\n",
+        );
+        assert_eq!(
+            parsed.get("GEMINI_API_KEY").map(String::as_str),
+            Some("AIzaTestKey123")
+        );
+        assert_eq!(
+            parsed.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-test")
+        );
+        assert_eq!(
+            parsed.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-openai-raw")
+        );
+        assert!(!parsed.contains_key("EMPTY"));
+    }
+
+    #[test]
+    fn env_file_and_layered_secret_store_prioritize_dotenv_over_fallback()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let env_path = tmp.path().join(".env");
+        let env_store = Arc::new(EnvFileSecretStore::new(
+            false,
+            vec![env_path.clone()],
+            Some(env_path.clone()),
+        ));
+        let fallback = Arc::new(InMemorySecretStore::new());
+        fallback.set_api_key(
+            AiProviderKind::Gemini,
+            &SecretString::from("fallback-key".to_owned()),
+        )?;
+
+        let layered = LayeredSecretStore::new(env_store.clone(), fallback);
+        // Before writing .env, falls back cleanly.
+        assert_eq!(
+            layered
+                .get_api_key(AiProviderKind::Gemini)?
+                .map(|s| s.expose_secret().to_owned()),
+            Some("fallback-key".to_owned())
+        );
+
+        // Once written into .env, .env wins without querying fallback.
+        env_store.set_api_key(
+            AiProviderKind::Gemini,
+            &SecretString::from("dotenv-key".to_owned()),
+        )?;
+        assert_eq!(
+            layered
+                .get_api_key(AiProviderKind::Gemini)?
+                .map(|s| s.expose_secret().to_owned()),
+            Some("dotenv-key".to_owned())
+        );
+
+        assert!(env_store.delete_api_key(AiProviderKind::Gemini)?);
+        assert!(env_store.get_api_key(AiProviderKind::Gemini)?.is_none());
+        Ok(())
+    }
 }

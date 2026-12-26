@@ -44,8 +44,10 @@ pub use crate::orchestrator::{
 #[cfg(target_os = "macos")]
 pub use crate::secrets::new_macos_keychain_store;
 pub use crate::secrets::{
-    InMemorySecretStore, KEYCHAIN_SERVICE, KeychainSecretStore, REDACTED_PLACEHOLDER,
-    SecretRedactor, SecretStore, new_mock_credential_store, secret_fingerprint_hex, sha256_hex,
+    EnvFileSecretStore, InMemorySecretStore, KEYCHAIN_SERVICE, KeychainSecretStore,
+    LayeredSecretStore, REDACTED_PLACEHOLDER, SecretRedactor, SecretStore,
+    new_mock_credential_store, parse_dotenv_str, provider_env_var_names, secret_fingerprint_hex,
+    sha256_hex,
 };
 pub use crate::telemetry::{
     AgentStreamEvent, ClarifyingQuestion, ClarifyingQuestionBatch, DbTraceSink, InMemoryTraceSink,

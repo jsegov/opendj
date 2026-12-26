@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use opendj_ai::{
-    AiRuntimeConfig, InMemorySecretStore, KeychainSecretStore, LlmBackend, SecretRedactor,
-    SecretStore,
+    AiRuntimeConfig, EnvFileSecretStore, InMemorySecretStore, KeychainSecretStore,
+    LayeredSecretStore, LlmBackend, SecretRedactor, SecretStore,
 };
 use opendj_analyzer::{
     AnalysisConfig, CLAP_MANIFEST_FILENAME, CLAP_MODEL_ID, ClapModelManifest, DspBeatTracker,
@@ -676,14 +676,17 @@ impl AppState {
         // Load non-secret AI runtime preferences (`ai_settings.json`, zero raw API keys).
         let ai_config = Arc::new(RwLock::new(load_ai_settings_file(&data_dir)));
 
-        // Desktop app uses native OS Keychain (`KeychainSecretStore`); headless tests use isolated
-        // `InMemorySecretStore` so tests never touch the user's macOS Keychain.
+        // Desktop app checks process env & `.env` files first (`EnvFileSecretStore`) and falls
+        // back to OS Keychain (`KeychainSecretStore`) so local `.env` keys work without macOS
+        // Keychain ACL prompts on unsigned dev builds. Headless tests use isolated
+        // `InMemorySecretStore` so tests never read user credentials or Keychain.
         let secret_store: Arc<dyn SecretStore> = if try_live_audio {
+            let env_store = Arc::new(EnvFileSecretStore::for_app_data_dir(&data_dir));
             match KeychainSecretStore::new_system() {
-                Ok(store) => Arc::new(store),
+                Ok(keychain) => Arc::new(LayeredSecretStore::new(env_store, Arc::new(keychain))),
                 Err(err) => {
-                    tracing::warn!(%err, "system Keychain store unavailable; falling back to in-memory secret store");
-                    Arc::new(InMemorySecretStore::new())
+                    tracing::warn!(%err, "system Keychain store unavailable; using .env secret store");
+                    env_store
                 }
             }
         } else {
