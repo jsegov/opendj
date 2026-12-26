@@ -153,11 +153,12 @@ impl AiRuntimeConfig {
         Duration::from_secs(self.fanout_timeout_secs.max(1))
     }
 
-    /// Validates model names and URL hygiene (rejecting embedded query credentials).
+    /// Validates model names and URL hygiene (rejecting embedded credentials on `base_url` and
+    /// `otlp_endpoint`).
     ///
     /// # Errors
-    /// Returns [`AiError::Provider`] if required model names are blank or `base_url` contains
-    /// unsafe credential query parameters.
+    /// Returns [`AiError::Provider`] if required model names are blank or `base_url` /
+    /// `otlp_endpoint` are empty when set or contain unsafe embedded credentials/query tokens.
     pub fn validate(&self) -> Result<()> {
         if self.primary_model.trim().is_empty() {
             return Err(AiError::Provider(
@@ -168,19 +169,95 @@ impl AiRuntimeConfig {
             return Err(AiError::Provider("fast_model must not be empty".to_owned()));
         }
         if let Some(url) = &self.base_url {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
-                return Err(AiError::Provider(
-                    "base_url must not be empty when set".to_owned(),
-                ));
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.contains("key=") || lower.contains("api_key=") || lower.contains("token=") {
-                return Err(AiError::Provider(
-                    "base_url must not embed raw API keys or query tokens".to_owned(),
-                ));
-            }
+            validate_non_secret_endpoint("base_url", url)?;
+        }
+        if let Some(endpoint) = &self.otlp_endpoint {
+            validate_non_secret_endpoint("otlp_endpoint", endpoint)?;
         }
         Ok(())
+    }
+}
+
+fn validate_non_secret_endpoint(field_name: &str, raw_url: &str) -> Result<()> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(AiError::Provider(format!(
+            "{field_name} must not be empty when set"
+        )));
+    }
+    if url_has_embedded_credentials(trimmed) {
+        return Err(AiError::Provider(format!(
+            "{field_name} must not embed raw API keys, credentials, or query tokens"
+        )));
+    }
+    Ok(())
+}
+
+fn url_has_embedded_credentials(trimmed_url: &str) -> bool {
+    if let Some((_, after_scheme)) = trimmed_url.split_once("://") {
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(after_scheme);
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    let lower = trimmed_url.to_ascii_lowercase();
+    lower.contains("key=")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("password=")
+        || lower.contains("auth=")
+        || lower.contains("authorization=")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AiRuntimeConfig;
+
+    #[test]
+    fn validate_accepts_clean_base_url_and_otlp_endpoint() {
+        let cfg = AiRuntimeConfig {
+            base_url: Some("https://generativelanguage.googleapis.com".to_owned()),
+            otlp_endpoint: Some("http://127.0.0.1:4318/v1/traces".to_owned()),
+            ..AiRuntimeConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_embedded_credentials_in_otlp_endpoint_and_base_url() {
+        let bad_urls = [
+            "   ",
+            "http://127.0.0.1:4318/v1/traces?key=AIzaSySecret1234567890",
+            "http://127.0.0.1:4318/v1/traces?api_key=sk-secret",
+            "http://127.0.0.1:4318/v1/traces?foo=1&token=bearer-secret",
+            "https://otlp.example.com/v1/traces?APIKEY=secret",
+            "https://otlp.example.com/v1/traces?secret=top-secret",
+            "https://pk-123:sk-456@otlp.example.com/v1/traces",
+        ];
+
+        for bad in bad_urls {
+            let otlp_cfg = AiRuntimeConfig {
+                otlp_endpoint: Some(bad.to_owned()),
+                ..AiRuntimeConfig::default()
+            };
+            assert!(
+                otlp_cfg.validate().is_err(),
+                "expected otlp_endpoint '{bad}' to be rejected"
+            );
+
+            let base_cfg = AiRuntimeConfig {
+                base_url: Some(bad.to_owned()),
+                ..AiRuntimeConfig::default()
+            };
+            assert!(
+                base_cfg.validate().is_err(),
+                "expected base_url '{bad}' to be rejected"
+            );
+        }
     }
 }

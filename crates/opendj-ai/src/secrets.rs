@@ -85,15 +85,14 @@ impl KeychainSecretStore {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let store = match keyring_core::get_default_store() {
-                Some(default_store) => default_store,
-                None => {
-                    tracing::warn!(
-                        service = KEYCHAIN_SERVICE,
-                        "no platform keyring default store configured; using portable in-memory fallback"
-                    );
-                    new_mock_credential_store()?
-                }
+            let store = if let Some(default_store) = keyring_core::get_default_store() {
+                default_store
+            } else {
+                tracing::warn!(
+                    service = KEYCHAIN_SERVICE,
+                    "no platform keyring default store configured; using portable in-memory fallback"
+                );
+                new_mock_credential_store()?
             };
             Ok(Self::with_store(KEYCHAIN_SERVICE, store))
         }
@@ -508,10 +507,24 @@ fn redact_header_values(input: &str, header_name_lower: &str) -> String {
     out
 }
 
-/// Redacts URL query parameters `?key=<val>` / `&key=<val>` / `?api_key=<val>` / `&api_key=<val>`.
+/// Redacts sensitive URL query parameters (`key`, `api_key`, `apikey`, `token`, `access_token`,
+/// `secret`).
 fn redact_query_param_keys(input: &str) -> String {
     let mut out = input.to_owned();
-    for param in ["?key=", "&key=", "?api_key=", "&api_key="] {
+    for param in [
+        "?key=",
+        "&key=",
+        "?api_key=",
+        "&api_key=",
+        "?apikey=",
+        "&apikey=",
+        "?token=",
+        "&token=",
+        "?access_token=",
+        "&access_token=",
+        "?secret=",
+        "&secret=",
+    ] {
         out = redact_query_param_single(&out, param);
     }
     out

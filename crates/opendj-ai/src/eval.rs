@@ -1121,7 +1121,12 @@ fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
-    let idx = (sorted.len().saturating_sub(1) * pct) / 100;
+    let len = sorted.len();
+    let idx = len
+        .saturating_mul(pct)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(len - 1);
     sorted[idx]
 }
 
@@ -1370,4 +1375,34 @@ fn synthesize_eval_catalog(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percentile_u64;
+
+    #[test]
+    fn percentile_u64_uses_nearest_rank_ceiling() {
+        assert_eq!(percentile_u64(&[], 50), 0);
+        assert_eq!(percentile_u64(&[], 95), 0);
+
+        assert_eq!(percentile_u64(&[42], 50), 42);
+        assert_eq!(percentile_u64(&[42], 95), 42);
+
+        // Two-sample latency vector: nearest-rank p50 = 39, p95 = 51.
+        assert_eq!(percentile_u64(&[39, 51], 50), 39);
+        assert_eq!(percentile_u64(&[39, 51], 95), 51);
+
+        // Five-sample vector: ceil(2.5)=3 -> 30, ceil(4.75)=5 -> 50.
+        assert_eq!(percentile_u64(&[10, 20, 30, 40, 50], 50), 30);
+        assert_eq!(percentile_u64(&[10, 20, 30, 40, 50], 95), 50);
+
+        // 100-sample vector: exact nearest-rank positions.
+        let samples: Vec<u64> = (1..=100).collect();
+        assert_eq!(percentile_u64(&samples, 50), 50);
+        assert_eq!(percentile_u64(&samples, 95), 95);
+        assert_eq!(percentile_u64(&samples, 100), 100);
+        assert_eq!(percentile_u64(&samples, 0), 1);
+        assert_eq!(percentile_u64(&samples, 150), 100);
+    }
 }

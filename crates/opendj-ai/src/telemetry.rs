@@ -1643,6 +1643,31 @@ impl Drop for OtelGuard {
     }
 }
 
+/// Strips URL query/fragment components, scrubs embedded URL userinfo, and applies
+/// [`SecretRedactor`] before logging an OTLP endpoint so secrets can never reach log sinks.
+#[cfg(any(feature = "otel", test))]
+fn sanitize_otlp_endpoint_for_log(endpoint: &str) -> String {
+    let without_query_or_fragment = endpoint.split(['?', '#']).next().unwrap_or(endpoint).trim();
+
+    let without_userinfo =
+        if let Some((scheme, after_scheme)) = without_query_or_fragment.split_once("://") {
+            let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let (authority, rest) = after_scheme.split_at(authority_end);
+            if let Some((_, host)) = authority.rsplit_once('@') {
+                format!(
+                    "{scheme}://{}@{host}{rest}",
+                    crate::secrets::REDACTED_PLACEHOLDER
+                )
+            } else {
+                without_query_or_fragment.to_owned()
+            }
+        } else {
+            without_query_or_fragment.to_owned()
+        };
+
+    SecretRedactor::new().redact_str(&without_userinfo)
+}
+
 /// Initializes an opt-in OpenTelemetry OTLP/HTTP `tracing` layer streaming `rig_core::telemetry`
 /// `gen_ai.*` spans directly to Arize Phoenix, Langfuse, Jaeger, or any OTLP/HTTP collector.
 ///
@@ -1685,12 +1710,20 @@ where
         ));
     }
 
+    let redactor = SecretRedactor::new();
+    let logged_endpoint = sanitize_otlp_endpoint_for_log(endpoint);
+
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
         .with_endpoint(endpoint)
         .build()
-        .map_err(|err| AiError::Telemetry(format!("failed to build OTLP span exporter: {err}")))?;
+        .map_err(|err| {
+            AiError::Telemetry(format!(
+                "failed to build OTLP span exporter: {}",
+                redactor.redact_str(&err.to_string())
+            ))
+        })?;
 
     let resource = Resource::builder()
         .with_service_name(service_name.to_owned())
@@ -1705,7 +1738,7 @@ where
     let layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
     tracing::info!(
-        endpoint,
+        endpoint = %logged_endpoint,
         service_name,
         "initialized opt-in OTLP/HTTP tracing layer for gen_ai.* spans"
     );
@@ -1729,4 +1762,41 @@ pub fn otel_exporter_layer_ready() -> bool {
         "verified opentelemetry otlp http exporter pipeline"
     );
     provider.shutdown().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_otlp_endpoint_for_log;
+
+    #[test]
+    fn sanitize_otlp_endpoint_strips_queries_userinfo_and_tokens() {
+        assert_eq!(
+            sanitize_otlp_endpoint_for_log("http://127.0.0.1:4318/v1/traces"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            sanitize_otlp_endpoint_for_log(
+                "http://127.0.0.1:4318/v1/traces?key=AIzaSySuperSecret123456&token=my-tok"
+            ),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        let scrubbed_userinfo = sanitize_otlp_endpoint_for_log(
+            "https://pk-lf-123:sk-proj-secret1234567890@cloud.langfuse.com/api/public/otel?api_key=abc#frag",
+        );
+        assert_eq!(
+            scrubbed_userinfo,
+            "https://[REDACTED]@cloud.langfuse.com/api/public/otel"
+        );
+        assert!(!scrubbed_userinfo.contains("pk-lf-123"));
+        assert!(!scrubbed_userinfo.contains("sk-proj-secret"));
+        assert!(!scrubbed_userinfo.contains("api_key"));
+
+        let scrubbed_path = sanitize_otlp_endpoint_for_log(
+            "https://otlp.example.com/v1/AIzaSySuperSecretKey1234567890/traces",
+        );
+        assert_eq!(
+            scrubbed_path,
+            "https://otlp.example.com/v1/[REDACTED]/traces"
+        );
+    }
 }
