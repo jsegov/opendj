@@ -12,6 +12,7 @@ pub mod id;
 pub mod key;
 pub mod mir;
 pub mod playlist;
+pub mod trace;
 pub mod track;
 pub mod waveform;
 
@@ -39,6 +40,9 @@ pub use mir::{
     unpack_beat_features, unpack_chroma, validate_beat_features_blob,
 };
 pub use playlist::{LEGACY_DEVICESQL_MAX_PLAYLIST_TRACKS, PlaylistNode};
+pub use trace::{
+    AiFeedbackTag, AiProviderKind, AiSpanKind, AiSpanStatus, AiTraceSource, AiTraceStatus,
+};
 pub use track::{TrackFileFormat, TrackMetadata};
 pub use waveform::{
     DEFAULT_PWVC, DETAILED_WAVEFORM_FPS, FlacSeekPoint, PVBR_ENTRY_COUNT, PWAV_COLUMNS,

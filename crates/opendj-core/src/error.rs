@@ -135,6 +135,15 @@ pub enum CoreError {
         value: String,
     },
 
+    /// Unrecognized AI provider, trace, span, or feedback enum wire string.
+    #[error("invalid {kind} value: '{value}'")]
+    InvalidTraceEnum {
+        /// Rust enum type name (e.g., `"AiProviderKind"`, `"AiSpanKind"`).
+        kind: &'static str,
+        /// Unrecognized string input.
+        value: String,
+    },
+
     /// Malformed, truncated, or unsupported version of a packed `beat_features_blob`.
     #[error("invalid beat features blob: {0}")]
     InvalidBeatFeaturesBlob(String),

@@ -3,7 +3,13 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   events,
+  type AiProviderKindDto,
+  type AiSettingsStatusDto,
+  type AiTraceDetailDto,
+  type AiTraceFeedbackDto,
+  type AiTraceSummaryDto,
   type AnalysisProgressEvent,
+  type ApplySetProposalRequest,
   type AuditionSessionDto,
   type AuditionStateEvent,
   type BakeCuesPreviewDto,
@@ -13,22 +19,44 @@ import {
   type BeatAnalysisModeDto,
   type BeatGridDto,
   type BeatGridEditOp,
+  type BridgePathsDto,
+  type CancelSetIdeTurnRequest,
   type ConfirmBakeCuesRequestDto,
+  type CreateSetPlanRequest,
   type CueInputDto,
   type CueRecordDto,
   type DeckIdDto,
+  type EmbeddingProgressEventDto,
+  type EmbeddingStatusDto,
   type ExportPreviewDto,
   type ExportProgressEvent,
   type ExportRequestDto,
   type ExportSummaryDto,
+  type ExportTraceEvalCaseRequest,
+  type ExportTraceEvalCaseResultDto,
+  type FindBridgeRequest,
   type FolderImportStartDto,
   type ImportSummaryDto,
+  type ListAiTracesRequest,
   type LoadedDeckInfoDto,
+  type PivotExploreRequest,
+  type PivotProposalsDto,
   type PlaylistDto,
   type PlaylistTrackDto,
   type QuantizeResolutionDto,
   type Result,
+  type RevertSetRevisionRequest,
+  type RunSetIdeTurnRequest,
+  type RunSetIdeTurnResultDto,
+  type SetIdeAgentEventDto,
+  type SetPlanDetailDto,
+  type SetPlanSummaryDto,
+  type SolveSetArcRequest,
   type StageAuditionRequestDto,
+  type StageSetTransitionAuditionRequest,
+  type StyleProfileSummaryDto,
+  type SubmitTraceFeedbackRequest,
+  type ToggleSetSlotPinRequest,
   type TrackDetailDto,
   type TrackMirDetailDto,
   type TrackPageDto,
@@ -37,6 +65,7 @@ import {
   type TransitionPreviewRequestDto,
   type TransitionRecipeDto,
   type UndoAutomationResultDto,
+  type UpdateAiSettingsRequest,
   type VolumeInfoDto,
   commands,
 } from "../bindings";
@@ -113,6 +142,34 @@ export interface OpenDjClient {
   abortAutomation(groupId: number | null): Promise<number>;
   undoLastAutomation(): Promise<UndoAutomationResultDto>;
   onAuditionState(handler: (event: AuditionStateEvent) => void): Promise<() => void>;
+  // Phase-2 Set IDE, Vibe-Pivot, Bridges, AI Settings, Stage-2 CLAP & Rig Trace Inspector
+  listStyleProfiles(): Promise<StyleProfileSummaryDto[]>;
+  listSetPlans(): Promise<SetPlanSummaryDto[]>;
+  getSetPlanDetail(planId: string): Promise<SetPlanDetailDto>;
+  createSetPlan(request: CreateSetPlanRequest): Promise<SetPlanDetailDto>;
+  deleteSetPlan(planId: string): Promise<boolean>;
+  solveSetArcPlan(request: SolveSetArcRequest): Promise<SetPlanDetailDto>;
+  runSetIdeTurn(request: RunSetIdeTurnRequest): Promise<RunSetIdeTurnResultDto>;
+  cancelSetIdeTurn(request: CancelSetIdeTurnRequest): Promise<boolean>;
+  applySetProposal(request: ApplySetProposalRequest): Promise<SetPlanDetailDto>;
+  revertSetPlanRevision(request: RevertSetRevisionRequest): Promise<SetPlanDetailDto>;
+  toggleSetSlotPin(request: ToggleSetSlotPinRequest): Promise<SetPlanDetailDto>;
+  proposeVibePivot(request: PivotExploreRequest): Promise<PivotProposalsDto>;
+  findSetBridges(request: FindBridgeRequest): Promise<BridgePathsDto>;
+  stageSetTransitionAudition(
+    request: StageSetTransitionAuditionRequest,
+  ): Promise<AuditionSessionDto>;
+  getAiSettings(): Promise<AiSettingsStatusDto>;
+  updateAiSettings(request: UpdateAiSettingsRequest): Promise<AiSettingsStatusDto>;
+  deleteAiApiKey(provider: AiProviderKindDto): Promise<AiSettingsStatusDto>;
+  getEmbeddingStatus(): Promise<EmbeddingStatusDto>;
+  triggerEmbeddingBackfill(priorityPlaylistId: number | null): Promise<EmbeddingStatusDto>;
+  listAiTraces(request: ListAiTracesRequest): Promise<AiTraceSummaryDto[]>;
+  getAiTraceDetail(traceId: string): Promise<AiTraceDetailDto>;
+  submitTraceFeedback(request: SubmitTraceFeedbackRequest): Promise<AiTraceFeedbackDto>;
+  exportTraceEvalCase(request: ExportTraceEvalCaseRequest): Promise<ExportTraceEvalCaseResultDto>;
+  onSetIdeAgentEvent(handler: (event: SetIdeAgentEventDto) => void): Promise<() => void>;
+  onEmbeddingProgress(handler: (event: EmbeddingProgressEventDto) => void): Promise<() => void>;
   // USB Sync & dialogs
   listMountedVolumes(): Promise<VolumeInfoDto[]>;
   previewUsbExport(request: ExportRequestDto): Promise<ExportPreviewDto>;
@@ -370,6 +427,118 @@ class TauriBackendClient implements OpenDjClient {
 
   async onAuditionState(handler: (event: AuditionStateEvent) => void): Promise<() => void> {
     const unlisten = await events.auditionStateEvent.listen((event) => {
+      handler(event.payload);
+    });
+    return unlisten;
+  }
+
+  async listStyleProfiles(): Promise<StyleProfileSummaryDto[]> {
+    return unwrapResult(await commands.listStyleProfiles());
+  }
+
+  async listSetPlans(): Promise<SetPlanSummaryDto[]> {
+    return unwrapResult(await commands.listSetPlans());
+  }
+
+  async getSetPlanDetail(planId: string): Promise<SetPlanDetailDto> {
+    return unwrapResult(await commands.getSetPlanDetail(planId));
+  }
+
+  async createSetPlan(request: CreateSetPlanRequest): Promise<SetPlanDetailDto> {
+    return unwrapResult(await commands.createSetPlan(request));
+  }
+
+  async deleteSetPlan(planId: string): Promise<boolean> {
+    return unwrapResult(await commands.deleteSetPlan(planId));
+  }
+
+  async solveSetArcPlan(request: SolveSetArcRequest): Promise<SetPlanDetailDto> {
+    return unwrapResult(await commands.solveSetArcPlan(request));
+  }
+
+  async runSetIdeTurn(request: RunSetIdeTurnRequest): Promise<RunSetIdeTurnResultDto> {
+    return unwrapResult(await commands.runSetIdeTurn(request));
+  }
+
+  async cancelSetIdeTurn(request: CancelSetIdeTurnRequest): Promise<boolean> {
+    return unwrapResult(await commands.cancelSetIdeTurn(request));
+  }
+
+  async applySetProposal(request: ApplySetProposalRequest): Promise<SetPlanDetailDto> {
+    return unwrapResult(await commands.applySetProposal(request));
+  }
+
+  async revertSetPlanRevision(request: RevertSetRevisionRequest): Promise<SetPlanDetailDto> {
+    return unwrapResult(await commands.revertSetPlanRevision(request));
+  }
+
+  async toggleSetSlotPin(request: ToggleSetSlotPinRequest): Promise<SetPlanDetailDto> {
+    return unwrapResult(await commands.toggleSetSlotPin(request));
+  }
+
+  async proposeVibePivot(request: PivotExploreRequest): Promise<PivotProposalsDto> {
+    return unwrapResult(await commands.proposeVibePivot(request));
+  }
+
+  async findSetBridges(request: FindBridgeRequest): Promise<BridgePathsDto> {
+    return unwrapResult(await commands.findSetBridges(request));
+  }
+
+  async stageSetTransitionAudition(
+    request: StageSetTransitionAuditionRequest,
+  ): Promise<AuditionSessionDto> {
+    return unwrapResult(await commands.stageSetTransitionAudition(request));
+  }
+
+  async getAiSettings(): Promise<AiSettingsStatusDto> {
+    return unwrapResult(await commands.getAiSettings());
+  }
+
+  async updateAiSettings(request: UpdateAiSettingsRequest): Promise<AiSettingsStatusDto> {
+    return unwrapResult(await commands.updateAiSettings(request));
+  }
+
+  async deleteAiApiKey(provider: AiProviderKindDto): Promise<AiSettingsStatusDto> {
+    return unwrapResult(await commands.deleteAiApiKey(provider));
+  }
+
+  async getEmbeddingStatus(): Promise<EmbeddingStatusDto> {
+    return unwrapResult(await commands.getEmbeddingStatus());
+  }
+
+  async triggerEmbeddingBackfill(priorityPlaylistId: number | null): Promise<EmbeddingStatusDto> {
+    return unwrapResult(await commands.triggerEmbeddingBackfill(priorityPlaylistId));
+  }
+
+  async listAiTraces(request: ListAiTracesRequest): Promise<AiTraceSummaryDto[]> {
+    return unwrapResult(await commands.listAiTraces(request));
+  }
+
+  async getAiTraceDetail(traceId: string): Promise<AiTraceDetailDto> {
+    return unwrapResult(await commands.getAiTraceDetail(traceId));
+  }
+
+  async submitTraceFeedback(request: SubmitTraceFeedbackRequest): Promise<AiTraceFeedbackDto> {
+    return unwrapResult(await commands.submitTraceFeedback(request));
+  }
+
+  async exportTraceEvalCase(
+    request: ExportTraceEvalCaseRequest,
+  ): Promise<ExportTraceEvalCaseResultDto> {
+    return unwrapResult(await commands.exportTraceEvalCase(request));
+  }
+
+  async onSetIdeAgentEvent(handler: (event: SetIdeAgentEventDto) => void): Promise<() => void> {
+    const unlisten = await events.setIdeAgentEventDto.listen((event) => {
+      handler(event.payload);
+    });
+    return unlisten;
+  }
+
+  async onEmbeddingProgress(
+    handler: (event: EmbeddingProgressEventDto) => void,
+  ): Promise<() => void> {
+    const unlisten = await events.embeddingProgressEventDto.listen((event) => {
       handler(event.payload);
     });
     return unlisten;

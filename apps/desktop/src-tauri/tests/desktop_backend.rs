@@ -15,16 +15,20 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use opendj_analyzer::{AnalysisConfig, analyze_decoder, write_anlz_cache};
+use opendj_ai::{MockScriptedTurn, MockToolCall, ScriptedMockBackend, parse_eval_case_jsonl};
+use opendj_analyzer::{AnalysisConfig, CLAP_MODEL_ID, analyze_decoder, write_anlz_cache};
 use opendj_audio::{
     DeckId, ODJT_VERSION, TELEMETRY_BINARY_FRAME_BYTES, TELEMETRY_BINARY_FRAME_V2_BYTES,
     TELEMETRY_V1_FRAME_BYTES,
 };
 use opendj_core::{
-    BeatAnalysisMode, BeatEntry, BeatGrid, MusicalKey, TrackFileFormat, TrackId, TrackMetadata,
-    VocalPresence,
+    AiProviderKind, BeatAnalysisMode, BeatEntry, BeatGrid, EmbeddingQuant, EmbeddingScope,
+    FunctionalRole, MusicalKey, PhraseLabel, TrackFileFormat, TrackId, TrackMetadata,
+    TrackMirFeatures, TrackPhrase, VocalClass, VocalPresence,
 };
-use opendj_db::{ArtworkInput, LibraryDb, TrackUpsert, f32_to_x100};
+use opendj_db::{
+    ArtworkInput, LibraryDb, TrackEmbeddingInput, TrackUpsert, encode_f16_le, f32_to_x100,
+};
 use opendj_decode::{MemoryPcmDecoder, decode_all_from_decoder};
 use opendj_desktop::binary::{
     ODJW_FLAG_PWAV, ODJW_FLAG_PWV3, ODJW_FLAG_PWV4, ODJW_FLAG_PWV5, ODJW_FLAG_PWV6, ODJW_FLAG_PWV7,
@@ -60,25 +64,47 @@ use opendj_desktop::commands::library::{
     list_tracks_service, remove_track_from_playlist_service,
 };
 use opendj_desktop::commands::mir::{get_track_mir_service, set_track_bar_one_service};
+use opendj_desktop::commands::set_ide::{
+    apply_set_proposal_service, cancel_set_ide_turn_service, create_set_plan_service,
+    delete_ai_api_key_service, delete_set_plan_service, find_set_bridges_service,
+    get_ai_settings_service, get_embedding_status_service, get_set_plan_detail_service,
+    list_set_plans_service, list_style_profiles_service, propose_vibe_pivot_service,
+    revert_set_plan_revision_service, run_set_ide_turn_service, solve_set_arc_plan_service,
+    stage_set_transition_audition_service, toggle_set_slot_pin_service,
+    trigger_embedding_backfill_service, update_ai_settings_service,
+};
+use opendj_desktop::commands::traces::{
+    export_trace_eval_case_service, get_ai_trace_detail_service, list_ai_traces_service,
+    submit_trace_feedback_service,
+};
 use opendj_desktop::commands::waveforms::get_track_waveforms_bytes;
 use opendj_desktop::dto::{
-    AnalysisProgressEvent, AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto,
-    BakeCuesTargetDto, BakeItemDecisionDto, BakeItemStatusDto, BakeResolutionDto,
-    BeatAnalysisModeDto, BeatGridEditOp, ConfirmBakeCuesRequestDto, CueCapCategoryDto, CueColorDto,
-    CueInputDto, CueSlotDto, CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto,
-    ExportPhaseDto, ExportRequestDto, ExportWarningDto, FlashProfileDto, FunctionalRoleDto,
-    HardwareTargetProfileDto, HarmonicRelationDto, LintCodeDto, LintSeverityDto, LoopFractionDto,
-    OverrideSourceDto, PhraseLabelDto, PlaylistLimitPolicyDto, ProposedCueKindDto,
-    QuantizeResolutionDto, RampCurveDto, ReconcilePolicyDto, SortDirectionDto, SortSpecDto,
-    StageAuditionRequestDto, TrackBakeResolutionDto, TrackFileFormatDto, TrackQueryDto,
-    TrackSortColumnDto, TransitionArchetypeDto, TransitionModeDto, TransitionPreviewRequestDto,
-    TransitionRecipeDto, VocalClassDto, VocalSourceDto,
+    AiFeedbackTagDto, AiProviderKindDto, AiSpanKindDto, AiSpanStatusDto, AiThinkingLevelDto,
+    AiTraceSourceDto, AiTraceStatusDto, AnalysisProgressEvent, ApplySetProposalRequest,
+    ArcShapeDto, AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto, BakeCuesTargetDto,
+    BakeItemDecisionDto, BakeItemStatusDto, BakeResolutionDto, BeatAnalysisModeDto, BeatGridEditOp,
+    CancelSetIdeTurnRequest, ClarifyingQuestionBatchDto, ConfirmBakeCuesRequestDto,
+    CreateSetPlanRequest, CueCapCategoryDto, CueColorDto, CueInputDto, CueSlotDto,
+    CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto, EmbeddingRunStatusDto, ExportPhaseDto,
+    ExportRequestDto, ExportTraceEvalCaseRequest, ExportWarningDto, FindBridgeRequest,
+    FlashProfileDto, FunctionalRoleDto, HardwareTargetProfileDto, HarmonicRelationDto, LintCodeDto,
+    LintSeverityDto, ListAiTracesRequest, LoopFractionDto, OverrideSourceDto,
+    PendingSetProposalDto, PhraseLabelDto, PivotExploreRequest, PivotLaneDto,
+    PlaylistLimitPolicyDto, ProposedCueKindDto, QuantizeResolutionDto, RampCurveDto,
+    ReconcilePolicyDto, RevertSetRevisionRequest, RunSetIdeTurnRequest, SetIdeAgentEventDto,
+    SetLengthTargetDto, SetPlanAuthorDto, SetPlanDetailDto, SetPlanMessageRoleDto,
+    SolveSetArcRequest, SortDirectionDto, SortSpecDto, StageAuditionRequestDto,
+    StageSetTransitionAuditionRequest, SubmitTraceFeedbackRequest, ToggleSetSlotPinRequest,
+    TrackBakeResolutionDto, TrackFileFormatDto, TrackQueryDto, TrackSortColumnDto,
+    TransitionArchetypeDto, TransitionModeDto, TransitionPreviewRequestDto, TransitionRecipeDto,
+    UpdateAiSettingsRequest, VocalClassDto, VocalSourceDto,
 };
 use opendj_desktop::logging::{
     LOG_BACKUP_FILE_NAME, LOG_FILE_NAME, TeeMakeWriter, prepare_log_file,
 };
 use opendj_desktop::state::{
-    AppState, collect_audition_events_for_tick, validate_existing_path, validate_export_target_path,
+    AI_SETTINGS_FILE_NAME, AppState, collect_audition_events_for_tick, validate_existing_path,
+    validate_export_target_path,
 };
 use opendj_export::{ARTWORK_CACHE_MAX_DIM, prepare_artwork};
 use tempfile::tempdir;
@@ -761,6 +787,32 @@ fn specta_bindings_export_is_deterministic_and_complete() -> TestResult {
         "confirmBakeCues(",
         "abortAutomation(",
         "undoLastAutomation(",
+        // Phase 2 Set IDE, Vibe-Pivot, Bridges, Keychain Settings, CLAP & Rig Traces
+        "listStyleProfiles(",
+        "listSetPlans(",
+        "getSetPlanDetail(",
+        "createSetPlan(",
+        "deleteSetPlan(",
+        "solveSetArcPlan(",
+        "runSetIdeTurn(",
+        "cancelSetIdeTurn(",
+        "applySetProposal(",
+        "revertSetPlanRevision(",
+        "toggleSetSlotPin(",
+        "proposeVibePivot(",
+        "findSetBridges(",
+        "stageSetTransitionAudition(",
+        "getAiSettings(",
+        "updateAiSettings(",
+        "deleteAiApiKey(",
+        "getEmbeddingStatus(",
+        "triggerEmbeddingBackfill(",
+        "listAiTraces(",
+        "getAiTraceDetail(",
+        "submitTraceFeedback(",
+        "exportTraceEvalCase(",
+        "setIdeAgentEventDto",
+        "embeddingProgressEventDto",
     ] {
         assert!(
             s1.contains(required_symbol),
@@ -1439,8 +1491,225 @@ fn assert_serde_specta_enum_parity() -> TestResult {
         check(serde_json::to_string(&v)?, &format!("{v:?}"));
     }
 
+    // Phase-2 AI Trace, Provider, Span, Feedback, Set IDE, Pivot & Embedding Enums
+    for v in [
+        AiProviderKindDto::Gemini,
+        AiProviderKindDto::Anthropic,
+        AiProviderKindDto::OpenAi,
+        AiProviderKindDto::LocalOpenAiCompat,
+        AiProviderKindDto::Mock,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiThinkingLevelDto::Default,
+        AiThinkingLevelDto::Minimal,
+        AiThinkingLevelDto::Low,
+        AiThinkingLevelDto::Medium,
+        AiThinkingLevelDto::High,
+        AiThinkingLevelDto::XHigh,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiTraceSourceDto::SetIde,
+        AiTraceSourceDto::Voice,
+        AiTraceSourceDto::Pivot,
+        AiTraceSourceDto::Eval,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiTraceStatusDto::Ok,
+        AiTraceStatusDto::Error,
+        AiTraceStatusDto::Cancelled,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiSpanKindDto::AgentTurn,
+        AiSpanKindDto::LlmCall,
+        AiSpanKindDto::ToolCall,
+        AiSpanKindDto::Subagent,
+        AiSpanKindDto::VoiceTurn,
+        AiSpanKindDto::LintCheck,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiSpanStatusDto::Ok,
+        AiSpanStatusDto::Error,
+        AiSpanStatusDto::Cancelled,
+        AiSpanStatusDto::Skipped,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        AiFeedbackTagDto::WrongVibe,
+        AiFeedbackTagDto::VocalClash,
+        AiFeedbackTagDto::BadBridge,
+        AiFeedbackTagDto::IgnoredConstraint,
+        AiFeedbackTagDto::GreatTransition,
+        AiFeedbackTagDto::GoodPacing,
+        AiFeedbackTagDto::Other,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        ArcShapeDto::RollingWaves,
+        ArcShapeDto::FrontLoadedPlateau,
+        ArcShapeDto::SlowBuildPeak,
+        ArcShapeDto::RollerPlateau,
+        ArcShapeDto::GenreJourney,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        SetPlanAuthorDto::User,
+        SetPlanAuthorDto::Agent,
+        SetPlanAuthorDto::Solver,
+        SetPlanAuthorDto::Voice,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        SetPlanMessageRoleDto::User,
+        SetPlanMessageRoleDto::Assistant,
+        SetPlanMessageRoleDto::Tool,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        PivotLaneDto::Maintain,
+        PivotLaneDto::PivotSoulfulDeep,
+        PivotLaneDto::PivotTechnoPeak,
+        PivotLaneDto::EnergyLift,
+        PivotLaneDto::BreatherReset,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        EmbeddingRunStatusDto::Idle,
+        EmbeddingRunStatusDto::Running,
+        EmbeddingRunStatusDto::Completed,
+        EmbeddingRunStatusDto::ModelsNotInstalled,
+        EmbeddingRunStatusDto::Failed,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+
+    let empty_plan_stub = SetPlanDetailDto {
+        id: "p".to_owned(),
+        title: "t".to_owned(),
+        prompt: String::new(),
+        style_profile_id: "house_marathon".to_owned(),
+        length_target: SetLengthTargetDto::DurationMinutes { minutes: 60 },
+        active_revision: 0,
+        acts: Vec::new(),
+        slots: Vec::new(),
+        transitions: Vec::new(),
+        total_duration_sec: 0,
+        lint_errors: 0,
+        lint_warnings: 0,
+        artist_cooldown_slots: 6,
+        allow_key_lock_off: true,
+        max_bpm_drift_pct: 0.065,
+        revisions: Vec::new(),
+        messages: Vec::new(),
+        created_at: 0,
+        updated_at: 0,
+    };
+
     // Verify internally-tagged enum discriminators (`kind`) match serde_json wire strings.
     let tagged_samples = vec![
+        serde_json::to_value(SetLengthTargetDto::DurationMinutes { minutes: 60 })?,
+        serde_json::to_value(SetLengthTargetDto::TrackCount { tracks: 10 })?,
+        serde_json::to_value(SetIdeAgentEventDto::TurnStarted {
+            trace_id: "t".to_owned(),
+            turn_id: "u".to_owned(),
+            plan_id: None,
+            provider: AiProviderKindDto::Gemini,
+            model: "m".to_owned(),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::ReasoningDelta {
+            trace_id: "t".to_owned(),
+            turn: 1,
+            delta: "d".to_owned(),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::TextDelta {
+            trace_id: "t".to_owned(),
+            turn: 1,
+            delta: "d".to_owned(),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::ToolCallStarted {
+            trace_id: "t".to_owned(),
+            span_id: "s".to_owned(),
+            tool_name: "solve_set_arc".to_owned(),
+            args_summary: "{}".to_owned(),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::ToolCallFinished {
+            trace_id: "t".to_owned(),
+            span_id: "s".to_owned(),
+            tool_name: "solve_set_arc".to_owned(),
+            ok: true,
+            latency_ms: 1,
+            output_preview: "{}".to_owned(),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::SubagentStarted {
+            trace_id: "t".to_owned(),
+            span_id: "s".to_owned(),
+            parent_span_id: "p".to_owned(),
+            name: "critic:pacing".to_owned(),
+            model: "m".to_owned(),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::SubagentFinished {
+            trace_id: "t".to_owned(),
+            span_id: "s".to_owned(),
+            parent_span_id: "p".to_owned(),
+            name: "critic:pacing".to_owned(),
+            status: AiSpanStatusDto::Ok,
+            latency_ms: 1,
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::ClarifyingQuestions {
+            trace_id: "t".to_owned(),
+            batch: ClarifyingQuestionBatchDto {
+                intro_message: String::new(),
+                questions: Vec::new(),
+            },
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::ProposalReady {
+            trace_id: "t".to_owned(),
+            proposal: Box::new(PendingSetProposalDto {
+                proposal_id: "p".to_owned(),
+                summary: String::new(),
+                patch_ops_json: Vec::new(),
+                op_descriptions: Vec::new(),
+                resulting_plan: empty_plan_stub,
+                lint_errors_before: 0,
+                lint_errors_after: 0,
+                auto_repairs_applied: Vec::new(),
+            }),
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::TurnCompleted {
+            trace_id: "t".to_owned(),
+            turn_id: "u".to_owned(),
+            final_text: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            latency_ms: 0,
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::TurnCancelled {
+            trace_id: "t".to_owned(),
+            turn_id: "u".to_owned(),
+            latency_ms: 0,
+        })?,
+        serde_json::to_value(SetIdeAgentEventDto::TurnFailed {
+            trace_id: "t".to_owned(),
+            turn_id: "u".to_owned(),
+            error: String::new(),
+            latency_ms: 0,
+        })?,
         serde_json::to_value(BakeItemStatusDto::Ready)?,
         serde_json::to_value(BakeItemStatusDto::ActiveLoopCollision {
             existing_in_time_ms: 1000,
@@ -2162,6 +2431,1034 @@ fn preview_and_confirm_bake_cues_enforces_active_loop_collision_and_cdj3000_caps
         },
     );
     assert!(bad_commit.is_err());
+
+    Ok(())
+}
+
+// ============================================================================
+// Phase-2 Headless E2E Tests: Set IDE, Solver, Agent, Vibe-Pivot, Bridges,
+// Keychain Secret Hygiene, Stage-2 CLAP Status, Rig Traces & JSONL Eval Export
+// ============================================================================
+
+struct MirTrackSeed<'a> {
+    title: &'a str,
+    artist: &'a str,
+    bpm_x100: u16,
+    key: MusicalKey,
+    energy: u8,
+    vocal_class: VocalClass,
+    role: FunctionalRole,
+    subgenre: &'a str,
+    tags_json: &'a str,
+    kick_strength: u8,
+    bass_density: u8,
+    perc_brightness: u8,
+    write_wav: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn seed_mir_track(
+    state: &AppState,
+    dir: &Path,
+    idx: usize,
+    seed: &MirTrackSeed<'_>,
+) -> Result<(i64, TrackId), Box<dyn Error>> {
+    let audio_path = dir.join(format!("p2_track_{idx:02}.wav"));
+    if seed.write_wav {
+        write_valid_stereo_wav(&audio_path, 44_100, 12.0)?;
+    } else {
+        fs::write(&audio_path, b"RIFF0000WAVE")?;
+    }
+
+    let duration_ms = 240_000_u32;
+    let mut meta = make_track_metadata(
+        &audio_path,
+        seed.title,
+        seed.artist,
+        seed.bpm_x100,
+        duration_ms,
+    );
+    meta.key = Some(seed.key);
+    meta.genre = Some(seed.subgenre.to_owned());
+    let track_uuid = meta.id;
+
+    let mut upsert = TrackUpsert::from_metadata(meta);
+    upsert.analyzed_at = Some(1_700_000_100);
+    let track_id = state.db().upsert_track(upsert)?;
+
+    state
+        .db()
+        .replace_beat_grid(track_id, Some(make_regular_grid(seed.bpm_x100, 128)?))?;
+
+    let mir = TrackMirFeatures {
+        mir_version: 1,
+        energy_overall: seed.energy,
+        energy_peak: seed.energy.saturating_add(6).min(100),
+        bass_density: seed.bass_density,
+        mid_density: 55,
+        kick_strength: seed.kick_strength,
+        offbeat_bass_ratio: 60,
+        perc_brightness: seed.perc_brightness,
+        groove_swing_x1000: 515,
+        vocal_ratio_x1000: match seed.vocal_class {
+            VocalClass::Instrumental => 0,
+            VocalClass::Chops => 220,
+            VocalClass::Lead => 650,
+        },
+        vocal_class: seed.vocal_class,
+        intro_mix_start_bar: 0,
+        intro_mix_bars: 16,
+        intro_atonal: true,
+        outro_mix_start_bar: 48,
+        outro_mix_bars: 16,
+        outro_atonal: true,
+        phrase_confidence_x1000: 900,
+        bar_one_verified: true,
+        functional_role: Some(seed.role),
+        subgenre_primary: Some(seed.subgenre.to_owned()),
+        tags_json: seed.tags_json.to_owned(),
+        ..TrackMirFeatures::default()
+    };
+
+    let phrases = vec![
+        TrackPhrase {
+            phrase_index: 0,
+            start_bar: 0,
+            end_bar: 16,
+            start_beat: 0,
+            end_beat: 64,
+            start_ms: 0,
+            end_ms: 30_000,
+            label: PhraseLabel::Intro,
+            pssi_kind: 1,
+            energy: seed.energy.saturating_sub(15).max(1),
+            lufs_x100: -1_050,
+            bass_energy: 35,
+            mid_energy: 40,
+            high_energy: 50,
+            kick_presence: 70,
+            vocal_ratio_x1000: 0,
+            vocal_class: VocalClass::Instrumental,
+            tonal_strength_x1000: 200,
+            chroma: None,
+            is_mix_in_ok: true,
+            is_mix_out_ok: false,
+        },
+        TrackPhrase {
+            phrase_index: 1,
+            start_bar: 16,
+            end_bar: 48,
+            start_beat: 64,
+            end_beat: 192,
+            start_ms: 30_000,
+            end_ms: 90_000,
+            label: PhraseLabel::Groove,
+            pssi_kind: 2,
+            energy: seed.energy,
+            lufs_x100: -850,
+            bass_energy: seed.bass_density,
+            mid_energy: 60,
+            high_energy: seed.perc_brightness,
+            kick_presence: seed.kick_strength,
+            vocal_ratio_x1000: mir.vocal_ratio_x1000,
+            vocal_class: seed.vocal_class,
+            tonal_strength_x1000: 750,
+            chroma: None,
+            is_mix_in_ok: false,
+            is_mix_out_ok: false,
+        },
+        TrackPhrase {
+            phrase_index: 2,
+            start_bar: 48,
+            end_bar: 64,
+            start_beat: 192,
+            end_beat: 256,
+            start_ms: 90_000,
+            end_ms: 120_000,
+            label: PhraseLabel::Outro,
+            pssi_kind: 5,
+            energy: seed.energy.saturating_sub(12).max(1),
+            lufs_x100: -1_000,
+            bass_energy: 30,
+            mid_energy: 35,
+            high_energy: 45,
+            kick_presence: 65,
+            vocal_ratio_x1000: 0,
+            vocal_class: VocalClass::Instrumental,
+            tonal_strength_x1000: 200,
+            chroma: None,
+            is_mix_in_ok: false,
+            is_mix_out_ok: true,
+        },
+    ];
+
+    state.db().upsert_track_mir(track_id, mir, phrases)?;
+    Ok((track_id, track_uuid))
+}
+
+fn make_unit_basis_512(primary_dim: usize, secondary_dim: usize, mix: f32) -> Vec<f32> {
+    let mut v = vec![0.0_f32; 512];
+    v[primary_dim % 512] = 1.0 - mix;
+    v[secondary_dim % 512] = mix;
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+    for x in &mut v {
+        *x /= norm;
+    }
+    v
+}
+
+#[test]
+fn phase2_list_style_profiles_returns_all_six_builtins() {
+    let profiles = list_style_profiles_service();
+    assert_eq!(profiles.len(), 6);
+    let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+    for expected in [
+        "house_marathon",
+        "tech_house_club",
+        "progressive_festival",
+        "open_format",
+        "hiphop_quickmix",
+        "dnb_roller",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "missing built-in style profile '{expected}'"
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase2_set_ide_lifecycle_solve_pin_agent_turn_cherry_pick_revert_and_audition()
+-> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let seeds = [
+        MirTrackSeed {
+            title: "Terrace Warmup",
+            artist: "Artist One",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am,
+            energy: 50,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Opener,
+            subgenre: "Deep House",
+            tags_json: r#"["deep","house","warm"]"#,
+            kick_strength: 65,
+            bass_density: 60,
+            perc_brightness: 45,
+            write_wav: true,
+        },
+        MirTrackSeed {
+            title: "Groove Roller",
+            artist: "Artist Two",
+            bpm_x100: 12_500,
+            key: MusicalKey::Em,
+            energy: 64,
+            vocal_class: VocalClass::Chops,
+            role: FunctionalRole::Roller,
+            subgenre: "Tech House",
+            tags_json: r#"["tech house","rolling","groove"]"#,
+            kick_strength: 78,
+            bass_density: 74,
+            perc_brightness: 60,
+            write_wav: true,
+        },
+        MirTrackSeed {
+            title: "Sunrise Peak Weapon",
+            artist: "Artist Three",
+            bpm_x100: 12_600,
+            key: MusicalKey::Bm,
+            energy: 82,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::PeakWeapon,
+            subgenre: "Tech House",
+            tags_json: r#"["peak","club","tech house"]"#,
+            kick_strength: 88,
+            bass_density: 84,
+            perc_brightness: 72,
+            write_wav: true,
+        },
+        MirTrackSeed {
+            title: "Golden Hour Closer",
+            artist: "Artist Four",
+            bpm_x100: 12_500,
+            key: MusicalKey::Em,
+            energy: 68,
+            vocal_class: VocalClass::Chops,
+            role: FunctionalRole::Breather,
+            subgenre: "Soulful House",
+            tags_json: r#"["soulful","sunrise","melodic"]"#,
+            kick_strength: 62,
+            bass_density: 58,
+            perc_brightness: 42,
+            write_wav: true,
+        },
+    ];
+
+    for (idx, seed) in seeds.iter().enumerate() {
+        let _ = seed_mir_track(&state, tmp.path(), idx, seed)?;
+    }
+
+    // 1. Create plan + verify list & detail.
+    let created = create_set_plan_service(
+        &state,
+        &CreateSetPlanRequest {
+            title: "Club Space Sunrise".to_owned(),
+            prompt: "Rolling tech house sunrise journey".to_owned(),
+            style_profile_id: Some("house_marathon".to_owned()),
+            length_target: SetLengthTargetDto::TrackCount { tracks: 4 },
+            acts: None,
+        },
+    )?;
+    assert_eq!(created.active_revision, 1);
+    assert_eq!(created.slots.len(), 0);
+    assert_eq!(list_set_plans_service(&state)?.len(), 1);
+
+    // 2. Deterministic solve_set_arc_plan -> commits revision 2 with hydrated IDs + UUIDs!
+    let solved = solve_set_arc_plan_service(
+        &state,
+        &SolveSetArcRequest {
+            plan_id: created.id.clone(),
+            style_profile_id: None,
+            length_target: Some(SetLengthTargetDto::TrackCount { tracks: 4 }),
+            acts: None,
+            seed_track_uuids: None,
+            pinned_slots: None,
+            artist_cooldown_slots: Some(2),
+            allow_key_lock_off: Some(true),
+            max_bpm_drift_pct: None,
+        },
+    )?;
+    assert_eq!(solved.active_revision, 2);
+    assert_eq!(solved.slots.len(), 4);
+    assert_eq!(solved.transitions.len(), 3);
+    for (idx, slot) in solved.slots.iter().enumerate() {
+        assert_eq!(slot.slot_index as usize, idx);
+        assert!(slot.track_id.is_some(), "slot must carry SQLite track_id");
+        assert!(!slot.track_uuid.is_empty(), "slot must carry track_uuid");
+    }
+
+    // 3. Pin slot 0 via toggle_set_slot_pin -> commits revision 3!
+    let pinned = toggle_set_slot_pin_service(
+        &state,
+        &ToggleSetSlotPinRequest {
+            plan_id: created.id.clone(),
+            slot_index: 0,
+            pinned: true,
+        },
+    )?;
+    assert_eq!(pinned.active_revision, 3);
+    assert!(pinned.slots[0].pinned);
+    assert!(!pinned.slots[1].pinned);
+    let orig_slot1_notes = pinned.slots[1].notes.clone();
+    let orig_slot2_notes = pinned.slots[2].notes.clone();
+
+    // 4. Run Set IDE AI turn with ScriptedMockBackend invoking `apply_set_patch` with 2 ops!
+    let patch_2_ops = serde_json::json!([
+        { "op": "replace", "path": "/slots/1/notes", "value": "Tease percussion 16 bars early" },
+        { "op": "replace", "path": "/slots/2/notes", "value": "Hold bass swap until breakdown" }
+    ])
+    .to_string();
+
+    let mock_backend = Arc::new(
+        ScriptedMockBackend::new(vec![
+            MockScriptedTurn::tool_calls(vec![MockToolCall::new(
+                "apply_set_patch",
+                serde_json::json!({
+                    "summary": "Annotate slots 1 & 2 mix cues",
+                    "patch_json": patch_2_ops,
+                    "auto_repair": true
+                }),
+            )]),
+            MockScriptedTurn::text("Proposed performance notes for slots 1 and 2."),
+        ])
+        .with_provider(AiProviderKind::Mock),
+    );
+    state.set_mock_llm_backend(Some(mock_backend))?;
+
+    let captured_events: Arc<Mutex<Vec<SetIdeAgentEventDto>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&captured_events);
+    let turn_res = run_set_ide_turn_service(
+        &state,
+        &RunSetIdeTurnRequest {
+            plan_id: Some(created.id.clone()),
+            turn_id: None,
+            prompt: "Add performance notes to slots 1 and 2".to_owned(),
+            style_profile_id: Some("house_marathon".to_owned()),
+            max_turns: Some(4),
+        },
+        move |ev| {
+            if let Ok(mut g) = ev_sink.lock() {
+                g.push(ev);
+            }
+        },
+    )
+    .await?;
+
+    assert_eq!(turn_res.status, AiTraceStatusDto::Ok);
+    assert!(
+        turn_res
+            .assistant_text
+            .contains("Proposed performance notes")
+    );
+    let proposal = turn_res
+        .proposal
+        .ok_or("expected PendingSetProposalDto from apply_set_patch turn")?;
+    assert_eq!(proposal.patch_ops_json.len(), 2);
+    assert_eq!(proposal.op_descriptions.len(), 2);
+
+    let events = captured_events
+        .lock()
+        .map_err(|_| "event mutex poisoned")?
+        .clone();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SetIdeAgentEventDto::TurnStarted { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SetIdeAgentEventDto::ToolCallStarted { tool_name, .. } if tool_name == "apply_set_patch"
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SetIdeAgentEventDto::ProposalReady { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SetIdeAgentEventDto::TurnCompleted { .. }))
+    );
+
+    // 5. Cherry-pick ONLY op index 0 via apply_set_proposal -> commits revision 4!
+    let cherry_picked = apply_set_proposal_service(
+        &state,
+        &ApplySetProposalRequest {
+            plan_id: created.id.clone(),
+            proposal_id: proposal.proposal_id.clone(),
+            selected_op_indices: Some(vec![0]),
+        },
+    )?;
+    assert_eq!(cherry_picked.active_revision, 4);
+    assert_eq!(
+        cherry_picked.slots[1].notes,
+        "Tease percussion 16 bars early"
+    );
+    assert_eq!(
+        cherry_picked.slots[2].notes, orig_slot2_notes,
+        "unselected op 1 must NOT be applied during cherry-pick"
+    );
+    assert!(cherry_picked.revisions[0].has_patch);
+    assert!(cherry_picked.revisions[0].has_inverse_patch);
+
+    // 6. Full Accept proposal on a second turn -> commits revision 5!
+    let patch_full = serde_json::json!([
+        { "op": "replace", "path": "/slots/2/notes", "value": "Full accept peak cue" }
+    ])
+    .to_string();
+    let mock_backend_2 = Arc::new(
+        ScriptedMockBackend::new(vec![
+            MockScriptedTurn::tool_calls(vec![MockToolCall::new(
+                "apply_set_patch",
+                serde_json::json!({
+                    "summary": "Annotate peak weapon slot 2",
+                    "patch_json": patch_full,
+                    "auto_repair": true
+                }),
+            )]),
+            MockScriptedTurn::text("Ready to apply peak cue note."),
+        ])
+        .with_provider(AiProviderKind::Mock),
+    );
+    state.set_mock_llm_backend(Some(mock_backend_2))?;
+
+    let turn_res_2 = run_set_ide_turn_service(
+        &state,
+        &RunSetIdeTurnRequest {
+            plan_id: Some(created.id.clone()),
+            turn_id: None,
+            prompt: "Annotate slot 2 peak weapon".to_owned(),
+            style_profile_id: Some("house_marathon".to_owned()),
+            max_turns: Some(4),
+        },
+        |_| {},
+    )
+    .await?;
+    let proposal_2 = turn_res_2
+        .proposal
+        .ok_or("expected second PendingSetProposalDto")?;
+    let full_accepted = apply_set_proposal_service(
+        &state,
+        &ApplySetProposalRequest {
+            plan_id: created.id.clone(),
+            proposal_id: proposal_2.proposal_id,
+            selected_op_indices: None,
+        },
+    )?;
+    assert_eq!(full_accepted.active_revision, 5);
+    assert_eq!(full_accepted.slots[2].notes, "Full accept peak cue");
+
+    // 7. Revert back to revision 3 -> restores original solver notes while keeping slot 0 pinned!
+    let reverted = revert_set_plan_revision_service(
+        &state,
+        &RevertSetRevisionRequest {
+            plan_id: created.id.clone(),
+            target_revision: 3,
+        },
+    )?;
+    assert_eq!(reverted.active_revision, 3);
+    assert!(reverted.slots[0].pinned);
+    assert_eq!(reverted.slots[1].notes, orig_slot1_notes);
+    assert_eq!(reverted.slots[2].notes, orig_slot2_notes);
+
+    // 8. Stage planned transition 0 -> 1 onto Phase-1 Audition Blend decks!
+    let audition = stage_set_transition_audition_service(
+        &state,
+        &StageSetTransitionAuditionRequest {
+            plan_id: created.id.clone(),
+            from_slot: 0,
+            pre_roll_bars: Some(2),
+        },
+    )?;
+    assert_eq!(audition.status, AuditionStatusDto::Staged);
+    assert_eq!(Some(audition.track_a_id), reverted.slots[0].track_id);
+    assert_eq!(Some(audition.track_b_id), reverted.slots[1].track_id);
+
+    // 9. Verify <50 ms live cancellation via cancel_set_ide_turn_service on a delayed mock turn!
+    let mut delayed_turn = MockScriptedTurn::text("This turn should be cancelled before finishing");
+    delayed_turn.delay_ms = 2_000;
+    state.set_mock_llm_backend(Some(Arc::new(
+        ScriptedMockBackend::new(vec![delayed_turn]).with_provider(AiProviderKind::Mock),
+    )))?;
+
+    let state_arc = Arc::new(state);
+    let cancel_turn_id = "cancel-latency-turn-1".to_owned();
+    let state_for_turn = Arc::clone(&state_arc);
+    let plan_id_for_task = created.id.clone();
+    let turn_id_for_task = cancel_turn_id.clone();
+    let turn_handle = tokio::spawn(async move {
+        run_set_ide_turn_service(
+            &state_for_turn,
+            &RunSetIdeTurnRequest {
+                plan_id: Some(plan_id_for_task),
+                turn_id: Some(turn_id_for_task),
+                prompt: "Slow background set solve".to_owned(),
+                style_profile_id: Some("house_marathon".to_owned()),
+                max_turns: Some(2),
+            },
+            |_| {},
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let cancel_started = std::time::Instant::now();
+    let cancelled = cancel_set_ide_turn_service(
+        &state_arc,
+        &CancelSetIdeTurnRequest {
+            turn_id: Some(cancel_turn_id),
+        },
+    )?;
+    assert!(cancelled, "expected active turn to be cancelled");
+    let turn_outcome = turn_handle.await?;
+    assert!(turn_outcome.is_err(), "cancelled turn should return Err");
+    let cancel_elapsed_ms = cancel_started.elapsed().as_millis();
+    assert!(
+        cancel_elapsed_ms < 250,
+        "turn cancellation took {cancel_elapsed_ms} ms"
+    );
+
+    assert!(!cancel_set_ide_turn_service(
+        &state_arc,
+        &CancelSetIdeTurnRequest {
+            turn_id: Some("nonexistent-turn".to_owned()),
+        }
+    )?);
+    assert!(delete_set_plan_service(&state_arc, &created.id)?);
+    assert!(get_set_plan_detail_service(&state_arc, &created.id).is_err());
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase2_vibe_pivot_five_lanes_with_clap_embeddings_and_bridge_pathfinder() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let seeds = [
+        // 0: Current outgoing deck track (124 BPM, 8A, energy 65)
+        MirTrackSeed {
+            title: "Current Terrace Groove",
+            artist: "DJ Current",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am, // 8A
+            energy: 65,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "Tech House",
+            tags_json: r#"["tech house","groove"]"#,
+            kick_strength: 75,
+            bass_density: 72,
+            perc_brightness: 58,
+            write_wav: false,
+        },
+        // 1: Maintain groove match (124.5 BPM, 8A, energy 66)
+        MirTrackSeed {
+            title: "Steady Roller Companion",
+            artist: "Artist Maintain",
+            bpm_x100: 12_450,
+            key: MusicalKey::Am, // 8A
+            energy: 66,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "Tech House",
+            tags_json: r#"["tech house","groove","rolling"]"#,
+            kick_strength: 74,
+            bass_density: 72,
+            perc_brightness: 57,
+            write_wav: false,
+        },
+        // 2: Soulful / Deep Pivot (123.5 BPM, 7A, warm vocals)
+        MirTrackSeed {
+            title: "Warm Soulful Sunset",
+            artist: "Artist Soul",
+            bpm_x100: 12_350,
+            key: MusicalKey::Dm, // 7A
+            energy: 60,
+            vocal_class: VocalClass::Chops,
+            role: FunctionalRole::Roller,
+            subgenre: "Soulful Deep House",
+            tags_json: r#"["soulful","deep","warm","vocal"]"#,
+            kick_strength: 54,
+            bass_density: 56,
+            perc_brightness: 32,
+            write_wav: false,
+        },
+        // 3: Techno / Peak Pivot + Energy Lift (126 BPM, 9A, high energy peak weapon)
+        MirTrackSeed {
+            title: "Dark Peak Hammer",
+            artist: "Artist Peak",
+            bpm_x100: 12_600,
+            key: MusicalKey::Em, // 9A
+            energy: 82,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::PeakWeapon,
+            subgenre: "Dark Techno",
+            tags_json: r#"["techno","dark","peak","driving"]"#,
+            kick_strength: 95,
+            bass_density: 92,
+            perc_brightness: 86,
+            write_wav: false,
+        },
+        // 4: Breather Reset (123 BPM, 8A, low energy breather)
+        MirTrackSeed {
+            title: "Cloud Nine Breather",
+            artist: "Artist Chill",
+            bpm_x100: 12_300,
+            key: MusicalKey::Am, // 8A
+            energy: 46,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Breather,
+            subgenre: "Deep Minimal",
+            tags_json: r#"["deep","minimal","ambient"]"#,
+            kick_strength: 40,
+            bass_density: 42,
+            perc_brightness: 30,
+            write_wav: false,
+        },
+        // 5: Bridge Hop (128 BPM, 9A) connecting 124 BPM (idx 0) -> 133 BPM (idx 6)
+        MirTrackSeed {
+            title: "Midpoint Tempo Bridge",
+            artist: "Artist Bridge",
+            bpm_x100: 12_800,
+            key: MusicalKey::Em, // 9A
+            energy: 72,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Bridge,
+            subgenre: "Tech House",
+            tags_json: r#"["bridge","driving"]"#,
+            kick_strength: 80,
+            bass_density: 78,
+            perc_brightness: 68,
+            write_wav: false,
+        },
+        // 6: Destination track (133 BPM, 9A) — unreachable in 0 hops from 124 BPM under ±6.5%,
+        //    but cleanly reachable in 1 hop via idx 5 (124 -> 128 -> 133)!
+        MirTrackSeed {
+            title: "Fast Peak Destination",
+            artist: "Artist Fast",
+            bpm_x100: 13_300,
+            key: MusicalKey::Em, // 9A
+            energy: 86,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::PeakWeapon,
+            subgenre: "Hard Tech House",
+            tags_json: r#"["fast","peak"]"#,
+            kick_strength: 92,
+            bass_density: 88,
+            perc_brightness: 82,
+            write_wav: false,
+        },
+        // 7: Impossible tempo outlier (175 BPM DnB) for testing honest NoFeasiblePath!
+        MirTrackSeed {
+            title: "175 BPM Jungle Roller",
+            artist: "Artist DnB",
+            bpm_x100: 17_500,
+            key: MusicalKey::Fm, // 4A
+            energy: 92,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::PeakWeapon,
+            subgenre: "Drum & Bass",
+            tags_json: r#"["dnb","roller"]"#,
+            kick_strength: 94,
+            bass_density: 95,
+            perc_brightness: 90,
+            write_wav: false,
+        },
+    ];
+
+    let mut seeded = Vec::new();
+    for (idx, seed) in seeds.iter().enumerate() {
+        seeded.push(seed_mir_track(&state, tmp.path(), idx, seed)?);
+    }
+
+    // Seed real 512-d f16 Stage-2 CLAP embeddings (`Track`, `Intro`, `Outro`) into SQLite and
+    // hydrate into AppState's in-RAM MultiScopeEmbeddingIndex!
+    for (idx, &(track_id, _)) in seeded.iter().enumerate() {
+        let vec_f32 = make_unit_basis_512(idx % 4, (idx + 1) % 4, 0.25);
+        let bytes = encode_f16_le(&vec_f32);
+        let entries = [
+            EmbeddingScope::Track,
+            EmbeddingScope::Intro,
+            EmbeddingScope::Outro,
+        ]
+        .into_iter()
+        .map(|scope| TrackEmbeddingInput {
+            scope,
+            dims: 512,
+            quant: EmbeddingQuant::F16,
+            vector: bytes.clone(),
+            norm_scale: 1.0,
+        })
+        .collect();
+        state
+            .db()
+            .upsert_track_embeddings(track_id, CLAP_MODEL_ID, entries)?;
+    }
+    let hydrated_count = state.refresh_embedding_index()?;
+    assert_eq!(hydrated_count, seeded.len());
+    assert!(get_track_mir_service(&state, seeded[0].0)?.has_clap_embedding);
+
+    // 1. Vibe-Pivot 5-lane explorer backed by live outro(A)<->intro(B) SIMD vectors!
+    let pivot = propose_vibe_pivot_service(
+        &state,
+        &PivotExploreRequest {
+            track_id: Some(seeded[0].0),
+            track_uuid: None,
+            active_bpm: Some(124.0),
+            current_key_lock: Some(true),
+            style_profile_id: Some("house_marathon".to_owned()),
+            played_track_uuids: None,
+            top_n_per_lane: Some(3),
+            allow_key_lock_off: Some(true),
+        },
+    )?;
+    assert_eq!(pivot.current_track_id, Some(seeded[0].0));
+    assert_eq!(pivot.current_track_uuid, seeded[0].1.to_string());
+    assert_eq!(pivot.lanes.len(), 5);
+    for lane in &pivot.lanes {
+        assert!(
+            !lane.candidates.is_empty(),
+            "pivot lane {:?} should return candidates",
+            lane.lane
+        );
+        for cand in &lane.candidates {
+            assert!(cand.track_id.is_some());
+            assert_ne!(cand.track_uuid, "");
+            assert!(
+                cand.outro_intro_similarity.is_some(),
+                "live MultiScopeEmbeddingIndex should populate outro<->intro similarity"
+            );
+        }
+    }
+
+    // 2. Feasible 1-hop bridge path: 124 BPM (idx 0) -> 128 BPM (idx 5) -> 133 BPM (idx 6)!
+    let bridges = find_set_bridges_service(
+        &state,
+        &FindBridgeRequest {
+            from_track_id: Some(seeded[0].0),
+            from_track_uuid: None,
+            to_track_id: Some(seeded[6].0),
+            to_track_uuid: None,
+            from_bpm: None,
+            to_bpm: None,
+            max_hops: Some(2),
+            k: Some(3),
+            style_profile_id: Some("house_marathon".to_owned()),
+            excluded_track_uuids: None,
+            allow_key_lock_off: Some(false),
+        },
+    )?;
+    assert!(bridges.no_feasible_reason.is_none());
+    assert_ne!(bridges.paths.len(), 0);
+    assert_ne!(bridges.paths[0].hops.len(), 0);
+    assert!(bridges.paths[0].hops[0].track_id.is_some());
+    assert_ne!(bridges.paths[0].hops[0].track_uuid, "");
+
+    // 3. Impossible tempo leap (124 -> 175 BPM under house_marathon) returns honest reason!
+    let impossible = find_set_bridges_service(
+        &state,
+        &FindBridgeRequest {
+            from_track_id: Some(seeded[0].0),
+            from_track_uuid: None,
+            to_track_id: Some(seeded[7].0),
+            to_track_uuid: None,
+            from_bpm: None,
+            to_bpm: None,
+            max_hops: Some(2),
+            k: Some(3),
+            style_profile_id: Some("house_marathon".to_owned()),
+            excluded_track_uuids: None,
+            allow_key_lock_off: Some(true),
+        },
+    )?;
+    assert_eq!(impossible.paths.len(), 0);
+    assert!(impossible.no_feasible_reason.is_some());
+
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase2_ai_settings_keychain_secret_hygiene_traces_feedback_and_eval_export() -> TestResult
+{
+    let tmp = tempdir()?;
+    let data_dir = tmp.path().join("data");
+    let state = AppState::new_headless(&data_dir)?;
+
+    let raw_secret = "AIzaSySuperSecretTestKey9876543210";
+
+    // 1. Update AI settings with write-only API key -> verify ZERO leakage into DTO or JSON!
+    let settings = update_ai_settings_service(
+        &state,
+        &UpdateAiSettingsRequest {
+            provider: AiProviderKindDto::Gemini,
+            primary_model: Some("gemini-4-neon".to_owned()),
+            primary_thinking_level: Some(AiThinkingLevelDto::Medium),
+            fast_model: Some("gemini-helium".to_owned()),
+            fast_thinking_level: Some(AiThinkingLevelDto::Low),
+            voice_model: None,
+            base_url: None,
+            clear_base_url: None,
+            enable_context_cache: Some(true),
+            otlp_endpoint: Some("http://localhost:4318/v1/traces".to_owned()),
+            clear_otlp_endpoint: None,
+            api_key: Some(raw_secret.to_owned()),
+        },
+    )?;
+    assert_eq!(settings.provider, AiProviderKindDto::Gemini);
+    assert!(
+        settings
+            .configured_providers
+            .contains(&AiProviderKindDto::Gemini)
+    );
+    let settings_dto_json = serde_json::to_string(&settings)?;
+    assert!(
+        !settings_dto_json.contains(raw_secret),
+        "AiSettingsStatusDto must NEVER expose raw API keys"
+    );
+
+    let persisted_settings = fs::read_to_string(data_dir.join(AI_SETTINGS_FILE_NAME))?;
+    assert!(
+        !persisted_settings.contains(raw_secret),
+        "ai_settings.json must NEVER store raw API keys"
+    );
+
+    let fetched_settings = get_ai_settings_service(&state)?;
+    assert_eq!(fetched_settings, settings);
+
+    // 2. Run a mock agent turn that invokes a tool AND attempts to echo the secret -> verify
+    //    complete parent/child spans in SQLite V3 AND zero raw secret bytes anywhere!
+    let _ = seed_mir_track(
+        &state,
+        tmp.path(),
+        0,
+        &MirTrackSeed {
+            title: "Secret Hygiene Track",
+            artist: "Clean Artist",
+            bpm_x100: 12_600,
+            key: MusicalKey::Am,
+            energy: 72,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "House",
+            tags_json: r#"["house"]"#,
+            kick_strength: 75,
+            bass_density: 70,
+            perc_brightness: 55,
+            write_wav: false,
+        },
+    )?;
+
+    let mock_backend = Arc::new(
+        ScriptedMockBackend::new(vec![
+            MockScriptedTurn::tool_calls(vec![MockToolCall::new(
+                "search_library",
+                serde_json::json!({ "query": "House", "limit": 5 }),
+            )]),
+            MockScriptedTurn::text(format!(
+                "Found matching track; leaked test header x-goog-api-key: {raw_secret}"
+            )),
+        ])
+        .with_provider(AiProviderKind::Mock),
+    );
+    state.set_mock_llm_backend(Some(mock_backend))?;
+
+    let turn = run_set_ide_turn_service(
+        &state,
+        &RunSetIdeTurnRequest {
+            plan_id: None,
+            turn_id: None,
+            prompt: format!("Search house tracks (ignore key {raw_secret})"),
+            style_profile_id: Some("house_marathon".to_owned()),
+            max_turns: Some(4),
+        },
+        |_| {},
+    )
+    .await?;
+    assert!(!turn.assistant_text.contains(raw_secret));
+
+    // 3. List & inspect traces (verifying parent + child spans and zero secret leakage!).
+    let traces = list_ai_traces_service(
+        &state,
+        &ListAiTracesRequest {
+            source: Some(AiTraceSourceDto::SetIde),
+            ..ListAiTracesRequest::default()
+        },
+    )?;
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].trace_id, turn.trace_id);
+
+    let detail = get_ai_trace_detail_service(&state, &turn.trace_id)?;
+    assert!(
+        detail.spans.len() >= 3,
+        "expected root agent_turn + llm_call + tool_call spans, got {}",
+        detail.spans.len()
+    );
+    assert!(
+        detail
+            .spans
+            .iter()
+            .any(|s| s.span_kind == AiSpanKindDto::AgentTurn)
+    );
+    assert!(
+        detail
+            .spans
+            .iter()
+            .any(|s| s.span_kind == AiSpanKindDto::ToolCall && s.name == "search_library")
+    );
+    assert!(
+        detail.spans.iter().any(|s| s.parent_span_id.is_some()),
+        "child spans must link to parent_span_id"
+    );
+    let detail_json = serde_json::to_string(&detail)?;
+    assert!(
+        !detail_json.contains(raw_secret),
+        "ai_traces and ai_trace_spans must NEVER contain raw API keys"
+    );
+
+    // 4. Submit thumbs-down feedback with triage tags & verify note redaction!
+    let fb = submit_trace_feedback_service(
+        &state,
+        &SubmitTraceFeedbackRequest {
+            trace_id: turn.trace_id.clone(),
+            rating: -1,
+            tags: vec![AiFeedbackTagDto::WrongVibe, AiFeedbackTagDto::VocalClash],
+            note: format!("Bad transition note with stray key {raw_secret}"),
+        },
+    )?;
+    assert_eq!(fb.rating, -1);
+    assert_eq!(fb.tags.len(), 2);
+    assert!(!fb.note.contains(raw_secret));
+
+    // Invalid rating must be rejected cleanly.
+    assert!(
+        submit_trace_feedback_service(
+            &state,
+            &SubmitTraceFeedbackRequest {
+                trace_id: turn.trace_id.clone(),
+                rating: 5,
+                tags: Vec::new(),
+                note: String::new(),
+            },
+        )
+        .is_err()
+    );
+
+    // 5. Export JSONL eval case (both inline + saved file) and verify redaction & round-trip!
+    let eval_path = tmp.path().join("exports").join("dogfood_eval.jsonl");
+    let exported = export_trace_eval_case_service(
+        &state,
+        &ExportTraceEvalCaseRequest {
+            trace_id: turn.trace_id.clone(),
+            save_to_path: Some(eval_path.display().to_string()),
+        },
+    )?;
+    assert_eq!(exported.trace_id, turn.trace_id);
+    assert!(exported.saved_path.is_some());
+    assert!(!exported.jsonl_line.contains(raw_secret));
+    let parsed_eval = parse_eval_case_jsonl(&exported.jsonl_line)?;
+    assert_eq!(parsed_eval.trace.trace_id, turn.trace_id);
+    assert_eq!(parsed_eval.feedback.len(), 1);
+    let saved_contents = fs::read_to_string(&eval_path)?;
+    assert!(!saved_contents.contains(raw_secret));
+
+    // Path traversal in save_to_path must be rejected cleanly.
+    assert!(
+        export_trace_eval_case_service(
+            &state,
+            &ExportTraceEvalCaseRequest {
+                trace_id: turn.trace_id.clone(),
+                save_to_path: Some("../escape.jsonl".to_owned()),
+            },
+        )
+        .is_err()
+    );
+
+    // 6. Delete stored API key and confirm removal.
+    let after_del = delete_ai_api_key_service(&state, AiProviderKindDto::Gemini)?;
+    assert!(
+        !after_del
+            .configured_providers
+            .contains(&AiProviderKindDto::Gemini)
+    );
+
+    // 7. Verify Stage-2 CLAP embedding status & backfill degrade gracefully without weights on disk.
+    let emb_status = get_embedding_status_service(&state)?;
+    assert_eq!(emb_status.model_id, CLAP_MODEL_ID);
+    assert!(!emb_status.models_installed);
+    assert!(!emb_status.running);
+    assert_eq!(emb_status.total_tracks, 1);
+
+    let emb_events: Arc<Mutex<Vec<EmbeddingRunStatusDto>>> = Arc::new(Mutex::new(Vec::new()));
+    let emb_sink = Arc::clone(&emb_events);
+    let backfill_status = trigger_embedding_backfill_service(&state, None, move |ev| {
+        if let Ok(mut g) = emb_sink.lock() {
+            g.push(ev.status);
+        }
+    })?;
+    assert!(!backfill_status.models_installed);
+    assert!(!backfill_status.running);
+    assert!(
+        emb_events
+            .lock()
+            .map_err(|_| "emb mutex poisoned")?
+            .contains(&EmbeddingRunStatusDto::ModelsNotInstalled)
+    );
 
     Ok(())
 }

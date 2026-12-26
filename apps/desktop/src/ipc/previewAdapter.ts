@@ -1,5 +1,11 @@
 import {
+  type AiProviderKindDto,
+  type AiSettingsStatusDto,
+  type AiTraceDetailDto,
+  type AiTraceFeedbackDto,
+  type AiTraceSummaryDto,
   type AnalysisProgressEvent,
+  type ApplySetProposalRequest,
   type AuditionSessionDto,
   type AuditionStateEvent,
   type AutomationCurveSegmentDto,
@@ -13,30 +19,52 @@ import {
   type BeatEntryDto,
   type BeatGridDto,
   type BeatGridEditOp,
+  type BridgePathsDto,
+  type CancelSetIdeTurnRequest,
   type ConfirmBakeCuesRequestDto,
+  type CreateSetPlanRequest,
   type CueInputDto,
   type CueRecordDto,
   type CurveVisualStateDto,
   type DeckAutomationParamDto,
   type DeckIdDto,
+  type EmbeddingProgressEventDto,
+  type EmbeddingStatusDto,
   type ExportPreviewDto,
   type ExportProgressEvent,
   type ExportRequestDto,
   type ExportSummaryDto,
+  type ExportTraceEvalCaseRequest,
+  type ExportTraceEvalCaseResultDto,
   type ExportWarningDto,
+  type FindBridgeRequest,
   type FolderImportStartDto,
   type FunctionalRoleDto,
   type HardwareTargetProfileDto,
   type ImportSummaryDto,
+  type ListAiTracesRequest,
   type LoadedDeckInfoDto,
   type ModeCompatDto,
   type PhraseLabelDto,
+  type PivotExploreRequest,
+  type PivotProposalsDto,
   type PlaylistDto,
   type PlaylistTrackDto,
   type ProposedCueBakeItemDto,
   type QuantizeResolutionDto,
   type RampCurveDto,
+  type RevertSetRevisionRequest,
+  type RunSetIdeTurnRequest,
+  type RunSetIdeTurnResultDto,
+  type SetIdeAgentEventDto,
+  type SetPlanDetailDto,
+  type SetPlanSummaryDto,
+  type SolveSetArcRequest,
   type StageAuditionRequestDto,
+  type StageSetTransitionAuditionRequest,
+  type StyleProfileSummaryDto,
+  type SubmitTraceFeedbackRequest,
+  type ToggleSetSlotPinRequest,
   type TrackCueBakePlanDto,
   type TrackDetailDto,
   type TrackDto,
@@ -51,6 +79,7 @@ import {
   type TransitionPreviewRequestDto,
   type TransitionRecipeDto,
   type UndoAutomationResultDto,
+  type UpdateAiSettingsRequest,
   type VocalClassDto,
   type VocalSpanDto,
   type VolumeInfoDto,
@@ -80,6 +109,7 @@ import {
   parseTelemetryFrame,
 } from "./binary";
 import type { FileDropEvent, OpenDjClient } from "./client";
+import { PreviewSetIdeEngine } from "./previewSetIde";
 
 const ARTISTS = [
   "Amelie Lens",
@@ -673,9 +703,29 @@ export class PreviewBackendAdapter implements OpenDjClient {
   private fileDropListeners = new Set<(event: FileDropEvent) => void>();
   private auditionListeners = new Set<(event: AuditionStateEvent) => void>();
   private analysisCancelled = false;
+  private readonly setIde: PreviewSetIdeEngine;
 
   constructor() {
     this.seedLibrary();
+    this.setIde = new PreviewSetIdeEngine({
+      tracks: this.tracks,
+      ensureTrackMir: (track) => this.ensureTrackArtifacts(track).mir,
+      evaluateCompat: (a, b, bpm, kl) => this.evaluateModeCompat(a, b, bpm, kl),
+      buildRecipes: (a, mA, b, mB, bpm, recKl) =>
+        this.buildDefaultRecipes(a, mA, b, mB, bpm, recKl),
+      lintTransition: (a, mA, b, mB, recipe, compatOff) =>
+        this.lintRecipe(a, mA, b, mB, recipe, compatOff),
+      markClapEmbeddingsReady: (count) => {
+        for (let i = 0; i < Math.min(count, this.tracks.length); i += 1) {
+          const t = this.tracks[i];
+          if (t === undefined) continue;
+          const existing = this.mirMap.get(t.id);
+          if (existing !== undefined && !existing.has_clap_embedding) {
+            this.mirMap.set(t.id, { ...existing, has_clap_embedding: true });
+          }
+        }
+      },
+    });
   }
 
   private emitAuditionEvent(event: AuditionStateEvent): void {
@@ -3571,6 +3621,116 @@ export class PreviewBackendAdapter implements OpenDjClient {
 
   pickXmlFile(): Promise<string | null> {
     return Promise.resolve("/Music/OpenDJ/rekordbox.xml");
+  }
+
+  // Phase-2 Set IDE, Vibe-Pivot, Bridges, Keychain AI Settings, Stage-2 CLAP & Rig Traces
+  listStyleProfiles(): Promise<StyleProfileSummaryDto[]> {
+    return Promise.resolve(this.setIde.listStyleProfiles());
+  }
+
+  listSetPlans(): Promise<SetPlanSummaryDto[]> {
+    return Promise.resolve(this.setIde.listSetPlans());
+  }
+
+  getSetPlanDetail(planId: string): Promise<SetPlanDetailDto> {
+    return Promise.resolve(this.setIde.getSetPlanDetail(planId));
+  }
+
+  createSetPlan(request: CreateSetPlanRequest): Promise<SetPlanDetailDto> {
+    return Promise.resolve(this.setIde.createSetPlan(request));
+  }
+
+  deleteSetPlan(planId: string): Promise<boolean> {
+    return Promise.resolve(this.setIde.deleteSetPlan(planId));
+  }
+
+  solveSetArcPlan(request: SolveSetArcRequest): Promise<SetPlanDetailDto> {
+    return Promise.resolve(this.setIde.solveSetArcPlan(request));
+  }
+
+  runSetIdeTurn(request: RunSetIdeTurnRequest): Promise<RunSetIdeTurnResultDto> {
+    return this.setIde.runSetIdeTurn(request);
+  }
+
+  cancelSetIdeTurn(request: CancelSetIdeTurnRequest): Promise<boolean> {
+    return Promise.resolve(this.setIde.cancelSetIdeTurn(request));
+  }
+
+  applySetProposal(request: ApplySetProposalRequest): Promise<SetPlanDetailDto> {
+    return Promise.resolve(this.setIde.applySetProposal(request));
+  }
+
+  revertSetPlanRevision(request: RevertSetRevisionRequest): Promise<SetPlanDetailDto> {
+    return Promise.resolve(this.setIde.revertSetPlanRevision(request));
+  }
+
+  toggleSetSlotPin(request: ToggleSetSlotPinRequest): Promise<SetPlanDetailDto> {
+    return Promise.resolve(this.setIde.toggleSetSlotPin(request));
+  }
+
+  proposeVibePivot(request: PivotExploreRequest): Promise<PivotProposalsDto> {
+    return Promise.resolve(this.setIde.proposeVibePivot(request));
+  }
+
+  findSetBridges(request: FindBridgeRequest): Promise<BridgePathsDto> {
+    return Promise.resolve(this.setIde.findSetBridges(request));
+  }
+
+  stageSetTransitionAudition(
+    request: StageSetTransitionAuditionRequest,
+  ): Promise<AuditionSessionDto> {
+    const pair = this.setIde.getTransitionPairForAudition(request.plan_id, request.from_slot);
+    return this.stageAuditionBlend({
+      track_a_id: pair.trackAId,
+      track_b_id: pair.trackBId,
+      recipe: pair.recipe,
+      pre_roll_bars: request.pre_roll_bars ?? 4,
+      style_profile_id: pair.styleProfileId,
+    });
+  }
+
+  getAiSettings(): Promise<AiSettingsStatusDto> {
+    return Promise.resolve(this.setIde.getAiSettings());
+  }
+
+  updateAiSettings(request: UpdateAiSettingsRequest): Promise<AiSettingsStatusDto> {
+    return Promise.resolve(this.setIde.updateAiSettings(request));
+  }
+
+  deleteAiApiKey(provider: AiProviderKindDto): Promise<AiSettingsStatusDto> {
+    return Promise.resolve(this.setIde.deleteAiApiKey(provider));
+  }
+
+  getEmbeddingStatus(): Promise<EmbeddingStatusDto> {
+    return Promise.resolve(this.setIde.getEmbeddingStatus());
+  }
+
+  triggerEmbeddingBackfill(priorityPlaylistId: number | null): Promise<EmbeddingStatusDto> {
+    return Promise.resolve(this.setIde.triggerEmbeddingBackfill(priorityPlaylistId));
+  }
+
+  listAiTraces(request: ListAiTracesRequest): Promise<AiTraceSummaryDto[]> {
+    return Promise.resolve(this.setIde.listAiTraces(request));
+  }
+
+  getAiTraceDetail(traceId: string): Promise<AiTraceDetailDto> {
+    return Promise.resolve(this.setIde.getAiTraceDetail(traceId));
+  }
+
+  submitTraceFeedback(request: SubmitTraceFeedbackRequest): Promise<AiTraceFeedbackDto> {
+    return Promise.resolve(this.setIde.submitTraceFeedback(request));
+  }
+
+  exportTraceEvalCase(request: ExportTraceEvalCaseRequest): Promise<ExportTraceEvalCaseResultDto> {
+    return Promise.resolve(this.setIde.exportTraceEvalCase(request));
+  }
+
+  onSetIdeAgentEvent(handler: (event: SetIdeAgentEventDto) => void): Promise<() => void> {
+    return Promise.resolve(this.setIde.onSetIdeAgentEvent(handler));
+  }
+
+  onEmbeddingProgress(handler: (event: EmbeddingProgressEventDto) => void): Promise<() => void> {
+    return Promise.resolve(this.setIde.onEmbeddingProgress(handler));
   }
 }
 

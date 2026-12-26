@@ -7,7 +7,9 @@ license.workspace = true
 description = "Deterministic genre-extensible DJ transition compatibility, recipe compilation, linting, cue baking, and set-arc planning engine for open-dj."
 
 [dependencies]
+json-patch.workspace = true
 opendj-core.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -6,14 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 description = "Single-pass L1-resident SIMD DSP waveforms, loudness, 24-key detection, and persistent CoreML/ONNX beat/phrase/vocal analysis."
 
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["opendj-decode/ffmpeg"]
+
 [dependencies]
 crossbeam-channel.workspace = true
+hex.workspace = true
 opendj-core.workspace = true
-opendj-decode.workspace = true
+opendj-decode = { workspace = true, default-features = false }
 opendj-formats.workspace = true
 ort.workspace = true
 rayon.workspace = true
 rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wide.workspace = true
