@@ -167,4 +167,106 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
     const client = createOpenDjClient();
     await expect(client.getTrackDetail(999)).rejects.toThrow(/track 999 not found/);
   });
+
+  it("routes all Phase-2 Set IDE, Vibe-Pivot, Bridge, AI Settings, CLAP & Rig Trace commands over live Tauri IPC", async () => {
+    const called: string[] = [];
+
+    mockIPC((cmd) => {
+      called.push(cmd);
+      switch (cmd) {
+        case "list_style_profiles":
+          return [];
+        case "list_set_plans":
+          return [];
+        case "delete_set_plan":
+        case "cancel_set_ide_turn":
+          return true;
+        case "get_ai_settings":
+        case "update_ai_settings":
+        case "delete_ai_api_key":
+          return {
+            provider: "gemini",
+            primary_model: "gemini-2.5-pro",
+            fast_model: "gemini-2.5-flash",
+            voice_model: "gemini-2.5-flash-native-audio-preview-12-2025",
+            base_url: null,
+            enable_context_cache: true,
+            otlp_endpoint: null,
+            configured_providers: ["gemini"],
+          };
+        case "get_embedding_status":
+        case "trigger_embedding_backfill":
+          return {
+            model_id: "laion_clap_music_v1",
+            models_installed: true,
+            embedded_tracks: 10,
+            total_tracks: 10,
+            running: false,
+            priority_playlist_id: null,
+            last_error: null,
+          };
+        case "list_ai_traces":
+          return [];
+        case "export_trace_eval_case":
+          return {
+            trace_id: "t-1",
+            jsonl_line: '{"trace_id":"t-1"}',
+            saved_path: null,
+          };
+        default:
+          throw new Error(`Unexpected Phase-2 command: ${cmd}`);
+      }
+    });
+
+    const client = createOpenDjClient();
+    expect(client.isNativeTauri).toBe(true);
+
+    expect(await client.listStyleProfiles()).toEqual([]);
+    expect(await client.listSetPlans()).toEqual([]);
+    expect(await client.deleteSetPlan("p1")).toBe(true);
+    expect(await client.cancelSetIdeTurn({ turn_id: null })).toBe(true);
+    expect((await client.getAiSettings()).configured_providers).toEqual(["gemini"]);
+    await client.updateAiSettings({
+      provider: "gemini",
+      primary_model: null,
+      fast_model: null,
+      voice_model: null,
+      base_url: null,
+      clear_base_url: null,
+      enable_context_cache: true,
+      otlp_endpoint: null,
+      clear_otlp_endpoint: null,
+      api_key: null,
+    });
+    await client.deleteAiApiKey("gemini");
+    expect((await client.getEmbeddingStatus()).models_installed).toBe(true);
+    await client.triggerEmbeddingBackfill(null);
+    expect(
+      await client.listAiTraces({
+        source: null,
+        plan_id: null,
+        provider: null,
+        status: null,
+        limit: 10,
+        offset: 0,
+      }),
+    ).toEqual([]);
+    expect(
+      (await client.exportTraceEvalCase({ trace_id: "t-1", save_to_path: null })).trace_id,
+    ).toBe("t-1");
+
+    expect(called).toEqual([
+      "list_style_profiles",
+      "list_set_plans",
+      "delete_set_plan",
+      "cancel_set_ide_turn",
+      "get_ai_settings",
+      "update_ai_settings",
+      "delete_ai_api_key",
+      "get_embedding_status",
+      "trigger_embedding_backfill",
+      "list_ai_traces",
+      "export_trace_eval_case",
+    ]);
+  });
 });

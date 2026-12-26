@@ -48,7 +48,10 @@ const rectDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "getBo
 Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", {
   configurable: true,
   value(this: HTMLElement): DOMRect {
-    if (this.dataset.testid === "library-virtual-scroll") {
+    if (
+      this.dataset.testid === "library-virtual-scroll" ||
+      this.dataset.testid === "set-slot-strip-scroll"
+    ) {
       return {
         x: 0,
         y: 0,
@@ -89,7 +92,10 @@ Object.defineProperty(HTMLElement.prototype, "clientHeight", {
 Object.defineProperty(HTMLElement.prototype, "clientWidth", {
   configurable: true,
   get(this: HTMLElement): number {
-    return this.dataset.testid === "library-virtual-scroll" ? 960 : 0;
+    return this.dataset.testid === "library-virtual-scroll" ||
+      this.dataset.testid === "set-slot-strip-scroll"
+      ? 960
+      : 0;
   },
 });
 
@@ -103,6 +109,9 @@ Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
 Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
   configurable: true,
   get(this: HTMLElement): number {
-    return this.dataset.testid === "library-virtual-scroll" ? 960 : 0;
+    return this.dataset.testid === "library-virtual-scroll" ||
+      this.dataset.testid === "set-slot-strip-scroll"
+      ? 960
+      : 0;
   },
 });
