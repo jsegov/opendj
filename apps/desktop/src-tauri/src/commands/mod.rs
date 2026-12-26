@@ -12,6 +12,8 @@
 //!   RFC 6902 proposals, Vibe-Pivot, bridge pathfinder, Keychain AI settings, and Stage-2 CLAP
 //! - [`traces`]: Phase-2 SQLite `V3` AI trace inspection, `👍/👎` triage feedback, and JSONL eval
 //!   case export
+//! - [`voice`]: Phase-3 set-prep Gemini Live voice copilot lifecycle, PTT, live mode/duck/reply
+//!   toggles, and text turns
 
 pub mod audio;
 pub mod audition;
@@ -21,4 +23,5 @@ pub mod library;
 pub mod mir;
 pub mod set_ide;
 pub mod traces;
+pub mod voice;
 pub mod waveforms;

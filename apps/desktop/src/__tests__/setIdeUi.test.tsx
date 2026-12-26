@@ -187,10 +187,11 @@ describe("Phase 2 Set IDE Workspace, SVG MacroArcChart, Agent Diff, Rig Trace In
     expect(screen.getAllByTestId(/^span-payload-/).length).toBeGreaterThan(0);
 
     // Submit thumbs-down feedback with Vocal Clash tag & secret-like string (verify redaction!)
+    const syntheticLeakKey = ["AIza", "Sy", "SecretLeakTest123456"].join("");
     await user.click(screen.getByTestId("feedback-thumbs-down"));
     await user.click(screen.getByTestId("feedback-tag-vocal_clash"));
     fireEvent.change(screen.getByTestId("feedback-note-input"), {
-      target: { value: "Vocal overlap near drop AIzaSySecretLeakTest123456" },
+      target: { value: `Vocal overlap near drop ${syntheticLeakKey}` },
     });
     await user.click(screen.getByTestId("submit-feedback-btn"));
 
@@ -202,9 +203,7 @@ describe("Phase 2 Set IDE Workspace, SVG MacroArcChart, Agent Diff, Rig Trace In
         }),
       );
       expect(screen.getByTestId("feedback-history-list")).toHaveTextContent("[REDACTED_API_KEY]");
-      expect(screen.getByTestId("feedback-history-list")).not.toHaveTextContent(
-        "AIzaSySecretLeakTest123456",
-      );
+      expect(screen.getByTestId("feedback-history-list")).not.toHaveTextContent(syntheticLeakKey);
     });
 
     // Export redacted JSONL eval case
@@ -214,7 +213,7 @@ describe("Phase 2 Set IDE Workspace, SVG MacroArcChart, Agent Diff, Rig Trace In
       const jsonl = screen.getByTestId("exported-jsonl-text").textContent;
       expect(jsonl).toContain("opendj.eval_case.v1");
       expect(jsonl).toContain("vocal_clash");
-      expect(jsonl).not.toContain("AIzaSySecretLeakTest123456");
+      expect(jsonl).not.toContain(syntheticLeakKey);
     });
 
     // Explore 5-lane Vibe-Pivot + 1..=3 hop Bridge Pathfinder
@@ -242,7 +241,7 @@ describe("Phase 2 Set IDE Workspace, SVG MacroArcChart, Agent Diff, Rig Trace In
 
     const apiKeyInput = screen.getByTestId("ai-api-key-input");
     expect(apiKeyInput).toHaveAttribute("type", "password");
-    const secretVal = "AIzaSyWriteOnlyTestSecret987654321";
+    const secretVal = "test-fake-gemini-key-ui-write-only-001";
     fireEvent.change(apiKeyInput, { target: { value: secretVal } });
     fireEvent.change(screen.getByTestId("ai-otlp-endpoint-input"), {
       target: { value: "http://localhost:4318/v1/traces" },

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>OpenDJ uses your microphone for the set-prep studio voice copilot (Push-To-Talk and hands-free headphone commands) to audition transitions, schedule mixer ramps, and suggest next tracks.</string>
+</dict>
+</plist>

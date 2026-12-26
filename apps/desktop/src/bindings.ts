@@ -1108,6 +1108,134 @@ async exportTraceEvalCase(request: ExportTraceEvalCaseRequest) : Promise<Result<
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Returns non-secret set-prep voice copilot status, input devices, audio ring readiness, and stats.
+ * 
+ * # Errors
+ * Returns an error string if internal state locks fail.
+ */
+async getVoiceStatus() : Promise<Result<VoiceStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_voice_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Starts the set-prep Gemini Live voice copilot session and forwards live [`VoiceHudEventDto`]
+ * updates to the `WebView`.
+ * 
+ * # Errors
+ * Returns an error string if the Gemini API key is missing or session startup fails.
+ */
+async startVoiceSession(request: StartVoiceSessionRequest) : Promise<Result<VoiceStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("start_voice_session", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Gracefully stops the voice copilot session, closes the microphone, and reclaims audio rings.
+ * 
+ * # Errors
+ * Returns an error string if graceful shutdown fails.
+ */
+async stopVoiceSession() : Promise<Result<VoiceStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("stop_voice_session") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Triggers Push-To-Talk press on the active voice copilot session.
+ * 
+ * # Errors
+ * Returns an error string if no session is active or command dispatch fails.
+ */
+async voicePttDown() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("voice_ptt_down") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Triggers Push-To-Talk release on the active voice copilot session.
+ * 
+ * # Errors
+ * Returns an error string if no session is active or command dispatch fails.
+ */
+async voicePttUp() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("voice_ptt_up") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Updates voice activation mode (`ptt` <-> `hands_free`) live.
+ * 
+ * # Errors
+ * Returns an error string if updating voice mode fails.
+ */
+async setVoiceMode(request: SetVoiceModeRequest) : Promise<Result<VoiceStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_voice_mode", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Updates PTT studio monitor ducking policy (`duck_15db`, `pause_decks`, `off_headphones`) live.
+ * 
+ * # Errors
+ * Returns an error string if updating duck policy fails.
+ */
+async setVoiceDuckPolicy(request: SetVoiceDuckPolicyRequest) : Promise<Result<VoiceStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_voice_duck_policy", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Live-toggles spoken vs. silent-visual voice replies (`spoken` <-> `silent_visual`) with zero
+ * WebSocket reconnect.
+ * 
+ * # Errors
+ * Returns an error string if updating reply mode fails.
+ */
+async setVoiceReplyMode(request: SetVoiceReplyModeRequest) : Promise<Result<VoiceStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_voice_reply_mode", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sends an explicit text user command over the active Gemini Live voice session.
+ * 
+ * # Errors
+ * Returns an error string if `text` is blank or no session is active.
+ */
+async sendVoiceTextTurn(request: SendVoiceTextTurnRequest) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("send_voice_text_turn", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -1118,12 +1246,14 @@ export const events = __makeEvents__<{
 analysisProgressEvent: AnalysisProgressEvent,
 auditionStateEvent: AuditionStateEvent,
 embeddingProgressEventDto: EmbeddingProgressEventDto,
-setIdeAgentEventDto: SetIdeAgentEventDto
+setIdeAgentEventDto: SetIdeAgentEventDto,
+voiceHudEventDto: VoiceHudEventDto
 }>({
 analysisProgressEvent: "analysis-progress-event",
 auditionStateEvent: "audition-state-event",
 embeddingProgressEventDto: "embedding-progress-event-dto",
-setIdeAgentEventDto: "set-ide-agent-event-dto"
+setIdeAgentEventDto: "set-ide-agent-event-dto",
+voiceHudEventDto: "voice-hud-event-dto"
 })
 
 /** user-defined constants **/
@@ -1728,7 +1858,7 @@ diagnostics: TransitionLintDto[];
 can_restore_previous: boolean }
 /**
  * Typed event emitted when real-time audition automation state changes (manual slider Take Over,
- * natural end-of-blend completion, `Esc` abort, or `Cmd+Z` undo).
+ * natural end-of-blend completion, `Esc` abort, `Cmd+Z` undo, or voice/agent session update).
  */
 export type AuditionStateEvent = 
 /**
@@ -1746,7 +1876,12 @@ export type AuditionStateEvent =
 /**
  * Most recent automation group was rolled back via `Cmd+Z` / `undo_last_automation`.
  */
-{ kind: "automation_undone"; remaining_depth: number; label: string | null }
+{ kind: "automation_undone"; remaining_depth: number; label: string | null } | 
+/**
+ * Active audition session was updated externally (e.g., voice copilot rewind, recipe change,
+ * or scheduled mixer ramps) so WebGL2 ghost curves & HUD stay aligned.
+ */
+{ kind: "session_updated"; session: AuditionSessionDto }
 /**
  * Lifecycle status of the active Audition Blend sandbox session.
  */
@@ -1830,6 +1965,35 @@ visual_state: CurveVisualStateDto;
  * Optional concise HUD milestone pill (e.g. `"LOW SWAP"`, `"MID SCOOP"`, `"HPF WASHOUT"`).
  */
 milestone_label: string | null }
+/**
+ * Human-readable summary of a single cue-bake hardware collision blocking silent write.
+ */
+export type BakeConflictSummaryDto = { 
+/**
+ * Track display label or deck name (e.g., `"Deck A - Outgoing Track"`).
+ */
+track_label: string; 
+/**
+ * Proposed cue comment or role.
+ */
+proposed_cue_comment: string; 
+/**
+ * Conflict kind (`"active_loop_collision"`, `"hot_cue_slot_overwrite"`,
+ * `"memory_cue_time_collision"`, `"slot_cap_exceeded"`, `"cdj_pad_out_of_range"`).
+ */
+conflict_kind: string; 
+/**
+ * Existing colliding cue timestamp in milliseconds, if applicable.
+ */
+existing_in_time_ms: number | null; 
+/**
+ * Existing colliding cue comment, if applicable.
+ */
+existing_comment: string | null; 
+/**
+ * Colliding 0-based hot cue pad slot index, if applicable.
+ */
+slot_index: number | null }
 /**
  * Complete cue bake diff preview returned by `preview_bake_cues`.
  */
@@ -3913,6 +4077,22 @@ export type ProposedCueKindDto =
  */
 "custom"
 /**
+ * Studio monitor behavior applied while PTT is held down.
+ */
+export type PttDuckPolicyDto = 
+/**
+ * Smoothly attenuate master monitor output by `-15 dB` under `VOICE_DUCK_GROUP_ID`.
+ */
+"duck_15db" | 
+/**
+ * Temporarily pause playing decks while speaking and resume them on PTT-up.
+ */
+"pause_decks" | 
+/**
+ * Headphones monitoring: no ducking, no pausing, and AEC3 cleanly bypassed.
+ */
+"off_headphones"
+/**
  * Quantize snap grid resolution (`"eighth"`, `"quarter"`, `"half"`, `"one_beat"`).
  */
 export type QuantizeResolutionDto = 
@@ -4080,6 +4260,14 @@ cached_tokens: number;
  * Wall-clock turn latency in milliseconds.
  */
 latency_ms: number }
+/**
+ * Request payload for `send_voice_text_turn`.
+ */
+export type SendVoiceTextTurnRequest = { 
+/**
+ * User text command/prompt sent over the active Gemini Live session with telemetry snapshot.
+ */
+text: string }
 /**
  * Live streaming event emitted during `run_set_ide_turn` for `AgentDiffDrawer`,
  * `ClarifyingInterviewCard`, and live tool/subagent waterfall chips.
@@ -4487,6 +4675,30 @@ estimated_play_sec: number;
  */
 notes: string }
 /**
+ * Request payload for `set_voice_duck_policy`.
+ */
+export type SetVoiceDuckPolicyRequest = { 
+/**
+ * Desired studio monitor duck policy (`duck_15db`, `pause_decks`, or `off_headphones`).
+ */
+duck_policy: PttDuckPolicyDto }
+/**
+ * Request payload for `set_voice_mode`.
+ */
+export type SetVoiceModeRequest = { 
+/**
+ * Desired voice activation mode (`ptt` or `hands_free`).
+ */
+mode: VoiceModeDto }
+/**
+ * Request payload for `set_voice_reply_mode`.
+ */
+export type SetVoiceReplyModeRequest = { 
+/**
+ * Desired reply mode (`spoken` or `silent_visual`).
+ */
+reply_mode: VoiceReplyModeDto }
+/**
  * Request payload for deterministic `solve_set_arc_plan`.
  */
 export type SolveSetArcRequest = { 
@@ -4591,6 +4803,34 @@ from_slot: number;
  * Optional pre-roll lead-in bars before `mix_out_bar_a` (defaults to `4`).
  */
 pre_roll_bars: number | null }
+/**
+ * Request payload for `start_voice_session`.
+ */
+export type StartVoiceSessionRequest = { 
+/**
+ * Optional initial voice activation mode (defaults to current coordinator preference).
+ */
+mode: VoiceModeDto | null; 
+/**
+ * Optional initial PTT monitor duck policy (defaults to current coordinator preference).
+ */
+duck_policy: PttDuckPolicyDto | null; 
+/**
+ * Optional initial reply mode (defaults to current coordinator preference).
+ */
+reply_mode: VoiceReplyModeDto | null; 
+/**
+ * Optional Gemini Live model override (defaults to `AiRuntimeConfig::voice_model`).
+ */
+model: string | null; 
+/**
+ * Optional host microphone input device name (`null` = system default).
+ */
+input_device_name: string | null; 
+/**
+ * Optional owning `set_plans.id` linked into persisted SQLite `V3` `ai_traces.plan_id`.
+ */
+plan_id: string | null }
 /**
  * Summary of one built-in `opendj-planner` [`StyleProfile`] returned by `list_style_profiles`.
  */
@@ -5710,6 +5950,251 @@ peak_level: number;
  * Coarse vocal classification for this span (`chops` or `lead`).
  */
 vocal_class: VocalClassDto }
+/**
+ * Live Voice Copilot HUD event emitted over Tauri IPC (`voice-hud-event-dto`) whenever session
+ * state, transcripts, `NON_BLOCKING` tools, cue-bake conflict gates, mic RMS level, or errors
+ * update.
+ */
+export type VoiceHudEventDto = 
+/**
+ * Session transitioned between states in the 8-state machine.
+ */
+{ kind: "state_changed"; from: VoiceSessionStateDto; to: VoiceSessionStateDto; reason: string } | 
+/**
+ * User speech input transcription fragment from Gemini Live.
+ */
+{ kind: "input_transcript"; trace_id: string; text: string; finished: boolean } | 
+/**
+ * Model spoken output transcription fragment from Gemini Live.
+ */
+{ kind: "output_transcript"; trace_id: string; text: string; finished: boolean } | 
+/**
+ * A `NON_BLOCKING` voice tool call completed.
+ */
+{ kind: "tool_called"; trace_id: string; call_id: string; name: string; ok: boolean; summary: string } | 
+/**
+ * `save_blend_and_bake_cues` detected an Active Loop or CDJ Hot Cue collision and paused
+ * without overwriting; the UI should immediately open `BakeCuesModal` with `preview` /
+ * `preview_id`.
+ */
+{ kind: "bake_confirmation_required"; trace_id: string; preview_id: string | null; preview: BakeCuesPreviewDto | null; conflicts: BakeConflictSummaryDto[]; summary: string } | 
+/**
+ * User interrupted an active spoken reply (`FlushAuxMonitor` invoked).
+ */
+{ kind: "barge_in"; trace_id: string | null } | 
+/**
+ * Session closed proactively after `45 s` idle timeout while preserving `resumption_handle`.
+ */
+{ kind: "idle_closed"; resumption_handle_saved: boolean } | 
+/**
+ * Server sent a `GoAway` drain notice; seamless reconnect initiated.
+ */
+{ kind: "go_away_received"; time_left: string | null; reconnecting: boolean } | 
+/**
+ * WebSocket reconnected cleanly after `GoAway`, idle close, or transport reset.
+ */
+{ kind: "reconnected"; resumed: boolean } | 
+/**
+ * Live reply mode changed (`spoken` <-> `silent_visual`) with ZERO reconnect.
+ */
+{ kind: "reply_mode_changed"; reply_mode: VoiceReplyModeDto } | 
+/**
+ * Studio monitor duck policy updated.
+ */
+{ kind: "duck_policy_changed"; duck_policy: PttDuckPolicyDto } | 
+/**
+ * Voice activation mode updated (`ptt` <-> `hands_free`).
+ */
+{ kind: "mode_changed"; mode: VoiceModeDto } | 
+/**
+ * Voice turn settled and was persisted into SQLite `V3` (`ai_traces` + `ai_trace_spans`).
+ */
+{ kind: "turn_completed"; trace_id: string; status: AiTraceStatusDto; latency_ms: number } | 
+/**
+ * Throttled live microphone RMS input level (`[0.0, 1.0]`) for Voice HUD meter animation.
+ */
+{ kind: "mic_level"; rms: number } | 
+/**
+ * Redacted non-fatal or transport error surfaced to the Voice HUD.
+ */
+{ kind: "error"; message: string }
+/**
+ * Host audio input (microphone) device metadata reported in [`VoiceStatusDto`].
+ */
+export type VoiceInputDeviceDto = { 
+/**
+ * Human-readable device name reported by the platform audio host.
+ */
+name: string; 
+/**
+ * Default capture sample rate in Hz.
+ */
+default_sample_rate_hz: number; 
+/**
+ * Default input channel count.
+ */
+channels: number; 
+/**
+ * `true` if this device is the system default microphone input.
+ */
+is_default: boolean }
+/**
+ * Voice input activation mode for studio set-prep sessions.
+ */
+export type VoiceModeDto = 
+/**
+ * Push-To-Talk (`Backquote` default hotkey; zero conflict with DJ `Space/Q/W/1-8`).
+ */
+"ptt" | 
+/**
+ * Continuous headphones-mode listening gated by zero-ML bandpass RMS+ZCR VAD.
+ */
+"hands_free"
+/**
+ * Live-toggleable voice reply mode (switches immediately with ZERO WebSocket reconnect).
+ */
+export type VoiceReplyModeDto = 
+/**
+ * Decode `24 kHz` Gemini Live audio replies into the engine's `AuxMonitorWriter`.
+ */
+"spoken" | 
+/**
+ * Send `scheduling: "SILENT"` on tool responses and drop incoming audio bytes for HUD-only feedback.
+ */
+"silent_visual"
+/**
+ * Canonical 8-state lifecycle machine for a Gemini Live set-prep voice session.
+ */
+export type VoiceSessionStateDto = 
+/**
+ * Disconnected; microphone closed (macOS mic LED off). May retain a `resumption_handle`.
+ */
+"idle" | 
+/**
+ * Opening the `BidiGenerateContent` WebSocket (buffering PTT speech in the 2 s pre-connect ring).
+ */
+"connecting" | 
+/**
+ * WebSocket open; `BidiSetupMessage` sent and awaiting server `setupComplete`.
+ */
+"setup_pending" | 
+/**
+ * Connected and idle; proactive `45 s` idle-close timer active.
+ */
+"ready" | 
+/**
+ * Streaming `20 ms` `16 kHz` PCM16LE audio to Gemini Live.
+ */
+"listening" | 
+/**
+ * `activityEnd` (or text turn) sent; awaiting model response or tool calls.
+ */
+"processing" | 
+/**
+ * Receiving Gemini Live audio reply (upsampling to `AuxMonitorWriter` in `Spoken` mode).
+ */
+"speaking" | 
+/**
+ * Recovering from `GoAway` or transport reset while preserving `resumption_handle`.
+ */
+"reconnecting"
+/**
+ * Runtime counters for the active or most recent voice copilot session.
+ */
+export type VoiceSessionStatsDto = { 
+/**
+ * Total WebSocket connections established (initial + reconnects).
+ */
+connect_count: number; 
+/**
+ * Seamless reconnects triggered by `GoAway` or transport recovery.
+ */
+go_away_reconnect_count: number; 
+/**
+ * Proactive idle closes (`45 s` default) that preserved `resumption_handle`.
+ */
+idle_close_count: number; 
+/**
+ * Total `20 ms` `16 kHz` PCM16LE audio frames transmitted over WebSocket.
+ */
+audio_frames_sent: number; 
+/**
+ * Total `20 ms` frames flushed from the 2 s pre-connect ring buffer.
+ */
+preconnect_frames_flushed: number; 
+/**
+ * Total mono `f32` samples written to `AuxMonitorWriter` in `Spoken` mode.
+ */
+aux_frames_written: number; 
+/**
+ * Total incoming server audio chunks dropped in `SilentVisual` mode.
+ */
+silent_audio_chunks_dropped: number; 
+/**
+ * Whether a server `sessionResumptionUpdate.newHandle` is currently stored.
+ */
+has_resumption_handle: boolean }
+/**
+ * Complete non-secret voice copilot status snapshot returned by `get_voice_status` and lifecycle
+ * commands.
+ */
+export type VoiceStatusDto = { 
+/**
+ * `true` while a live voice session handle is started.
+ */
+running: boolean; 
+/**
+ * Current state in the 8-state Gemini Live lifecycle machine.
+ */
+state: VoiceSessionStateDto; 
+/**
+ * Active voice activation mode (`ptt` or `hands_free`).
+ */
+mode: VoiceModeDto; 
+/**
+ * Active PTT monitor duck policy (`duck_15db`, `pause_decks`, or `off_headphones`).
+ */
+duck_policy: PttDuckPolicyDto; 
+/**
+ * Active reply mode (`spoken` or `silent_visual`).
+ */
+reply_mode: VoiceReplyModeDto; 
+/**
+ * Configured Gemini Live model identifier (e.g., `"gemini-live-1"`).
+ */
+model: string; 
+/**
+ * `true` if a Gemini API key is configured in `.env` or macOS Keychain (never leaks key).
+ */
+api_key_configured: boolean; 
+/**
+ * Optional pinned host microphone input device name (`null` = system default).
+ */
+input_device_name: string | null; 
+/**
+ * Available host microphone input devices.
+ */
+available_input_devices: VoiceInputDeviceDto[]; 
+/**
+ * `true` when the engine's post-limiter AEC3 loopback ring is wired and ready.
+ */
+loopback_ready: boolean; 
+/**
+ * `true` when the engine's pre-limiter mono aux monitor ring is wired and ready.
+ */
+aux_monitor_ready: boolean; 
+/**
+ * Latest normalized microphone input RMS level (`[0.0, 1.0]`).
+ */
+mic_level_rms: number; 
+/**
+ * Runtime session counters.
+ */
+stats: VoiceSessionStatsDto; 
+/**
+ * Latest redacted non-fatal error message, if any.
+ */
+last_error: string | null }
 /**
  * Mounted external drive / volume metadata returned by `list_mounted_volumes`.
  */

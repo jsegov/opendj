@@ -48,12 +48,17 @@ import {
   type RevertSetRevisionRequest,
   type RunSetIdeTurnRequest,
   type RunSetIdeTurnResultDto,
+  type SendVoiceTextTurnRequest,
   type SetIdeAgentEventDto,
   type SetPlanDetailDto,
   type SetPlanSummaryDto,
+  type SetVoiceDuckPolicyRequest,
+  type SetVoiceModeRequest,
+  type SetVoiceReplyModeRequest,
   type SolveSetArcRequest,
   type StageAuditionRequestDto,
   type StageSetTransitionAuditionRequest,
+  type StartVoiceSessionRequest,
   type StyleProfileSummaryDto,
   type SubmitTraceFeedbackRequest,
   type ToggleSetSlotPinRequest,
@@ -66,6 +71,8 @@ import {
   type TransitionRecipeDto,
   type UndoAutomationResultDto,
   type UpdateAiSettingsRequest,
+  type VoiceHudEventDto,
+  type VoiceStatusDto,
   type VolumeInfoDto,
   commands,
 } from "../bindings";
@@ -170,6 +177,17 @@ export interface OpenDjClient {
   exportTraceEvalCase(request: ExportTraceEvalCaseRequest): Promise<ExportTraceEvalCaseResultDto>;
   onSetIdeAgentEvent(handler: (event: SetIdeAgentEventDto) => void): Promise<() => void>;
   onEmbeddingProgress(handler: (event: EmbeddingProgressEventDto) => void): Promise<() => void>;
+  // Phase-3 Set-Prep Voice Copilot
+  getVoiceStatus(): Promise<VoiceStatusDto>;
+  startVoiceSession(request: StartVoiceSessionRequest): Promise<VoiceStatusDto>;
+  stopVoiceSession(): Promise<VoiceStatusDto>;
+  voicePttDown(): Promise<void>;
+  voicePttUp(): Promise<void>;
+  setVoiceMode(request: SetVoiceModeRequest): Promise<VoiceStatusDto>;
+  setVoiceDuckPolicy(request: SetVoiceDuckPolicyRequest): Promise<VoiceStatusDto>;
+  setVoiceReplyMode(request: SetVoiceReplyModeRequest): Promise<VoiceStatusDto>;
+  sendVoiceTextTurn(request: SendVoiceTextTurnRequest): Promise<void>;
+  onVoiceHudEvent(handler: (event: VoiceHudEventDto) => void): Promise<() => void>;
   // USB Sync & dialogs
   listMountedVolumes(): Promise<VolumeInfoDto[]>;
   previewUsbExport(request: ExportRequestDto): Promise<ExportPreviewDto>;
@@ -539,6 +557,49 @@ class TauriBackendClient implements OpenDjClient {
     handler: (event: EmbeddingProgressEventDto) => void,
   ): Promise<() => void> {
     const unlisten = await events.embeddingProgressEventDto.listen((event) => {
+      handler(event.payload);
+    });
+    return unlisten;
+  }
+
+  async getVoiceStatus(): Promise<VoiceStatusDto> {
+    return unwrapResult(await commands.getVoiceStatus());
+  }
+
+  async startVoiceSession(request: StartVoiceSessionRequest): Promise<VoiceStatusDto> {
+    return unwrapResult(await commands.startVoiceSession(request));
+  }
+
+  async stopVoiceSession(): Promise<VoiceStatusDto> {
+    return unwrapResult(await commands.stopVoiceSession());
+  }
+
+  async voicePttDown(): Promise<void> {
+    unwrapResult(await commands.voicePttDown());
+  }
+
+  async voicePttUp(): Promise<void> {
+    unwrapResult(await commands.voicePttUp());
+  }
+
+  async setVoiceMode(request: SetVoiceModeRequest): Promise<VoiceStatusDto> {
+    return unwrapResult(await commands.setVoiceMode(request));
+  }
+
+  async setVoiceDuckPolicy(request: SetVoiceDuckPolicyRequest): Promise<VoiceStatusDto> {
+    return unwrapResult(await commands.setVoiceDuckPolicy(request));
+  }
+
+  async setVoiceReplyMode(request: SetVoiceReplyModeRequest): Promise<VoiceStatusDto> {
+    return unwrapResult(await commands.setVoiceReplyMode(request));
+  }
+
+  async sendVoiceTextTurn(request: SendVoiceTextTurnRequest): Promise<void> {
+    unwrapResult(await commands.sendVoiceTextTurn(request));
+  }
+
+  async onVoiceHudEvent(handler: (event: VoiceHudEventDto) => void): Promise<() => void> {
+    const unlisten = await events.voiceHudEventDto.listen((event) => {
       handler(event.payload);
     });
     return unlisten;

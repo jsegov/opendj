@@ -33,6 +33,7 @@ use opendj_db::{
 use opendj_decode::{DecodeOptions, DecodedTrackPcm, FfmpegDecoder};
 use opendj_export::{ARTWORK_CACHE_DIR_NAME, cache_artwork_thumbnail};
 use opendj_planner::{HardwareTargetProfile, PendingSetProposal, SemanticScorer, TrackBakePreview};
+use opendj_voice::{DEFAULT_AUX_MONITOR_CAPACITY_FRAMES, DEFAULT_LOOPBACK_CAPACITY_FRAMES};
 use tokio_util::sync::CancellationToken;
 
 use crate::dto::{
@@ -41,6 +42,7 @@ use crate::dto::{
     TransitionLintDto, TransitionRecipeDto, usize_to_u32,
 };
 use crate::error::{BackendError, Result};
+use crate::voice::VoiceCoordinator;
 
 /// Maximum UI metadata entries retained in `AppState.automation_undo_stack` (matches
 /// `opendj-audio`'s 32-slot RT inline undo ring 1:1).
@@ -59,6 +61,17 @@ const MAX_PENDING_SET_PROPOSALS: usize = 16;
 
 /// Maximum pending `AuditionStateEvent` messages buffered for telemetry stream delivery.
 const MAX_PENDING_AUDITION_EVENTS: usize = 64;
+
+/// Canonical desktop [`EngineConfig`] enabling Phase-3 AEC3 loopback (`16_384` frames) and
+/// spoken aux monitor bus (`192_000` frames = `4.0 s @ 48 kHz`) for both live and headless builds.
+#[must_use]
+pub fn desktop_engine_config() -> EngineConfig {
+    EngineConfig {
+        loopback_capacity_frames: DEFAULT_LOOPBACK_CAPACITY_FRAMES,
+        aux_monitor_capacity_frames: DEFAULT_AUX_MONITOR_CAPACITY_FRAMES,
+        ..EngineConfig::default()
+    }
+}
 
 /// Keeps a platform `cpal` [`AudioOutputStream`] alive on a dedicated owner thread so [`AppState`]
 /// remains strictly `Send + Sync + 'static` across macOS, Linux, and Windows.
@@ -88,7 +101,7 @@ impl AudioOutputOwner {
             .name("opendj-audio-host".to_owned())
             .spawn(move || {
                 match AudioOutputStream::start_engine(
-                    EngineConfig::default(),
+                    desktop_engine_config(),
                     &AudioOutputConfig::default(),
                 ) {
                     Ok((handle, stream)) => {
@@ -550,6 +563,252 @@ impl MirBackfillCoordinator {
     }
 }
 
+/// Cloneable, zero-cycle bundle of shared `Arc` desktop backend handles used identically by
+/// `AppState` IPC commands and `DesktopVoiceHostBridge` (guaranteeing zero duplicated DSP or
+/// planner logic and zero `Arc` reference cycles).
+#[derive(Clone)]
+pub(crate) struct DesktopCoreHandles {
+    pub(crate) db: Arc<LibraryDb>,
+    pub(crate) anlz_cache_dir: PathBuf,
+    pub(crate) audio_handle: Arc<Mutex<AudioEngineHandle>>,
+    pub(crate) telemetry_reader: TelemetryReader,
+    pub(crate) loaded_decks: Arc<Mutex<[Option<LoadedDeckEntry>; 2]>>,
+    pub(crate) embedding_index: Arc<RwLock<MultiScopeEmbeddingIndex>>,
+    pub(crate) audition: Arc<Mutex<Option<AuditionSessionState>>>,
+    pub(crate) automation_undo_stack: Arc<Mutex<VecDeque<AutomationUndoUiEntry>>>,
+    pub(crate) next_automation_group: Arc<AtomicU32>,
+    pub(crate) pending_audition_events: Arc<Mutex<VecDeque<AuditionStateEvent>>>,
+    pub(crate) pending_bake_previews: Arc<Mutex<VecDeque<PendingBakePreview>>>,
+}
+
+impl fmt::Debug for DesktopCoreHandles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopCoreHandles")
+            .field("anlz_cache_dir", &self.anlz_cache_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopCoreHandles {
+    #[must_use]
+    pub(crate) fn db(&self) -> &LibraryDb {
+        &self.db
+    }
+
+    #[must_use]
+    pub(crate) fn telemetry_reader(&self) -> TelemetryReader {
+        self.telemetry_reader.clone()
+    }
+
+    #[must_use]
+    pub(crate) fn semantic_scorer(&self) -> Arc<dyn SemanticScorer> {
+        Arc::new(SharedEmbeddingScorer::new(Arc::clone(
+            &self.embedding_index,
+        )))
+    }
+
+    #[must_use]
+    pub(crate) fn allocate_automation_group_id(&self) -> AutomationGroupId {
+        loop {
+            let id = self.next_automation_group.fetch_add(1, Ordering::AcqRel);
+            if id != 0 && id != VOICE_DUCK_GROUP_ID {
+                return id;
+            }
+        }
+    }
+
+    pub(crate) fn get_audition_session(&self) -> Result<Option<AuditionSessionState>> {
+        let guard = self
+            .audition
+            .lock()
+            .map_err(|_| BackendError::Internal("audition session mutex poisoned".to_owned()))?;
+        Ok(guard.clone())
+    }
+
+    pub(crate) fn set_audition_session(&self, session: Option<AuditionSessionState>) -> Result<()> {
+        let mut guard = self
+            .audition
+            .lock()
+            .map_err(|_| BackendError::Internal("audition session mutex poisoned".to_owned()))?;
+        *guard = session;
+        Ok(())
+    }
+
+    pub(crate) fn take_audition_session(&self) -> Result<Option<AuditionSessionState>> {
+        let mut guard = self
+            .audition
+            .lock()
+            .map_err(|_| BackendError::Internal("audition session mutex poisoned".to_owned()))?;
+        Ok(guard.take())
+    }
+
+    pub(crate) fn push_automation_undo_entry(&self, entry: AutomationUndoUiEntry) -> Result<usize> {
+        let mut guard = self.automation_undo_stack.lock().map_err(|_| {
+            BackendError::Internal("automation undo stack mutex poisoned".to_owned())
+        })?;
+        if guard.len() >= AUTOMATION_UNDO_UI_CAP {
+            let _ = guard.pop_front();
+        }
+        guard.push_back(entry);
+        Ok(guard.len())
+    }
+
+    pub(crate) fn pop_automation_undo_entry(
+        &self,
+    ) -> Result<(Option<AutomationUndoUiEntry>, usize)> {
+        let mut guard = self.automation_undo_stack.lock().map_err(|_| {
+            BackendError::Internal("automation undo stack mutex poisoned".to_owned())
+        })?;
+        let popped = guard.pop_back();
+        Ok((popped, guard.len()))
+    }
+
+    pub(crate) fn push_audition_event(&self, event: AuditionStateEvent) {
+        if let Ok(mut guard) = self.pending_audition_events.lock() {
+            if guard.len() >= MAX_PENDING_AUDITION_EVENTS {
+                let _ = guard.pop_front();
+            }
+            guard.push_back(event);
+        }
+    }
+
+    pub(crate) fn store_bake_preview(&self, preview: PendingBakePreview) -> Result<()> {
+        let mut guard = self
+            .pending_bake_previews
+            .lock()
+            .map_err(|_| BackendError::Internal("bake preview cache mutex poisoned".to_owned()))?;
+        if guard.len() >= MAX_PENDING_BAKE_PREVIEWS {
+            let _ = guard.pop_front();
+        }
+        guard.push_back(preview);
+        Ok(())
+    }
+
+    pub(crate) fn get_bake_preview(&self, preview_id: &str) -> Result<Option<PendingBakePreview>> {
+        let guard = self
+            .pending_bake_previews
+            .lock()
+            .map_err(|_| BackendError::Internal("bake preview cache mutex poisoned".to_owned()))?;
+        Ok(guard.iter().find(|p| p.preview_id == preview_id).cloned())
+    }
+
+    pub(crate) fn remove_bake_preview(&self, preview_id: &str) {
+        if let Ok(mut guard) = self.pending_bake_previews.lock() {
+            guard.retain(|p| p.preview_id != preview_id);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn resolve_track_anlz_dir(&self, track: &TrackRecord) -> PathBuf {
+        let (prefix, rest) = track.metadata.id.local_anlz_shard();
+        let default_dir = self.anlz_cache_dir.join(prefix).join(rest);
+        track
+            .anlz_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.join("ANLZ0000.DAT").is_file()
+                    || p.join("ANLZ0000.EXT").is_file()
+                    || p.join("ANLZ0000.2EX").is_file()
+            })
+            .unwrap_or(default_dir)
+    }
+
+    pub(crate) fn with_audio_handle<T>(
+        &self,
+        f: impl FnOnce(&mut AudioEngineHandle) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self
+            .audio_handle
+            .lock()
+            .map_err(|_| BackendError::Internal("audio engine handle mutex poisoned".to_owned()))?;
+        f(&mut guard)
+    }
+
+    pub(crate) fn set_loaded_deck(
+        &self,
+        deck: DeckId,
+        entry: Option<LoadedDeckEntry>,
+    ) -> Result<()> {
+        let mut guard = self
+            .loaded_decks
+            .lock()
+            .map_err(|_| BackendError::Internal("loaded decks mutex poisoned".to_owned()))?;
+        guard[deck.index()] = entry;
+        Ok(())
+    }
+
+    pub(crate) fn get_loaded_deck(&self, deck: DeckId) -> Result<Option<LoadedDeckEntry>> {
+        let guard = self
+            .loaded_decks
+            .lock()
+            .map_err(|_| BackendError::Internal("loaded decks mutex poisoned".to_owned()))?;
+        Ok(guard[deck.index()].clone())
+    }
+
+    pub(crate) fn sync_loaded_decks_for_track(&self, track_id: i64) -> Result<usize> {
+        let matching: Vec<(DeckId, LoadedDeckEntry)> = {
+            let guard = self
+                .loaded_decks
+                .lock()
+                .map_err(|_| BackendError::Internal("loaded decks mutex poisoned".to_owned()))?;
+            [DeckId::A, DeckId::B]
+                .into_iter()
+                .filter_map(|deck| {
+                    guard[deck.index()]
+                        .as_ref()
+                        .filter(|entry| entry.db_track_id == track_id)
+                        .map(|entry| (deck, entry.clone()))
+                })
+                .collect()
+        };
+
+        if matching.is_empty() {
+            return Ok(0);
+        }
+
+        let Some(detail) = self.db.get_track_detail(track_id)? else {
+            return Ok(0);
+        };
+
+        let cues: Vec<_> = detail.cues.into_iter().map(|c| c.cue).collect();
+        let loudness = detail.track.loudness_info();
+        let mut updated = 0_usize;
+
+        for (deck, prev) in matching {
+            let refreshed = Arc::new(DeckTrackData::from_pcm(
+                prev.track_uuid,
+                Arc::clone(&prev.track_data.pcm),
+                DeckTrackOptions {
+                    beat_grid: detail.beat_grid.clone(),
+                    cues: cues.clone(),
+                    loudness,
+                    original_bpm_x100: detail.track.metadata.bpm_x100,
+                    disable_quantize: detail.track.metadata.disable_quantize,
+                    auto_cue_mode: AutoCueMode::default(),
+                },
+            ));
+
+            self.with_audio_handle(|handle| {
+                handle.update_track_data(deck, Arc::clone(&refreshed))?;
+                Ok(())
+            })?;
+            self.set_loaded_deck(
+                deck,
+                Some(LoadedDeckEntry {
+                    db_track_id: track_id,
+                    track_uuid: prev.track_uuid,
+                    track_data: refreshed,
+                }),
+            )?;
+            updated += 1;
+        }
+
+        Ok(updated)
+    }
+}
+
 /// Shared application state managed by Tauri (`app.manage(AppState)`).
 pub struct AppState {
     db: Arc<LibraryDb>,
@@ -573,10 +832,11 @@ pub struct AppState {
     mock_llm_backend: RwLock<Option<Arc<dyn LlmBackend>>>,
     export_running: Arc<AtomicBool>,
     audition: Arc<Mutex<Option<AuditionSessionState>>>,
-    automation_undo_stack: Mutex<VecDeque<AutomationUndoUiEntry>>,
-    next_automation_group: AtomicU32,
+    automation_undo_stack: Arc<Mutex<VecDeque<AutomationUndoUiEntry>>>,
+    next_automation_group: Arc<AtomicU32>,
     pending_audition_events: Arc<Mutex<VecDeque<AuditionStateEvent>>>,
-    pending_bake_previews: Mutex<VecDeque<PendingBakePreview>>,
+    pending_bake_previews: Arc<Mutex<VecDeque<PendingBakePreview>>>,
+    voice: Arc<VoiceCoordinator>,
     audio_output: Option<AudioOutputOwner>,
     headless_renderer: Option<Arc<Mutex<AudioRenderer>>>,
     headless_clock_ns: AtomicU64,
@@ -595,9 +855,10 @@ impl fmt::Debug for AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        // Stop any active playhead streaming loop, AI turns, embedding backfill, MIR backfill,
-        // and background folder analysis cleanly.
+        // Stop any active playhead streaming loop, voice session, AI turns, embedding backfill,
+        // MIR backfill, and background folder analysis cleanly.
         self.playhead_sub_gen.fetch_add(1, Ordering::AcqRel);
+        self.voice.cancel_active_on_drop();
         let _ = self.cancel_agent_turns(None);
         self.embedding.cancel_and_join();
         self.mir_backfill.cancel_and_join();
@@ -629,6 +890,7 @@ impl AppState {
         Self::init(data_dir.into(), false)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn init(data_dir: PathBuf, try_live_audio: bool) -> Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let anlz_cache_dir = data_dir.join("anlz_cache");
@@ -641,7 +903,7 @@ impl AppState {
         migrate_inline_artwork_if_needed(&db, &db_path, &artwork_cache_dir);
         let deck_loader = Mutex::new(DeckLoader::spawn()?);
 
-        let (handle, audio_output, headless_renderer) = if try_live_audio {
+        let (mut handle, audio_output, headless_renderer) = if try_live_audio {
             if let Some((h, owner)) = AudioOutputOwner::try_start() {
                 tracing::info!(
                     device = %owner.device_name,
@@ -650,13 +912,17 @@ impl AppState {
                 );
                 (h, Some(owner), None)
             } else {
-                let (h, renderer) = create_engine(EngineConfig::default())?;
+                let (h, renderer) = create_engine(desktop_engine_config())?;
                 (h, None, Some(Arc::new(Mutex::new(renderer))))
             }
         } else {
-            let (h, renderer) = create_engine(EngineConfig::default())?;
+            let (h, renderer) = create_engine(desktop_engine_config())?;
             (h, None, Some(Arc::new(Mutex::new(renderer))))
         };
+
+        let engine_cfg = handle.config();
+        let loopback_reader = handle.take_loopback_reader();
+        let aux_monitor_writer = handle.take_aux_monitor_writer();
 
         let telemetry_reader = handle.telemetry_reader();
         let mir_backfill = Arc::new(MirBackfillCoordinator::default());
@@ -674,7 +940,15 @@ impl AppState {
         let embedding = Arc::new(EmbeddingCoordinator::new(data_dir.join("models")));
 
         // Load non-secret AI runtime preferences (`ai_settings.json`, zero raw API keys).
-        let ai_config = Arc::new(RwLock::new(load_ai_settings_file(&data_dir)));
+        let loaded_ai_config = load_ai_settings_file(&data_dir);
+        let voice = Arc::new(VoiceCoordinator::new(
+            loopback_reader,
+            aux_monitor_writer,
+            engine_cfg.loopback_capacity_frames,
+            engine_cfg.aux_monitor_capacity_frames,
+            loaded_ai_config.voice_model.clone(),
+        ));
+        let ai_config = Arc::new(RwLock::new(loaded_ai_config));
 
         // Desktop app checks process env & `.env` files first (`EnvFileSecretStore`) and falls
         // back to OS Keychain (`KeychainSecretStore`) so local `.env` keys work without macOS
@@ -716,10 +990,15 @@ impl AppState {
             mock_llm_backend: RwLock::new(None),
             export_running: Arc::new(AtomicBool::new(false)),
             audition: Arc::new(Mutex::new(None)),
-            automation_undo_stack: Mutex::new(VecDeque::with_capacity(AUTOMATION_UNDO_UI_CAP)),
-            next_automation_group: AtomicU32::new(1),
+            automation_undo_stack: Arc::new(Mutex::new(VecDeque::with_capacity(
+                AUTOMATION_UNDO_UI_CAP,
+            ))),
+            next_automation_group: Arc::new(AtomicU32::new(1)),
             pending_audition_events: Arc::new(Mutex::new(VecDeque::new())),
-            pending_bake_previews: Mutex::new(VecDeque::with_capacity(MAX_PENDING_BAKE_PREVIEWS)),
+            pending_bake_previews: Arc::new(Mutex::new(VecDeque::with_capacity(
+                MAX_PENDING_BAKE_PREVIEWS,
+            ))),
+            voice,
             audio_output,
             headless_renderer,
             headless_clock_ns: AtomicU64::new(0),
@@ -733,6 +1012,39 @@ impl AppState {
         }
 
         Ok(state)
+    }
+
+    /// Returns the shared Phase-3 set-prep [`VoiceCoordinator`].
+    #[must_use]
+    pub fn voice(&self) -> &Arc<VoiceCoordinator> {
+        &self.voice
+    }
+
+    /// Returns the active [`EngineConfig`] of the underlying real-time audio engine.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Internal`] if the audio handle mutex is poisoned.
+    pub fn audio_engine_config(&self) -> Result<EngineConfig> {
+        self.with_audio_handle(|h| Ok(h.config()))
+    }
+
+    /// Clones a non-cyclic [`DesktopCoreHandles`] bundle sharing `AppState`'s DB, audio handle,
+    /// loaded decks, CLAP embedding index, audition session, undo stack, and bake preview cache.
+    #[must_use]
+    pub(crate) fn core_handles(&self) -> DesktopCoreHandles {
+        DesktopCoreHandles {
+            db: Arc::clone(&self.db),
+            anlz_cache_dir: self.anlz_cache_dir.clone(),
+            audio_handle: Arc::clone(&self.audio_handle),
+            telemetry_reader: self.telemetry_reader.clone(),
+            loaded_decks: Arc::clone(&self.loaded_decks),
+            embedding_index: Arc::clone(&self.embedding_index),
+            audition: Arc::clone(&self.audition),
+            automation_undo_stack: Arc::clone(&self.automation_undo_stack),
+            next_automation_group: Arc::clone(&self.next_automation_group),
+            pending_audition_events: Arc::clone(&self.pending_audition_events),
+            pending_bake_previews: Arc::clone(&self.pending_bake_previews),
+        }
     }
 
     /// Returns a reference to the local `SQLite` 3 WAL library database.

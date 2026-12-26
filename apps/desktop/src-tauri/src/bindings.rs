@@ -14,9 +14,12 @@ use crate::binary::{
     ODJW_FLAG_PWAV, ODJW_FLAG_PWV3, ODJW_FLAG_PWV4, ODJW_FLAG_PWV5, ODJW_FLAG_PWV6, ODJW_FLAG_PWV7,
     ODJW_HEADER_BYTES, ODJW_VERSION,
 };
-use crate::commands::{audio, audition, cues, export, library, mir, set_ide, traces, waveforms};
+use crate::commands::{
+    audio, audition, cues, export, library, mir, set_ide, traces, voice, waveforms,
+};
 use crate::dto::{
     AnalysisProgressEvent, AuditionStateEvent, EmbeddingProgressEventDto, SetIdeAgentEventDto,
+    VoiceHudEventDto,
 };
 use crate::error::{BackendError, Result};
 
@@ -121,12 +124,23 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             traces::get_ai_trace_detail,
             traces::submit_trace_feedback,
             traces::export_trace_eval_case,
+            // Phase 3 Set-Prep Gemini Live Voice Copilot
+            voice::get_voice_status,
+            voice::start_voice_session,
+            voice::stop_voice_session,
+            voice::voice_ptt_down,
+            voice::voice_ptt_up,
+            voice::set_voice_mode,
+            voice::set_voice_duck_policy,
+            voice::set_voice_reply_mode,
+            voice::send_voice_text_turn,
         ])
         .events(collect_events![
             AnalysisProgressEvent,
             AuditionStateEvent,
             SetIdeAgentEventDto,
-            EmbeddingProgressEventDto
+            EmbeddingProgressEventDto,
+            VoiceHudEventDto
         ])
 }
 

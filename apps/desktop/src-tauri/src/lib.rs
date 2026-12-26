@@ -22,6 +22,8 @@ pub mod error;
 pub mod logging;
 #[cfg(feature = "desktop")]
 pub mod state;
+#[cfg(feature = "desktop")]
+pub mod voice;
 
 #[cfg(feature = "desktop")]
 use std::path::PathBuf;

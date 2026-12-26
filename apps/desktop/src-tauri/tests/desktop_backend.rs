@@ -8,13 +8,18 @@
 //!   full export, and 0-byte incremental re-sync
 //! - Path traversal security rejection and `tauri-specta` `bindings.ts` determinism
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::f32::consts::TAU;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use futures::{SinkExt, StreamExt};
 use opendj_ai::{MockScriptedTurn, MockToolCall, ScriptedMockBackend, parse_eval_case_jsonl};
 use opendj_analyzer::{AnalysisConfig, CLAP_MODEL_ID, analyze_decoder, write_anlz_cache};
 use opendj_audio::{
@@ -77,27 +82,35 @@ use opendj_desktop::commands::traces::{
     export_trace_eval_case_service, get_ai_trace_detail_service, list_ai_traces_service,
     submit_trace_feedback_service,
 };
+use opendj_desktop::commands::voice::{
+    get_voice_status_service, send_voice_text_turn_service, set_voice_duck_policy_service,
+    set_voice_mode_service, set_voice_reply_mode_service, start_voice_session_with_options,
+    stop_voice_session_service, voice_ptt_down_service, voice_ptt_up_service,
+};
 use opendj_desktop::commands::waveforms::get_track_waveforms_bytes;
 use opendj_desktop::dto::{
     AiFeedbackTagDto, AiProviderKindDto, AiSpanKindDto, AiSpanStatusDto, AiThinkingLevelDto,
     AiTraceSourceDto, AiTraceStatusDto, AnalysisProgressEvent, ApplySetProposalRequest,
-    ArcShapeDto, AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto, BakeCuesTargetDto,
-    BakeItemDecisionDto, BakeItemStatusDto, BakeResolutionDto, BeatAnalysisModeDto, BeatGridEditOp,
-    CancelSetIdeTurnRequest, ClarifyingQuestionBatchDto, ConfirmBakeCuesRequestDto,
-    CreateSetPlanRequest, CueCapCategoryDto, CueColorDto, CueInputDto, CueSlotDto,
-    CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto, EmbeddingRunStatusDto, ExportPhaseDto,
-    ExportRequestDto, ExportTraceEvalCaseRequest, ExportWarningDto, FindBridgeRequest,
-    FlashProfileDto, FunctionalRoleDto, HardwareTargetProfileDto, HarmonicRelationDto, LintCodeDto,
-    LintSeverityDto, ListAiTracesRequest, LoopFractionDto, OverrideSourceDto,
-    PendingSetProposalDto, PhraseLabelDto, PivotExploreRequest, PivotLaneDto,
-    PlaylistLimitPolicyDto, ProposedCueKindDto, QuantizeResolutionDto, RampCurveDto,
-    ReconcilePolicyDto, RevertSetRevisionRequest, RunSetIdeTurnRequest, SetIdeAgentEventDto,
-    SetLengthTargetDto, SetPlanAuthorDto, SetPlanDetailDto, SetPlanMessageRoleDto,
-    SolveSetArcRequest, SortDirectionDto, SortSpecDto, StageAuditionRequestDto,
-    StageSetTransitionAuditionRequest, SubmitTraceFeedbackRequest, ToggleSetSlotPinRequest,
+    ArcShapeDto, AuditionSessionDto, AuditionStateEvent, AuditionStatusDto, BakeCuesRequestDto,
+    BakeCuesTargetDto, BakeItemDecisionDto, BakeItemStatusDto, BakeResolutionDto,
+    BeatAnalysisModeDto, BeatGridEditOp, CancelSetIdeTurnRequest, ClarifyingQuestionBatchDto,
+    ConfirmBakeCuesRequestDto, CreateSetPlanRequest, CueCapCategoryDto, CueColorDto, CueInputDto,
+    CueSlotDto, CurveVisualStateDto, DeckAutomationParamDto, DeckIdDto, EmbeddingRunStatusDto,
+    ExportPhaseDto, ExportRequestDto, ExportTraceEvalCaseRequest, ExportWarningDto,
+    FindBridgeRequest, FlashProfileDto, FunctionalRoleDto, HardwareTargetProfileDto,
+    HarmonicRelationDto, LintCodeDto, LintSeverityDto, ListAiTracesRequest, LoopFractionDto,
+    ModeCompatDto, OverrideSourceDto, PendingSetProposalDto, PhraseLabelDto, PivotExploreRequest,
+    PivotLaneDto, PlaylistLimitPolicyDto, ProposedCueKindDto, PttDuckPolicyDto,
+    QuantizeResolutionDto, RampCurveDto, ReconcilePolicyDto, RevertSetRevisionRequest,
+    RunSetIdeTurnRequest, SendVoiceTextTurnRequest, SetIdeAgentEventDto, SetLengthTargetDto,
+    SetPlanAuthorDto, SetPlanDetailDto, SetPlanMessageRoleDto, SetVoiceDuckPolicyRequest,
+    SetVoiceModeRequest, SetVoiceReplyModeRequest, SolveSetArcRequest, SortDirectionDto,
+    SortSpecDto, StageAuditionRequestDto, StageSetTransitionAuditionRequest,
+    StartVoiceSessionRequest, SubmitTraceFeedbackRequest, ToggleSetSlotPinRequest,
     TrackBakeResolutionDto, TrackFileFormatDto, TrackQueryDto, TrackSortColumnDto,
     TransitionArchetypeDto, TransitionModeDto, TransitionPreviewRequestDto, TransitionRecipeDto,
-    UpdateAiSettingsRequest, VocalClassDto, VocalSourceDto,
+    UpdateAiSettingsRequest, VocalClassDto, VocalSourceDto, VoiceHudEventDto, VoiceModeDto,
+    VoiceReplyModeDto, VoiceSessionStateDto,
 };
 use opendj_desktop::logging::{
     LOG_BACKUP_FILE_NAME, LOG_FILE_NAME, TeeMakeWriter, prepare_log_file,
@@ -106,8 +119,21 @@ use opendj_desktop::state::{
     AI_SETTINGS_FILE_NAME, AppState, collect_audition_events_for_tick, validate_existing_path,
     validate_export_target_path,
 };
+use opendj_desktop::voice::VoiceStartOptions;
 use opendj_export::{ARTWORK_CACHE_MAX_DIM, prepare_artwork};
+use opendj_voice::{
+    DEFAULT_AUX_MONITOR_CAPACITY_FRAMES, DEFAULT_LOOPBACK_CAPACITY_FRAMES, GEMINI_API_KEY_HEADER,
+    MockVoiceAudioSource, sine_wave,
+};
 use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio::time::{Instant as TokioInstant, sleep as tokio_sleep};
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse as WsErrorResponse, Request as WsServerRequest, Response as WsServerResponse,
+};
 use tracing_subscriber::fmt::MakeWriter;
 
 type TestResult = std::result::Result<(), Box<dyn Error>>;
@@ -724,6 +750,7 @@ fn path_validation_rejects_traversal_and_system_roots() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn specta_bindings_export_is_deterministic_and_complete() -> TestResult {
     let tmp = tempdir()?;
     let p1 = tmp.path().join("bindings_1.ts");
@@ -813,6 +840,17 @@ fn specta_bindings_export_is_deterministic_and_complete() -> TestResult {
         "exportTraceEvalCase(",
         "setIdeAgentEventDto",
         "embeddingProgressEventDto",
+        // Phase 3 Set-Prep Voice Copilot Commands & Events
+        "getVoiceStatus(",
+        "startVoiceSession(",
+        "stopVoiceSession(",
+        "voicePttDown(",
+        "voicePttUp(",
+        "setVoiceMode(",
+        "setVoiceDuckPolicy(",
+        "setVoiceReplyMode(",
+        "sendVoiceTextTurn(",
+        "voiceHudEventDto",
     ] {
         assert!(
             s1.contains(required_symbol),
@@ -1598,6 +1636,33 @@ fn assert_serde_specta_enum_parity() -> TestResult {
         check(serde_json::to_string(&v)?, &format!("{v:?}"));
     }
 
+    // Phase-3 Set-Prep Voice Copilot Enums
+    for v in [VoiceModeDto::Ptt, VoiceModeDto::HandsFree] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        PttDuckPolicyDto::Duck15db,
+        PttDuckPolicyDto::PauseDecks,
+        PttDuckPolicyDto::OffHeadphones,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [VoiceReplyModeDto::Spoken, VoiceReplyModeDto::SilentVisual] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+    for v in [
+        VoiceSessionStateDto::Idle,
+        VoiceSessionStateDto::Connecting,
+        VoiceSessionStateDto::SetupPending,
+        VoiceSessionStateDto::Ready,
+        VoiceSessionStateDto::Listening,
+        VoiceSessionStateDto::Processing,
+        VoiceSessionStateDto::Speaking,
+        VoiceSessionStateDto::Reconnecting,
+    ] {
+        check(serde_json::to_string(&v)?, &format!("{v:?}"));
+    }
+
     let empty_plan_stub = SetPlanDetailDto {
         id: "p".to_owned(),
         title: "t".to_owned(),
@@ -1750,6 +1815,132 @@ fn assert_serde_specta_enum_parity() -> TestResult {
         serde_json::to_value(AuditionStateEvent::AutomationUndone {
             remaining_depth: 0,
             label: None,
+        })?,
+        serde_json::to_value(AuditionStateEvent::SessionUpdated {
+            session: Box::new(AuditionSessionDto {
+                session_id: "s".to_owned(),
+                automation_group_id: 1,
+                status: AuditionStatusDto::Playing,
+                track_a_id: 1,
+                track_b_id: 2,
+                pre_roll_bars: 4,
+                style_profile_id: "house_marathon".to_owned(),
+                deck_a_pre_roll_frame: 0,
+                deck_a_mix_out_frame: 0,
+                deck_b_mix_in_frame: 0,
+                recipe: TransitionRecipeDto {
+                    archetype: TransitionArchetypeDto::BassSwap,
+                    transition_mode: TransitionModeDto::BeatmatchedBlend,
+                    mix_out_bar_a: 0,
+                    mix_in_bar_b: 0,
+                    blend_bars: 8,
+                    bass_swap_offset_bars: Some(4),
+                    key_lock_b: true,
+                    target_bpm: 124.0,
+                    bpm_glide_bars: 0,
+                    outro_loop_a_bars: None,
+                    eq_mid_scoop_b_db: 0.0,
+                    filter_sweep_a: 0.0,
+                    filter_sweep_b: 0.0,
+                    overrides: Vec::new(),
+                    label: None,
+                    rationale: None,
+                },
+                compat_key_lock_on: ModeCompatDto {
+                    key_lock_enabled: true,
+                    feasible: true,
+                    transition_mode: TransitionModeDto::BeatmatchedBlend,
+                    track_a_effective_bpm: 124.0,
+                    track_b_effective_bpm: 124.0,
+                    track_b_pitch_percent: 0.0,
+                    semitone_shift: 0,
+                    detune_cents: 0.0,
+                    in_dead_zone: false,
+                    effective_key_camelot: Some("8A".to_owned()),
+                    effective_key_classic: Some("Am".to_owned()),
+                    harmonic_relation: HarmonicRelationDto::SameKey,
+                    score_0_100: 100,
+                    summary_badge: String::new(),
+                },
+                compat_key_lock_off: ModeCompatDto {
+                    key_lock_enabled: false,
+                    feasible: true,
+                    transition_mode: TransitionModeDto::BeatmatchedBlend,
+                    track_a_effective_bpm: 124.0,
+                    track_b_effective_bpm: 124.0,
+                    track_b_pitch_percent: 0.0,
+                    semitone_shift: 0,
+                    detune_cents: 0.0,
+                    in_dead_zone: false,
+                    effective_key_camelot: Some("8A".to_owned()),
+                    effective_key_classic: Some("Am".to_owned()),
+                    harmonic_relation: HarmonicRelationDto::SameKey,
+                    score_0_100: 100,
+                    summary_badge: String::new(),
+                },
+                curves_a: Vec::new(),
+                curves_b: Vec::new(),
+                diagnostics: Vec::new(),
+                can_restore_previous: true,
+            }),
+        })?,
+        serde_json::to_value(VoiceHudEventDto::StateChanged {
+            from: VoiceSessionStateDto::Idle,
+            to: VoiceSessionStateDto::Ready,
+            reason: "setup_complete".to_owned(),
+        })?,
+        serde_json::to_value(VoiceHudEventDto::InputTranscript {
+            trace_id: "t".to_owned(),
+            text: "hi".to_owned(),
+            finished: true,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::OutputTranscript {
+            trace_id: "t".to_owned(),
+            text: "ok".to_owned(),
+            finished: true,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::ToolCalled {
+            trace_id: "t".to_owned(),
+            call_id: "c1".to_owned(),
+            name: "replay_audition_blend".to_owned(),
+            ok: true,
+            summary: "ok".to_owned(),
+        })?,
+        serde_json::to_value(VoiceHudEventDto::BakeConfirmationRequired {
+            trace_id: "t".to_owned(),
+            preview_id: Some("p1".to_owned()),
+            preview: None,
+            conflicts: Vec::new(),
+            summary: "conflict".to_owned(),
+        })?,
+        serde_json::to_value(VoiceHudEventDto::BargeIn {
+            trace_id: Some("t".to_owned()),
+        })?,
+        serde_json::to_value(VoiceHudEventDto::IdleClosed {
+            resumption_handle_saved: true,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::GoAwayReceived {
+            time_left: Some("5s".to_owned()),
+            reconnecting: true,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::Reconnected { resumed: true })?,
+        serde_json::to_value(VoiceHudEventDto::ReplyModeChanged {
+            reply_mode: VoiceReplyModeDto::SilentVisual,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::DuckPolicyChanged {
+            duck_policy: PttDuckPolicyDto::Duck15db,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::ModeChanged {
+            mode: VoiceModeDto::HandsFree,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::TurnCompleted {
+            trace_id: "t".to_owned(),
+            status: AiTraceStatusDto::Ok,
+            latency_ms: 42,
+        })?,
+        serde_json::to_value(VoiceHudEventDto::MicLevel { rms: 0.25 })?,
+        serde_json::to_value(VoiceHudEventDto::Error {
+            message: "err".to_owned(),
         })?,
     ];
     for val in tagged_samples {
@@ -3240,7 +3431,7 @@ async fn phase2_ai_settings_keychain_secret_hygiene_traces_feedback_and_eval_exp
     let data_dir = tmp.path().join("data");
     let state = AppState::new_headless(&data_dir)?;
 
-    let raw_secret = "AIzaSySuperSecretTestKey9876543210";
+    let raw_secret = "test-fake-gemini-key-secret-hygiene-001";
 
     // 1. Update AI settings with write-only API key -> verify ZERO leakage into DTO or JSON!
     let settings = update_ai_settings_service(
@@ -3460,5 +3651,1457 @@ async fn phase2_ai_settings_keychain_secret_hygiene_traces_feedback_and_eval_exp
             .contains(&EmbeddingRunStatusDto::ModelsNotInstalled)
     );
 
+    Ok(())
+}
+
+// =============================================================================
+// Phase 3 Set-Prep Voice Copilot Headless Backend & Mock WS Integration Tests
+// =============================================================================
+
+#[derive(Debug, Clone, Default)]
+struct MockDesktopGeminiRecorded {
+    handshake_headers: Vec<(String, Option<String>, Option<String>)>,
+    setup_count: usize,
+    client_contents: Vec<serde_json::Value>,
+    activity_starts: usize,
+    activity_ends: usize,
+    audio_chunks: usize,
+    tool_responses: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MockDesktopGeminiScript {
+    on_turn: VecDeque<Vec<serde_json::Value>>,
+    on_tool_response: VecDeque<Vec<serde_json::Value>>,
+}
+
+struct MockDesktopGeminiServer {
+    endpoint: String,
+    script: Arc<Mutex<MockDesktopGeminiScript>>,
+    recorded: Arc<Mutex<MockDesktopGeminiRecorded>>,
+    inject_tx: Arc<Mutex<Option<tokio_mpsc::UnboundedSender<serde_json::Value>>>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl MockDesktopGeminiServer {
+    #[allow(clippy::too_many_lines)]
+    async fn start() -> Result<Self, Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let endpoint = format!("ws://127.0.0.1:{}/ws/BidiGenerateContent", addr.port());
+
+        let script = Arc::new(Mutex::new(MockDesktopGeminiScript::default()));
+        let recorded = Arc::new(Mutex::new(MockDesktopGeminiRecorded::default()));
+        let inject_tx: Arc<Mutex<Option<tokio_mpsc::UnboundedSender<serde_json::Value>>>> =
+            Arc::new(Mutex::new(None));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let script_bg = Arc::clone(&script);
+        let rec_bg = Arc::clone(&recorded);
+        let inj_bg = Arc::clone(&inject_tx);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _)) = accept_res else {
+                            break;
+                        };
+                        let script_conn = Arc::clone(&script_bg);
+                        let rec_conn = Arc::clone(&rec_bg);
+                        let inj_conn = Arc::clone(&inj_bg);
+
+                        tokio::spawn(async move {
+                            let hs_slot = Arc::new(Mutex::new(None::<(String, Option<String>, Option<String>)>));
+                            let hs_cb = Arc::clone(&hs_slot);
+                            let ws_res = accept_hdr_async(
+                                stream,
+                                move |req: &WsServerRequest, resp: WsServerResponse| -> std::result::Result<WsServerResponse, WsErrorResponse> {
+                                    let api_key_hdr = req
+                                        .headers()
+                                        .get(GEMINI_API_KEY_HEADER)
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(ToOwned::to_owned);
+                                    if let Ok(mut g) = hs_cb.lock() {
+                                        *g = Some((
+                                            req.uri().to_string(),
+                                            req.uri().query().map(ToOwned::to_owned),
+                                            api_key_hdr,
+                                        ));
+                                    }
+                                    Ok(resp)
+                                },
+                            )
+                            .await;
+
+                            let Ok(mut ws) = ws_res else {
+                                return;
+                            };
+                            if let Ok(Some(hs)) = hs_slot.lock().map(|mut g| g.take())
+                                && let Ok(mut rec) = rec_conn.lock()
+                            {
+                                rec.handshake_headers.push(hs);
+                            }
+
+                            let (tx, mut rx) = tokio_mpsc::unbounded_channel::<serde_json::Value>();
+                            if let Ok(mut g) = inj_conn.lock() {
+                                *g = Some(tx);
+                            }
+
+                            loop {
+                                tokio::select! {
+                                    injected = rx.recv() => {
+                                        let Some(val) = injected else {
+                                            break;
+                                        };
+                                        if let Ok(txt) = serde_json::to_string(&val)
+                                            && ws.send(WsMessage::Text(txt.into())).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    incoming = ws.next() => {
+                                        let Some(Ok(msg)) = incoming else {
+                                            break;
+                                        };
+                                        let WsMessage::Text(text) = msg else {
+                                            if matches!(msg, WsMessage::Close(_)) {
+                                                let _ = ws.close(None).await;
+                                                break;
+                                            }
+                                            continue;
+                                        };
+                                        let Ok(val) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
+                                            continue;
+                                        };
+
+                                        let mut replies = Vec::new();
+                                        if val.get("setup").is_some() {
+                                            if let Ok(mut rec) = rec_conn.lock() {
+                                                rec.setup_count += 1;
+                                            }
+                                            replies.push(serde_json::json!({ "setupComplete": {} }));
+                                            replies.push(serde_json::json!({
+                                                "sessionResumptionUpdate": {
+                                                    "newHandle": "desktop-resume-handle-1",
+                                                    "resumable": true
+                                                }
+                                            }));
+                                        } else if let Some(cc) = val.get("clientContent") {
+                                            if let Ok(mut rec) = rec_conn.lock() {
+                                                rec.client_contents.push(cc.clone());
+                                            }
+                                            if cc.get("turnComplete").and_then(serde_json::Value::as_bool) == Some(true)
+                                                && let Ok(mut sc) = script_conn.lock()
+                                                && let Some(batch) = sc.on_turn.pop_front()
+                                            {
+                                                replies.extend(batch);
+                                            }
+                                        } else if let Some(rt) = val.get("realtimeInput") {
+                                            if rt.get("activityStart").is_some()
+                                                && let Ok(mut rec) = rec_conn.lock()
+                                            {
+                                                rec.activity_starts += 1;
+                                            }
+                                            if rt.get("audio").is_some()
+                                                && let Ok(mut rec) = rec_conn.lock()
+                                            {
+                                                rec.audio_chunks += 1;
+                                            }
+                                            if rt.get("activityEnd").is_some() {
+                                                if let Ok(mut rec) = rec_conn.lock() {
+                                                    rec.activity_ends += 1;
+                                                }
+                                                if let Ok(mut sc) = script_conn.lock()
+                                                    && let Some(batch) = sc.on_turn.pop_front()
+                                                {
+                                                    replies.extend(batch);
+                                                }
+                                            }
+                                        } else if let Some(tr) = val.get("toolResponse") {
+                                            if let Ok(mut rec) = rec_conn.lock() {
+                                                rec.tool_responses.push(tr.clone());
+                                            }
+                                            if let Ok(mut sc) = script_conn.lock()
+                                                && let Some(batch) = sc.on_tool_response.pop_front()
+                                            {
+                                                replies.extend(batch);
+                                            }
+                                        }
+
+                                        for reply in replies {
+                                            if let Ok(txt) = serde_json::to_string(&reply)
+                                                && ws.send(WsMessage::Text(txt.into())).await.is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            endpoint,
+            script,
+            recorded,
+            inject_tx,
+            shutdown_tx: Some(shutdown_tx),
+        })
+    }
+
+    fn push_turn_reply(&self, frames: Vec<serde_json::Value>) {
+        if let Ok(mut sc) = self.script.lock() {
+            sc.on_turn.push_back(frames);
+        }
+    }
+
+    fn push_tool_response_reply(&self, frames: Vec<serde_json::Value>) {
+        if let Ok(mut sc) = self.script.lock() {
+            sc.on_tool_response.push_back(frames);
+        }
+    }
+
+    fn inject_server_frame(&self, frame: serde_json::Value) {
+        if let Ok(g) = self.inject_tx.lock()
+            && let Some(tx) = g.as_ref()
+        {
+            let _ = tx.send(frame);
+        }
+    }
+
+    fn recorded_snapshot(&self) -> MockDesktopGeminiRecorded {
+        self.recorded.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for MockDesktopGeminiServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn mock_server_audio_chunk_frame(num_samples_24k: usize) -> serde_json::Value {
+    let mut pcm_bytes = Vec::with_capacity(num_samples_24k * 2);
+    for i in 0..num_samples_24k {
+        #[allow(clippy::cast_precision_loss)]
+        let t = (i as f32) / 24_000.0;
+        #[allow(clippy::cast_possible_truncation)]
+        let s = ((TAU * 440.0 * t).sin() * 12_000.0) as i16;
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let b64 = BASE64_STANDARD.encode(&pcm_bytes);
+    serde_json::json!({
+        "serverContent": {
+            "modelTurn": {
+                "parts": [{
+                    "inlineData": {
+                        "mimeType": "audio/pcm;rate=24000",
+                        "data": b64
+                    }
+                }]
+            }
+        }
+    })
+}
+
+async fn wait_until<F>(timeout_ms: u64, mut cond: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = TokioInstant::now() + Duration::from_millis(timeout_ms);
+    while TokioInstant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio_sleep(Duration::from_millis(15)).await;
+    }
+    cond()
+}
+
+#[tokio::test]
+async fn phase3_voice_engine_rings_init_missing_key_safety_and_stop_restart_reclaim() -> TestResult
+{
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    // 1. Verify audio engine voice rings initialized with exact Phase-3 capacities (16_384 & 192_000).
+    let cfg = state.audio_engine_config()?;
+    assert_eq!(
+        cfg.loopback_capacity_frames,
+        DEFAULT_LOOPBACK_CAPACITY_FRAMES
+    );
+    assert_eq!(cfg.loopback_capacity_frames, 16_384);
+    assert_eq!(
+        cfg.aux_monitor_capacity_frames,
+        DEFAULT_AUX_MONITOR_CAPACITY_FRAMES
+    );
+    assert_eq!(cfg.aux_monitor_capacity_frames, 192_000);
+    assert!(state.voice().has_stored_loopback_reader());
+    assert!(state.voice().has_stored_aux_monitor_writer());
+
+    let initial = get_voice_status_service(&state)?;
+    assert!(!initial.running);
+    assert_eq!(initial.state, VoiceSessionStateDto::Idle);
+    assert!(!initial.api_key_configured);
+    assert!(initial.loopback_ready);
+    assert!(initial.aux_monitor_ready);
+
+    // 2. Starting without a configured Gemini API key fails cleanly AND preserves both rings!
+    let server = MockDesktopGeminiServer::start().await?;
+    let missing_res = start_voice_session_with_options(
+        &state,
+        &StartVoiceSessionRequest::default(),
+        VoiceStartOptions {
+            ws_endpoint_override: Some(server.endpoint.clone()),
+            ..VoiceStartOptions::default()
+        },
+        |_| {},
+    )
+    .await;
+    assert!(missing_res.is_err());
+    assert!(state.voice().has_stored_loopback_reader());
+    assert!(state.voice().has_stored_aux_monitor_writer());
+
+    // 3. Configure Gemini API key via Keychain/SecretStore and run TWO full start -> stop cycles,
+    //    verifying rings are checked out while running and cleanly reclaimed on stop every time!
+    let _ = update_ai_settings_service(
+        &state,
+        &UpdateAiSettingsRequest {
+            provider: AiProviderKindDto::Gemini,
+            primary_model: None,
+            primary_thinking_level: None,
+            fast_model: None,
+            fast_thinking_level: None,
+            voice_model: Some("gemini-live-1".to_owned()),
+            base_url: None,
+            clear_base_url: None,
+            enable_context_cache: None,
+            otlp_endpoint: None,
+            clear_otlp_endpoint: None,
+            api_key: Some("test-fake-gemini-key-voice-ring-reclaim-001".to_owned()),
+        },
+    )?;
+
+    for cycle in 0..2 {
+        let (mock_src, _feeder) = MockVoiceAudioSource::new(16_000);
+        let started = start_voice_session_with_options(
+            &state,
+            &StartVoiceSessionRequest::default(),
+            VoiceStartOptions {
+                ws_endpoint_override: Some(server.endpoint.clone()),
+                audio_source_override: Some(Box::new(mock_src)),
+                ..VoiceStartOptions::default()
+            },
+            |_| {},
+        )
+        .await?;
+        assert!(started.running, "cycle {cycle}: expected running");
+        assert!(started.api_key_configured);
+        assert!(started.loopback_ready);
+        assert!(started.aux_monitor_ready);
+        assert!(
+            !state.voice().has_stored_loopback_reader(),
+            "cycle {cycle}: loopback reader should be owned by active session"
+        );
+        assert!(
+            !state.voice().has_stored_aux_monitor_writer(),
+            "cycle {cycle}: aux writer should be owned by active session"
+        );
+
+        let stopped = stop_voice_session_service(&state).await?;
+        assert!(!stopped.running, "cycle {cycle}: expected stopped");
+        assert_eq!(stopped.state, VoiceSessionStateDto::Idle);
+        assert!(stopped.loopback_ready);
+        assert!(stopped.aux_monitor_ready);
+        assert!(
+            state.voice().has_stored_loopback_reader(),
+            "cycle {cycle}: loopback reader must be reclaimed on stop"
+        );
+        assert!(
+            state.voice().has_stored_aux_monitor_writer(),
+            "cycle {cycle}: aux monitor writer must be reclaimed on stop"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase3_voice_host_bridge_end_to_end_ptt_tools_duck_policies_and_reply_toggle() -> TestResult
+{
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    // Seed 3 MIR tracks + CLAP embeddings so Audition Blend AND 5-lane Vibe-Pivot both work!
+    let (id_a, _uuid_a) = seed_mir_track(
+        &state,
+        tmp.path(),
+        0,
+        &MirTrackSeed {
+            title: "Terrace Opener",
+            artist: "DJ Alpha",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am, // 8A
+            energy: 65,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "Tech House",
+            tags_json: r#"["tech house","groove"]"#,
+            kick_strength: 78,
+            bass_density: 74,
+            perc_brightness: 60,
+            write_wav: false,
+        },
+    )?;
+    let (id_b, _uuid_b) = seed_mir_track(
+        &state,
+        tmp.path(),
+        1,
+        &MirTrackSeed {
+            title: "Rolling Follower",
+            artist: "DJ Beta",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am, // 8A
+            energy: 68,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "Tech House",
+            tags_json: r#"["tech house","rolling"]"#,
+            kick_strength: 76,
+            bass_density: 72,
+            perc_brightness: 62,
+            write_wav: false,
+        },
+    )?;
+    let (id_c, _uuid_c) = seed_mir_track(
+        &state,
+        tmp.path(),
+        2,
+        &MirTrackSeed {
+            title: "Sunrise Pivot",
+            artist: "DJ Gamma",
+            bpm_x100: 12_450,
+            key: MusicalKey::Dm, // 7A
+            energy: 74,
+            vocal_class: VocalClass::Chops,
+            role: FunctionalRole::PeakWeapon,
+            subgenre: "Soulful Tech House",
+            tags_json: r#"["soulful","peak","groove"]"#,
+            kick_strength: 82,
+            bass_density: 80,
+            perc_brightness: 70,
+            write_wav: false,
+        },
+    )?;
+
+    for (idx, tid) in [id_a, id_b, id_c].into_iter().enumerate() {
+        let vec_f32 = make_unit_basis_512(idx % 4, (idx + 1) % 4, 0.2);
+        let bytes = encode_f16_le(&vec_f32);
+        let entries = [
+            EmbeddingScope::Track,
+            EmbeddingScope::Intro,
+            EmbeddingScope::Outro,
+        ]
+        .into_iter()
+        .map(|scope| TrackEmbeddingInput {
+            scope,
+            dims: 512,
+            quant: EmbeddingQuant::F16,
+            vector: bytes.clone(),
+            norm_scale: 1.0,
+        })
+        .collect();
+        state
+            .db()
+            .upsert_track_embeddings(tid, CLAP_MODEL_ID, entries)?;
+    }
+    let _ = state.refresh_embedding_index()?;
+
+    // Load synthetic PCM onto Deck A and Deck B and stage/play an Audition Blend.
+    let pcm_a = Arc::new(synthetic_sine_pcm(44_100, 90.0, 180.0)?);
+    let pcm_b = Arc::new(synthetic_sine_pcm(44_100, 90.0, 240.0)?);
+    state.load_deck_with_pcm(DeckId::A, id_a, pcm_a)?;
+    state.load_deck_with_pcm(DeckId::B, id_b, pcm_b)?;
+
+    let preview = compute_transition_preview_service(
+        &state,
+        &TransitionPreviewRequestDto {
+            track_a_id: id_a,
+            track_b_id: id_b,
+            target_bpm: Some(124.0),
+            style_profile_id: Some("house_marathon".to_owned()),
+            recipe_override: None,
+        },
+    )?;
+    let _ = stage_audition_blend_service(
+        &state,
+        &StageAuditionRequestDto {
+            track_a_id: id_a,
+            track_b_id: id_b,
+            recipe: preview.active_recipe,
+            pre_roll_bars: 4,
+            style_profile_id: Some("house_marathon".to_owned()),
+        },
+    )?;
+    let _ = play_audition_blend_service(&state)?;
+    let _ = state.render_headless_block(512)?;
+    let _ = state.drain_audition_events();
+
+    let api_key = "test-fake-gemini-key-voice-bridge-001";
+    let _ = update_ai_settings_service(
+        &state,
+        &UpdateAiSettingsRequest {
+            provider: AiProviderKindDto::Gemini,
+            primary_model: None,
+            primary_thinking_level: None,
+            fast_model: None,
+            fast_thinking_level: None,
+            voice_model: Some("gemini-live-1".to_owned()),
+            base_url: None,
+            clear_base_url: None,
+            enable_context_cache: None,
+            otlp_endpoint: None,
+            clear_otlp_endpoint: None,
+            api_key: Some(api_key.to_owned()),
+        },
+    )?;
+
+    let server = MockDesktopGeminiServer::start().await?;
+
+    // Script Turn 1 (PTT): schedule_mixer_ramps + replay_audition_blend -> spoken audio reply!
+    server.push_turn_reply(vec![
+        serde_json::json!({
+            "serverContent": {
+                "inputTranscription": { "text": "Sweep filter on Deck A and replay 4 bars", "finished": true }
+            }
+        }),
+        serde_json::json!({
+            "toolCall": {
+                "functionCalls": [
+                    {
+                        "id": "call-ramps-1",
+                        "name": "schedule_mixer_ramps",
+                        "args": {
+                            "ramps": [{
+                                "deck": "a",
+                                "param": "filter",
+                                "target_value": 0.45,
+                                "when": "immediate",
+                                "duration_ms": 200.0
+                            }],
+                            "save_undo_snapshot": true
+                        }
+                    },
+                    {
+                        "id": "call-replay-1",
+                        "name": "replay_audition_blend",
+                        "args": {
+                            "rewind_bars": 4,
+                            "rearm_automation": true
+                        }
+                    }
+                ]
+            }
+        }),
+    ]);
+    // After first toolResponse -> no-op, after second toolResponse -> spoken 24 kHz audio + turnComplete!
+    server.push_tool_response_reply(vec![]);
+    server.push_tool_response_reply(vec![
+        mock_server_audio_chunk_frame(1_200),
+        serde_json::json!({
+            "serverContent": {
+                "outputTranscription": { "text": "Filter armed and rewound 4 bars.", "finished": true },
+                "turnComplete": true
+            }
+        }),
+    ]);
+
+    let emitted_events: Arc<Mutex<Vec<VoiceHudEventDto>>> = Arc::new(Mutex::new(Vec::new()));
+    let emitted_sink = Arc::clone(&emitted_events);
+    let (mock_src, feeder) = MockVoiceAudioSource::new(16_000);
+
+    let status = start_voice_session_with_options(
+        &state,
+        &StartVoiceSessionRequest {
+            mode: Some(VoiceModeDto::Ptt),
+            duck_policy: Some(PttDuckPolicyDto::Duck15db),
+            reply_mode: Some(VoiceReplyModeDto::Spoken),
+            model: None,
+            input_device_name: None,
+            plan_id: None,
+        },
+        VoiceStartOptions {
+            ws_endpoint_override: Some(server.endpoint.clone()),
+            audio_source_override: Some(Box::new(mock_src)),
+            ..VoiceStartOptions::default()
+        },
+        move |ev| {
+            if let Ok(mut g) = emitted_sink.lock() {
+                g.push(ev);
+            }
+        },
+    )
+    .await?;
+    assert!(status.running);
+    assert_eq!(status.duck_policy, PttDuckPolicyDto::Duck15db);
+    assert_eq!(status.reply_mode, VoiceReplyModeDto::Spoken);
+
+    // 1. PTT Down -> Duck15db attenuates master monitor under VOICE_DUCK_GROUP_ID!
+    voice_ptt_down_service(&state)?;
+    let speech = sine_wave(16_000, 400.0, 0.35, 1_600);
+    feeder.push_samples(&speech);
+
+    assert!(
+        wait_until(2_500, || {
+            let _ = state.render_headless_block(512);
+            get_telemetry_snapshot_service(&state).master_monitor_duck_db <= -10.0
+                && get_voice_status_service(&state)
+                    .is_ok_and(|s| s.state == VoiceSessionStateDto::Listening)
+        })
+        .await,
+        "expected Duck15db attenuation and Listening state during PTT"
+    );
+
+    // 2. PTT Up -> ducking restores to 0.0 dB (200 ms = 8,820 frames @ 44.1 kHz), Turn 1 tools run,
+    //    Spoken reply writes aux frames!
+    voice_ptt_up_service(&state)?;
+    assert!(
+        wait_until(3_000, || {
+            let _ = state.render_headless_block(2_048);
+            let st = get_voice_status_service(&state).ok();
+            let evs = state.voice().recorded_events_snapshot();
+            st.is_some_and(|s| {
+                s.stats.aux_frames_written > 0 && s.state == VoiceSessionStateDto::Ready
+            }) && evs
+                .iter()
+                .any(|e| matches!(e, VoiceHudEventDto::TurnCompleted { .. }))
+        })
+        .await,
+        "expected Turn 1 tools + Spoken aux monitor audio + Ready state"
+    );
+    // Advance headless engine >= 250 ms (11,025 frames) so the 200 ms linear duck restore settles.
+    for _ in 0..6 {
+        let _ = state.render_headless_block(2_048)?;
+    }
+
+    let after_turn1_tel = get_telemetry_snapshot_service(&state);
+    assert!(
+        after_turn1_tel.master_monitor_duck_db > -0.5,
+        "expected monitor duck to restore to ~0 dB after PTT up, got {}",
+        after_turn1_tel.master_monitor_duck_db
+    );
+    let audition_evs_t1 = state.drain_audition_events();
+    assert!(
+        audition_evs_t1
+            .iter()
+            .any(|e| matches!(e, AuditionStateEvent::SessionUpdated { .. })),
+        "expected AuditionStateEvent::SessionUpdated from schedule_mixer_ramps / replay_audition_blend"
+    );
+
+    // Verify x-goog-api-key header-only auth (zero key in URL query!).
+    let rec_t1 = server.recorded_snapshot();
+    assert_eq!(rec_t1.handshake_headers.len(), 1);
+    assert_eq!(rec_t1.handshake_headers[0].1, None);
+    assert_eq!(rec_t1.handshake_headers[0].2.as_deref(), Some(api_key));
+    assert!(
+        !rec_t1.handshake_headers[0].0.contains(api_key),
+        "API key must NEVER appear in WebSocket URI"
+    );
+    assert!(
+        !rec_t1.client_contents.is_empty(),
+        "expected telemetry snapshot clientContent injected before speech"
+    );
+
+    let aux_after_spoken = get_voice_status_service(&state)?.stats.aux_frames_written;
+    assert!(aux_after_spoken > 0);
+
+    // 3. Test `abort_pending_automation` while PTT Duck15db is active -> MUST preserve VOICE_DUCK_GROUP_ID!
+    voice_ptt_down_service(&state)?;
+    assert!(
+        wait_until(1_500, || {
+            let _ = state.render_headless_block(1_024);
+            get_telemetry_snapshot_service(&state).master_monitor_duck_db <= -14.0
+        })
+        .await,
+        "expected monitor duck <= -14 dB while PTT held"
+    );
+    server.push_tool_response_reply(vec![]);
+    server.inject_server_frame(serde_json::json!({
+        "toolCall": {
+            "functionCalls": [{
+                "id": "call-abort-1",
+                "name": "abort_pending_automation",
+                "args": { "preserve_monitor_duck": false }
+            }]
+        }
+    }));
+    assert!(
+        wait_until(2_000, || {
+            let _ = state.render_headless_block(256);
+            server.recorded_snapshot().tool_responses.len() >= 3
+        })
+        .await,
+        "expected abort_pending_automation toolResponse"
+    );
+    let _ = state.render_headless_block(512)?;
+    let tel_after_abort = get_telemetry_snapshot_service(&state);
+    assert!(
+        tel_after_abort.master_monitor_duck_db <= -14.0,
+        "abort_pending_automation MUST preserve VOICE_DUCK_GROUP_ID ducking, got {}",
+        tel_after_abort.master_monitor_duck_db
+    );
+    let abort_evs = state.drain_audition_events();
+    assert!(
+        abort_evs
+            .iter()
+            .any(|e| matches!(e, AuditionStateEvent::AutomationAborted { .. })),
+        "expected AuditionStateEvent::AutomationAborted"
+    );
+    server.push_turn_reply(vec![serde_json::json!({
+        "serverContent": { "turnComplete": true }
+    })]);
+    voice_ptt_up_service(&state)?;
+    assert!(
+        wait_until(2_000, || {
+            let _ = state.render_headless_block(2_048);
+            get_telemetry_snapshot_service(&state).master_monitor_duck_db > -1.0
+                && get_voice_status_service(&state)
+                    .is_ok_and(|s| s.state == VoiceSessionStateDto::Ready)
+        })
+        .await
+    );
+
+    // 4. Live-toggle Spoken -> SilentVisual with ZERO WebSocket reconnect (`connect_count == 1`),
+    //    then run `undo_last_action` + `suggest_next_tracks` via text turn!
+    let silent_st = set_voice_reply_mode_service(
+        &state,
+        &SetVoiceReplyModeRequest {
+            reply_mode: VoiceReplyModeDto::SilentVisual,
+        },
+    )?;
+    assert_eq!(silent_st.reply_mode, VoiceReplyModeDto::SilentVisual);
+    assert_eq!(silent_st.stats.connect_count, 1);
+
+    server.push_turn_reply(vec![serde_json::json!({
+        "toolCall": {
+            "functionCalls": [
+                {
+                    "id": "call-undo-1",
+                    "name": "undo_last_action",
+                    "args": { "restore_playhead": false }
+                },
+                {
+                    "id": "call-pivot-1",
+                    "name": "suggest_next_tracks",
+                    "args": { "top_n": 2 }
+                }
+            ]
+        }
+    })]);
+    server.push_tool_response_reply(vec![]);
+    server.push_tool_response_reply(vec![
+        mock_server_audio_chunk_frame(1_200),
+        serde_json::json!({
+            "serverContent": { "turnComplete": true }
+        }),
+    ]);
+
+    send_voice_text_turn_service(
+        &state,
+        &SendVoiceTextTurnRequest {
+            text: "Undo last action and suggest next tracks".to_owned(),
+        },
+    )?;
+
+    assert!(
+        wait_until(3_000, || {
+            let _ = state.render_headless_block(512);
+            let st = get_voice_status_service(&state).ok();
+            server.recorded_snapshot().tool_responses.len() >= 5
+                && st.is_some_and(|s| s.stats.silent_audio_chunks_dropped >= 1)
+        })
+        .await,
+        "expected SilentVisual tool responses and dropped server audio chunk"
+    );
+
+    let after_silent = get_voice_status_service(&state)?;
+    assert_eq!(
+        after_silent.stats.connect_count, 1,
+        "Spoken <-> SilentVisual toggle MUST NOT reconnect WebSocket"
+    );
+    assert_eq!(
+        after_silent.stats.aux_frames_written, aux_after_spoken,
+        "SilentVisual mode MUST NOT write audio to AuxMonitorWriter"
+    );
+    assert!(after_silent.stats.silent_audio_chunks_dropped >= 1);
+
+    let rec_silent = server.recorded_snapshot();
+    let silent_responses: Vec<_> = rec_silent.tool_responses.iter().skip(3).collect();
+    assert!(
+        silent_responses.iter().all(|tr| {
+            tr.pointer("/functionResponses/0/scheduling")
+                .and_then(serde_json::Value::as_str)
+                == Some("SILENT")
+        }),
+        "expected scheduling: SILENT on all SilentVisual tool responses: {silent_responses:?}"
+    );
+    let pivot_resp = rec_silent
+        .tool_responses
+        .iter()
+        .find(|tr| {
+            tr.pointer("/functionResponses/0/name")
+                .and_then(serde_json::Value::as_str)
+                == Some("suggest_next_tracks")
+        })
+        .ok_or("missing suggest_next_tracks toolResponse")?;
+    let suggestions = pivot_resp
+        .pointer("/functionResponses/0/response/suggestions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing suggestions array in suggest_next_tracks response")?;
+    assert!(
+        !suggestions.is_empty(),
+        "suggest_next_tracks must return real Vibe-Pivot suggestions"
+    );
+
+    let undo_evs = state.drain_audition_events();
+    assert!(
+        undo_evs
+            .iter()
+            .any(|e| matches!(e, AuditionStateEvent::AutomationUndone { .. })),
+        "expected AuditionStateEvent::AutomationUndone from voice undo_last_action"
+    );
+
+    // 5. Verify PauseDecks and OffHeadphones duck policies + HandsFree mode toggle!
+    deck_play_pause_service(&state, DeckIdDto::A)?;
+    let _ = state.render_headless_block(256)?;
+    if !get_telemetry_snapshot_service(&state).deck_a.playing {
+        deck_play_pause_service(&state, DeckIdDto::A)?;
+        let _ = state.render_headless_block(256)?;
+    }
+    assert!(get_telemetry_snapshot_service(&state).deck_a.playing);
+
+    let pause_st = set_voice_duck_policy_service(
+        &state,
+        &SetVoiceDuckPolicyRequest {
+            duck_policy: PttDuckPolicyDto::PauseDecks,
+        },
+    )?;
+    assert_eq!(pause_st.duck_policy, PttDuckPolicyDto::PauseDecks);
+
+    voice_ptt_down_service(&state)?;
+    assert!(
+        wait_until(1_500, || {
+            let _ = state.render_headless_block(256);
+            !get_telemetry_snapshot_service(&state).deck_a.playing
+        })
+        .await,
+        "PauseDecks policy must pause playing Deck A on PTT down"
+    );
+    server.push_turn_reply(vec![serde_json::json!({
+        "serverContent": { "turnComplete": true }
+    })]);
+    voice_ptt_up_service(&state)?;
+    assert!(
+        wait_until(1_500, || {
+            let _ = state.render_headless_block(256);
+            get_telemetry_snapshot_service(&state).deck_a.playing
+        })
+        .await,
+        "PauseDecks policy must resume Deck A on PTT up"
+    );
+
+    let hp_st = set_voice_duck_policy_service(
+        &state,
+        &SetVoiceDuckPolicyRequest {
+            duck_policy: PttDuckPolicyDto::OffHeadphones,
+        },
+    )?;
+    assert_eq!(hp_st.duck_policy, PttDuckPolicyDto::OffHeadphones);
+    voice_ptt_down_service(&state)?;
+    tokio_sleep(Duration::from_millis(80)).await;
+    let _ = state.render_headless_block(512)?;
+    let hp_tel = get_telemetry_snapshot_service(&state);
+    assert!(
+        hp_tel.deck_a.playing,
+        "OffHeadphones must not pause playing decks"
+    );
+    assert!(
+        hp_tel.master_monitor_duck_db.abs() < 0.5,
+        "OffHeadphones must not duck studio monitor"
+    );
+    server.push_turn_reply(vec![serde_json::json!({
+        "serverContent": { "turnComplete": true }
+    })]);
+    voice_ptt_up_service(&state)?;
+
+    let hands_free_st = set_voice_mode_service(
+        &state,
+        &SetVoiceModeRequest {
+            mode: VoiceModeDto::HandsFree,
+        },
+    )?;
+    assert_eq!(hands_free_st.mode, VoiceModeDto::HandsFree);
+    let _ = set_voice_mode_service(
+        &state,
+        &SetVoiceModeRequest {
+            mode: VoiceModeDto::Ptt,
+        },
+    )?;
+
+    let _ = stop_voice_session_service(&state).await?;
+    assert!(
+        !emitted_events
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase3_voice_bake_active_loop_collision_gate_and_v3_trace_parity() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let (id_a, _uuid_a) = seed_mir_track(
+        &state,
+        tmp.path(),
+        0,
+        &MirTrackSeed {
+            title: "Active Loop Outgoing",
+            artist: "DJ Bake A",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am,
+            energy: 70,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "House",
+            tags_json: r#"["house"]"#,
+            kick_strength: 75,
+            bass_density: 72,
+            perc_brightness: 58,
+            write_wav: false,
+        },
+    )?;
+    let (id_b, _uuid_b) = seed_mir_track(
+        &state,
+        tmp.path(),
+        1,
+        &MirTrackSeed {
+            title: "Incoming Track",
+            artist: "DJ Bake B",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am,
+            energy: 72,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "House",
+            tags_json: r#"["house"]"#,
+            kick_strength: 76,
+            bass_density: 72,
+            perc_brightness: 60,
+            write_wav: false,
+        },
+    )?;
+
+    // Persist an EXISTING Active Loop on Track A so voice `save_blend_and_bake_cues` MUST hit an
+    // Active Loop collision and refuse silent overwrite!
+    let existing_active_loop = upsert_cue_service(
+        &state,
+        id_a,
+        CueInputDto {
+            slot: CueSlotDto::Memory,
+            is_active_loop: true,
+            in_time_ms: 1_000,
+            in_time_us: 0,
+            out_time_ms: Some(3_000),
+            out_time_us: 0,
+            color: Some(CueColorDto {
+                color_id: 2,
+                color_table_index: None,
+                r: 0xE6,
+                g: 0x28,
+                b: 0x28,
+            }),
+            comment: "Existing Club Active Loop".to_owned(),
+            loop_fraction: Some(LoopFractionDto {
+                numerator: 4,
+                denominator: 1,
+            }),
+        },
+    )?;
+
+    let pcm_a = Arc::new(synthetic_sine_pcm(44_100, 90.0, 180.0)?);
+    let pcm_b = Arc::new(synthetic_sine_pcm(44_100, 90.0, 240.0)?);
+    state.load_deck_with_pcm(DeckId::A, id_a, pcm_a)?;
+    state.load_deck_with_pcm(DeckId::B, id_b, pcm_b)?;
+
+    // Stage an `OutroActiveLoop` audition blend so `save_blend_and_bake_cues` proposes an Active Loop on Track A!
+    let preview = compute_transition_preview_service(
+        &state,
+        &TransitionPreviewRequestDto {
+            track_a_id: id_a,
+            track_b_id: id_b,
+            target_bpm: Some(124.0),
+            style_profile_id: Some("house_marathon".to_owned()),
+            recipe_override: None,
+        },
+    )?;
+    let mut loop_recipe = preview.active_recipe;
+    loop_recipe.archetype = TransitionArchetypeDto::OutroActiveLoop;
+    loop_recipe.transition_mode = TransitionModeDto::LoopBridge;
+    loop_recipe.outro_loop_a_bars = Some(4);
+
+    let _ = stage_audition_blend_service(
+        &state,
+        &StageAuditionRequestDto {
+            track_a_id: id_a,
+            track_b_id: id_b,
+            recipe: loop_recipe,
+            pre_roll_bars: 4,
+            style_profile_id: Some("house_marathon".to_owned()),
+        },
+    )?;
+
+    let raw_secret = "test-fake-gemini-key-voice-backend-001";
+    let _ = update_ai_settings_service(
+        &state,
+        &UpdateAiSettingsRequest {
+            provider: AiProviderKindDto::Gemini,
+            primary_model: None,
+            primary_thinking_level: None,
+            fast_model: None,
+            fast_thinking_level: None,
+            voice_model: Some("gemini-live-1".to_owned()),
+            base_url: None,
+            clear_base_url: None,
+            enable_context_cache: None,
+            otlp_endpoint: None,
+            clear_otlp_endpoint: None,
+            api_key: Some(raw_secret.to_owned()),
+        },
+    )?;
+
+    let server = MockDesktopGeminiServer::start().await?;
+    server.push_turn_reply(vec![serde_json::json!({
+        "toolCall": {
+            "functionCalls": [{
+                "id": "call-bake-1",
+                "name": "save_blend_and_bake_cues",
+                "args": {
+                    "target_hardware": "cdj3000",
+                    "label": "Peak Outro",
+                    "allow_overwrite": true
+                }
+            }]
+        }
+    })]);
+    server.push_tool_response_reply(vec![serde_json::json!({
+        "serverContent": {
+            "outputTranscription": {
+                "text": format!("Active Loop conflict detected (ignore leaked key {raw_secret}); please confirm in modal."),
+                "finished": true
+            },
+            "turnComplete": true
+        }
+    })]);
+
+    let (mock_src, _feeder) = MockVoiceAudioSource::new(16_000);
+    let _ = start_voice_session_with_options(
+        &state,
+        &StartVoiceSessionRequest::default(),
+        VoiceStartOptions {
+            ws_endpoint_override: Some(server.endpoint.clone()),
+            audio_source_override: Some(Box::new(mock_src)),
+            ..VoiceStartOptions::default()
+        },
+        |_| {},
+    )
+    .await?;
+
+    send_voice_text_turn_service(
+        &state,
+        &SendVoiceTextTurnRequest {
+            text: format!("Bake cues for CDJ-3000 (stray key {raw_secret})"),
+        },
+    )?;
+
+    // Wait for BakeConfirmationRequired + TurnCompleted!
+    assert!(
+        wait_until(3_000, || {
+            let evs = state.voice().recorded_events_snapshot();
+            evs.iter()
+                .any(|e| matches!(e, VoiceHudEventDto::BakeConfirmationRequired { .. }))
+                && evs
+                    .iter()
+                    .any(|e| matches!(e, VoiceHudEventDto::TurnCompleted { .. }))
+        })
+        .await,
+        "expected BakeConfirmationRequired and TurnCompleted HUD events"
+    );
+
+    let events = state.voice().drain_recorded_events();
+    let (trace_id, preview_id, preview_dto, conflicts) = events
+        .iter()
+        .find_map(|ev| match ev {
+            VoiceHudEventDto::BakeConfirmationRequired {
+                trace_id,
+                preview_id,
+                preview,
+                conflicts,
+                ..
+            } => Some((
+                trace_id.clone(),
+                preview_id.clone(),
+                preview.clone(),
+                conflicts.clone(),
+            )),
+            _ => None,
+        })
+        .ok_or("missing BakeConfirmationRequired event")?;
+
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c.conflict_kind == "active_loop_collision"),
+        "expected active_loop_collision conflict, got {conflicts:?}"
+    );
+    let pending_preview_id = preview_id.ok_or("expected preview_id on BakeConfirmationRequired")?;
+    let modal_preview =
+        preview_dto.ok_or("expected full BakeCuesPreviewDto on BakeConfirmationRequired")?;
+    assert_eq!(modal_preview.preview_id, pending_preview_id);
+
+    // Verify ZERO cues were written and existing Active Loop on Track A is 100% untouched!
+    let cues_before_confirm = state.db().get_track_cues(id_a)?;
+    assert_eq!(cues_before_confirm.len(), 1);
+    assert_eq!(cues_before_confirm[0].id, existing_active_loop.id);
+    assert_eq!(
+        cues_before_confirm[0].cue.comment,
+        "Existing Club Active Loop"
+    );
+
+    // Explicitly confirm the pending preview with ReplaceExisting -> succeeds!
+    let track_a_plan = modal_preview
+        .tracks
+        .iter()
+        .find(|t| t.track_id == id_a)
+        .ok_or("missing Track A plan in preview")?;
+    let decisions: Vec<BakeItemDecisionDto> = track_a_plan
+        .items
+        .iter()
+        .map(|item| BakeItemDecisionDto {
+            item_id: item.item_id.clone(),
+            resolution: if matches!(item.status, BakeItemStatusDto::ActiveLoopCollision { .. }) {
+                BakeResolutionDto::ReplaceExisting
+            } else {
+                item.default_resolution
+            },
+        })
+        .collect();
+
+    let baked = confirm_bake_cues_service(
+        &state,
+        &ConfirmBakeCuesRequestDto {
+            preview_id: pending_preview_id,
+            resolutions: vec![TrackBakeResolutionDto {
+                track_id: id_a,
+                item_decisions: decisions,
+            }],
+        },
+    )?;
+    assert!(baked.cues_written >= 1);
+    assert_eq!(baked.cues_replaced, 1);
+
+    let _ = stop_voice_session_service(&state).await?;
+
+    // Unified SQLite V3 Trace Parity checks!
+    let all_traces = list_ai_traces_service(&state, &ListAiTracesRequest::default())?;
+    assert_eq!(all_traces.len(), 1);
+    assert_eq!(all_traces[0].trace_id, trace_id);
+    assert_eq!(all_traces[0].source, AiTraceSourceDto::Voice);
+
+    let voice_only = list_ai_traces_service(
+        &state,
+        &ListAiTracesRequest {
+            source: Some(AiTraceSourceDto::Voice),
+            ..ListAiTracesRequest::default()
+        },
+    )?;
+    assert_eq!(voice_only.len(), 1);
+    assert_eq!(voice_only[0].trace_id, trace_id);
+
+    let set_ide_only = list_ai_traces_service(
+        &state,
+        &ListAiTracesRequest {
+            source: Some(AiTraceSourceDto::SetIde),
+            ..ListAiTracesRequest::default()
+        },
+    )?;
+    assert_eq!(set_ide_only.len(), 0);
+
+    let trace_detail = get_ai_trace_detail_service(&state, &trace_id)?;
+    assert_eq!(trace_detail.trace.source, AiTraceSourceDto::Voice);
+    assert!(
+        trace_detail
+            .spans
+            .iter()
+            .any(|s| s.span_kind == AiSpanKindDto::VoiceTurn)
+    );
+    assert!(
+        trace_detail
+            .spans
+            .iter()
+            .any(|s| s.span_kind == AiSpanKindDto::LlmCall)
+    );
+    assert!(
+        trace_detail
+            .spans
+            .iter()
+            .any(|s| s.span_kind == AiSpanKindDto::ToolCall && s.name == "save_blend_and_bake_cues")
+    );
+    let detail_json = serde_json::to_string(&trace_detail)?;
+    assert!(
+        !detail_json.contains(raw_secret),
+        "voice V3 trace MUST NEVER contain raw API keys"
+    );
+    assert!(
+        !detail_json.contains("audio/pcm"),
+        "voice V3 trace MUST NEVER persist raw PCM audio blobs"
+    );
+
+    let feedback = submit_trace_feedback_service(
+        &state,
+        &SubmitTraceFeedbackRequest {
+            trace_id: trace_id.clone(),
+            rating: 1,
+            tags: vec![AiFeedbackTagDto::GreatTransition],
+            note: format!("Great conflict safety gate (key {raw_secret})"),
+        },
+    )?;
+    assert_eq!(feedback.rating, 1);
+    assert!(!feedback.note.contains(raw_secret));
+
+    let eval_export = export_trace_eval_case_service(
+        &state,
+        &ExportTraceEvalCaseRequest {
+            trace_id: trace_id.clone(),
+            save_to_path: None,
+        },
+    )?;
+    assert!(!eval_export.jsonl_line.contains(raw_secret));
+    assert!(!eval_export.jsonl_line.contains("audio/pcm"));
+    let parsed_eval = parse_eval_case_jsonl(&eval_export.jsonl_line)?;
+    assert_eq!(parsed_eval.trace.trace_id, trace_id);
+    assert_eq!(parsed_eval.feedback.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase3_voice_host_bridge_loop_sync_tempo_and_recipe_tools() -> TestResult {
+    let tmp = tempdir()?;
+    let state = AppState::new_headless(tmp.path().join("data"))?;
+
+    let (id_a, _) = seed_mir_track(
+        &state,
+        tmp.path(),
+        0,
+        &MirTrackSeed {
+            title: "Tool Deck A",
+            artist: "Artist A",
+            bpm_x100: 12_400,
+            key: MusicalKey::Am,
+            energy: 68,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "House",
+            tags_json: r#"["house"]"#,
+            kick_strength: 75,
+            bass_density: 72,
+            perc_brightness: 60,
+            write_wav: false,
+        },
+    )?;
+    let (id_b, _) = seed_mir_track(
+        &state,
+        tmp.path(),
+        1,
+        &MirTrackSeed {
+            title: "Tool Deck B",
+            artist: "Artist B",
+            bpm_x100: 12_600,
+            key: MusicalKey::Am,
+            energy: 72,
+            vocal_class: VocalClass::Instrumental,
+            role: FunctionalRole::Roller,
+            subgenre: "House",
+            tags_json: r#"["house"]"#,
+            kick_strength: 78,
+            bass_density: 74,
+            perc_brightness: 62,
+            write_wav: false,
+        },
+    )?;
+
+    state.load_deck_with_pcm(
+        DeckId::A,
+        id_a,
+        Arc::new(synthetic_sine_pcm(44_100, 60.0, 180.0)?),
+    )?;
+    state.load_deck_with_pcm(
+        DeckId::B,
+        id_b,
+        Arc::new(synthetic_sine_pcm(44_100, 60.0, 240.0)?),
+    )?;
+    deck_play_pause_service(&state, DeckIdDto::A)?;
+    let _ = state.render_headless_block(512)?;
+
+    let _ = update_ai_settings_service(
+        &state,
+        &UpdateAiSettingsRequest {
+            provider: AiProviderKindDto::Gemini,
+            primary_model: None,
+            primary_thinking_level: None,
+            fast_model: None,
+            fast_thinking_level: None,
+            voice_model: Some("gemini-live-1".to_owned()),
+            base_url: None,
+            clear_base_url: None,
+            enable_context_cache: None,
+            otlp_endpoint: None,
+            clear_otlp_endpoint: None,
+            api_key: Some("test-fake-gemini-key-voice-tools-001".to_owned()),
+        },
+    )?;
+
+    let server = MockDesktopGeminiServer::start().await?;
+    server.push_turn_reply(vec![serde_json::json!({
+        "toolCall": {
+            "functionCalls": [
+                {
+                    "id": "call-loop-1",
+                    "name": "schedule_deck_loop",
+                    "args": {
+                        "deck": "a",
+                        "action": "engage_beat_loop",
+                        "beats": 4.0,
+                        "when": "immediate"
+                    }
+                },
+                {
+                    "id": "call-sync-1",
+                    "name": "sync_and_cue_deck",
+                    "args": {
+                        "follower": "b",
+                        "leader": "a",
+                        "align_downbeat": true,
+                        "lock_sync": true,
+                        "seek_bar": 2,
+                        "play": true,
+                        "when": "immediate"
+                    }
+                },
+                {
+                    "id": "call-tempo-1",
+                    "name": "set_key_lock_and_tempo",
+                    "args": {
+                        "deck": "a",
+                        "key_lock": true,
+                        "target_bpm": 126.0,
+                        "when": "immediate"
+                    }
+                },
+                {
+                    "id": "call-recipe-1",
+                    "name": "apply_transition_recipe",
+                    "args": {
+                        "archetype": "hpf_washout",
+                        "overlap_bars": 8,
+                        "when": "next_downbeat"
+                    }
+                }
+            ]
+        }
+    })]);
+    server.push_tool_response_reply(vec![]);
+    server.push_tool_response_reply(vec![]);
+    server.push_tool_response_reply(vec![]);
+    server.push_tool_response_reply(vec![serde_json::json!({
+        "serverContent": { "turnComplete": true }
+    })]);
+
+    let (mock_src, _feeder) = MockVoiceAudioSource::new(16_000);
+    let _ = start_voice_session_with_options(
+        &state,
+        &StartVoiceSessionRequest::default(),
+        VoiceStartOptions {
+            ws_endpoint_override: Some(server.endpoint.clone()),
+            audio_source_override: Some(Box::new(mock_src)),
+            ..VoiceStartOptions::default()
+        },
+        |_| {},
+    )
+    .await?;
+
+    send_voice_text_turn_service(
+        &state,
+        &SendVoiceTextTurnRequest {
+            text: "Loop A, sync B at bar 3, tempo 126 KL on, and stage HPF washout".to_owned(),
+        },
+    )?;
+
+    assert!(
+        wait_until(3_000, || {
+            let _ = state.render_headless_block(512);
+            server.recorded_snapshot().tool_responses.len() >= 4
+                && state
+                    .voice()
+                    .recorded_events_snapshot()
+                    .iter()
+                    .any(|e| matches!(e, VoiceHudEventDto::TurnCompleted { .. }))
+        })
+        .await,
+        "expected all 4 tool responses and TurnCompleted"
+    );
+
+    let rec = server.recorded_snapshot();
+    for tr in &rec.tool_responses {
+        assert_eq!(
+            tr.pointer("/functionResponses/0/response/ok")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "expected ok=true for tool response: {tr}"
+        );
+    }
+
+    let audition = state
+        .get_audition_session()?
+        .ok_or("expected apply_transition_recipe to stage audition session")?;
+    assert_eq!(
+        audition.recipe.archetype,
+        TransitionArchetypeDto::HpfWashout
+    );
+    assert_eq!(audition.recipe.blend_bars, 8);
+    assert!(
+        state
+            .drain_audition_events()
+            .iter()
+            .any(|e| matches!(e, AuditionStateEvent::SessionUpdated { .. })),
+        "expected AuditionStateEvent::SessionUpdated from apply_transition_recipe"
+    );
+
+    let _ = stop_voice_session_service(&state).await?;
     Ok(())
 }

@@ -245,7 +245,7 @@ const PIVOT_LANES_ORDER: readonly PivotLaneDto[] = [
   "breather_reset",
 ];
 
-function redactSensitiveText(input: string): string {
+export function redactSensitiveText(input: string): string {
   return input
     .replace(/AIza[0-9A-Za-z\-_]{12,}/g, "[REDACTED_API_KEY]")
     .replace(/sk-[0-9A-Za-z\-_]{10,}/g, "[REDACTED_API_KEY]")
@@ -2408,6 +2408,10 @@ export class PreviewSetIdeEngine {
     });
 
     return this.getEmbeddingStatus();
+  }
+
+  recordExternalTrace(detail: AiTraceDetailDto): void {
+    this.traces.set(detail.trace.trace_id, detail);
   }
 
   listAiTraces(request: ListAiTracesRequest): AiTraceSummaryDto[] {

@@ -16,12 +16,12 @@ use opendj_core::{
 };
 use opendj_db::{CueRecord, TrackDetail};
 use opendj_planner::{
-    BakeItemStatus, BakeResolution, BarExactOverride, BpmGlideSpec, CompiledTransition,
-    CueTimingContext, DualModeEval, FULL_KILL_DB, HardwareTargetProfile, LintAutoRepair,
-    LintDiagnostic, LintSeverity, LintTrackContext, ModeEval, OutroLoopSpec, OverrideSource,
-    PitchMode, ProposedCue, RecipeTrackContext, StyleProfile, TrackBakeInput, TransitionArchetype,
-    TransitionDeck, TransitionLintInput, TransitionRamp, TransitionRecipe, apply_lint_repair,
-    compile_transition_recipe, evaluate_dual_mode, lint_transition,
+    BakeItemStatus, BakePreviewReport, BakeResolution, BarExactOverride, BpmGlideSpec,
+    CompiledTransition, CueTimingContext, DualModeEval, FULL_KILL_DB, HardwareTargetProfile,
+    LintAutoRepair, LintDiagnostic, LintSeverity, LintTrackContext, ModeEval, OutroLoopSpec,
+    OverrideSource, PitchMode, ProposedCue, RecipeTrackContext, StyleProfile, TrackBakeInput,
+    TransitionArchetype, TransitionDeck, TransitionLintInput, TransitionRamp, TransitionRecipe,
+    apply_lint_repair, compile_transition_recipe, evaluate_dual_mode, lint_transition,
     preview_bake_cues as planner_preview_bake_cues, propose_default_recipes,
     propose_transition_cues, repitch_semitone_and_cents, resolve_bake_operations,
     shift_key_semitones,
@@ -29,7 +29,7 @@ use opendj_planner::{
 use tauri::State;
 use uuid::Uuid;
 
-use crate::commands::audio::load_deck_service;
+use crate::commands::audio::load_deck_with_handles;
 use crate::commands::mir::read_local_pvdi;
 use crate::dto::{
     AuditionSessionDto, AuditionStateEvent, AuditionStatusDto, AutomationCurveSegmentDto,
@@ -42,7 +42,7 @@ use crate::dto::{
 };
 use crate::error::{BackendError, Result};
 use crate::state::{
-    AppState, AuditionSessionState, AutomationUndoUiEntry, PendingBakePreview,
+    AppState, AuditionSessionState, AutomationUndoUiEntry, DesktopCoreHandles, PendingBakePreview,
     PreAuditionDeckSnapshot,
 };
 
@@ -64,6 +64,13 @@ const MAX_PRE_ROLL_BARS: u16 = 32;
 /// is invalid, or recipe compilation fails.
 pub fn compute_transition_preview_service(
     state: &AppState,
+    req: &TransitionPreviewRequestDto,
+) -> Result<TransitionPreviewDto> {
+    compute_transition_preview_with_handles(&state.core_handles(), req)
+}
+
+pub(crate) fn compute_transition_preview_with_handles(
+    state: &DesktopCoreHandles,
     req: &TransitionPreviewRequestDto,
 ) -> Result<TransitionPreviewDto> {
     let style = resolve_style_profile(req.style_profile_id.as_deref())?;
@@ -163,6 +170,13 @@ pub fn compute_transition_preview_service(
 /// Returns [`BackendError`] if tracks/profile/recipe are invalid or audio commands fail.
 pub fn stage_audition_blend_service(
     state: &AppState,
+    req: &StageAuditionRequestDto,
+) -> Result<AuditionSessionDto> {
+    stage_audition_blend_with_handles(&state.core_handles(), req)
+}
+
+pub(crate) fn stage_audition_blend_with_handles(
+    state: &DesktopCoreHandles,
     req: &StageAuditionRequestDto,
 ) -> Result<AuditionSessionDto> {
     let style = resolve_style_profile(req.style_profile_id.as_deref())?;
@@ -277,6 +291,13 @@ pub fn stage_audition_blend_service(
 /// Returns [`BackendError`] if no audition blend is staged or audio command dispatch fails.
 #[allow(clippy::too_many_lines)]
 pub fn play_audition_blend_service(state: &AppState) -> Result<AuditionSessionDto> {
+    play_audition_blend_with_handles(&state.core_handles())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn play_audition_blend_with_handles(
+    state: &DesktopCoreHandles,
+) -> Result<AuditionSessionDto> {
     let prev_session = state.get_audition_session()?.ok_or_else(|| {
         BackendError::InvalidArgument(
             "no audition blend staged; call stage_audition_blend first".to_owned(),
@@ -504,6 +525,14 @@ pub fn rewind_audition_blend_service(
     state: &AppState,
     pre_roll_bars: Option<u16>,
 ) -> Result<AuditionSessionDto> {
+    rewind_audition_blend_with_handles(&state.core_handles(), pre_roll_bars, true)
+}
+
+pub(crate) fn rewind_audition_blend_with_handles(
+    state: &DesktopCoreHandles,
+    pre_roll_bars: Option<u16>,
+    rearm_automation: bool,
+) -> Result<AuditionSessionDto> {
     let session = state.get_audition_session()?.ok_or_else(|| {
         BackendError::InvalidArgument("no active audition blend to rewind".to_owned())
     })?;
@@ -512,7 +541,7 @@ pub fn rewind_audition_blend_service(
         .unwrap_or(session.pre_roll_bars)
         .min(MAX_PRE_ROLL_BARS);
 
-    let staged = stage_audition_blend_service(
+    let staged = stage_audition_blend_with_handles(
         state,
         &StageAuditionRequestDto {
             track_a_id: session.track_a_id,
@@ -523,14 +552,24 @@ pub fn rewind_audition_blend_service(
         },
     )?;
 
-    let playing = play_audition_blend_service(state)?;
+    let result = if rearm_automation {
+        play_audition_blend_with_handles(state)?
+    } else {
+        state.with_audio_handle(|h| {
+            h.play(DeckId::A)?;
+            Ok(())
+        })?;
+        staged.clone()
+    };
+
     tracing::info!(
         session_id = %staged.session_id,
         pre_roll_bars = effective_pre_roll,
-        automation_group_id = playing.automation_group_id,
+        rearm_automation,
+        automation_group_id = result.automation_group_id,
         "rewound and replayed audition blend"
     );
-    Ok(playing)
+    Ok(result)
 }
 
 /// Re-lints (`<5 ms`), recompiles curves, and re-stages the active Audition Blend with `recipe`
@@ -543,12 +582,19 @@ pub fn update_audition_recipe_service(
     state: &AppState,
     recipe: &TransitionRecipeDto,
 ) -> Result<AuditionSessionDto> {
+    update_audition_recipe_with_handles(&state.core_handles(), recipe)
+}
+
+pub(crate) fn update_audition_recipe_with_handles(
+    state: &DesktopCoreHandles,
+    recipe: &TransitionRecipeDto,
+) -> Result<AuditionSessionDto> {
     let session = state.get_audition_session()?.ok_or_else(|| {
         BackendError::InvalidArgument("no active audition blend to update".to_owned())
     })?;
 
     let was_playing = session.status == AuditionStatusDto::Playing;
-    let staged = stage_audition_blend_service(
+    let staged = stage_audition_blend_with_handles(
         state,
         &StageAuditionRequestDto {
             track_a_id: session.track_a_id,
@@ -560,7 +606,7 @@ pub fn update_audition_recipe_service(
     )?;
 
     let result = if was_playing {
-        play_audition_blend_service(state)?
+        play_audition_blend_with_handles(state)?
     } else {
         staged
     };
@@ -582,19 +628,20 @@ pub fn update_audition_recipe_service(
 /// # Errors
 /// Returns [`BackendError`] if restoring decks or sending audio commands fails.
 pub fn exit_audition_blend_service(state: &AppState, restore_decks: bool) -> Result<()> {
-    let Some(session) = state.take_audition_session()? else {
+    let core = state.core_handles();
+    let Some(session) = core.take_audition_session()? else {
         return Ok(());
     };
 
-    state.with_audio_handle(|h| {
+    core.with_audio_handle(|h| {
         h.cancel_automation_group(None, true)?;
         Ok(())
     })?;
 
     if restore_decks {
-        restore_deck_entry(state, DeckId::A, session.pre_audition_decks.deck_a)?;
-        restore_deck_entry(state, DeckId::B, session.pre_audition_decks.deck_b)?;
-        state.with_audio_handle(|h| {
+        restore_deck_entry(&core, DeckId::A, session.pre_audition_decks.deck_a)?;
+        restore_deck_entry(&core, DeckId::B, session.pre_audition_decks.deck_b)?;
+        core.with_audio_handle(|h| {
             h.restore_named_bookmark(0, true, UndoPlayheadMode::RestoreExactFrames)?;
             Ok(())
         })?;
@@ -614,11 +661,19 @@ pub fn exit_audition_blend_service(state: &AppState, restore_decks: bool) -> Res
 /// # Errors
 /// Returns [`BackendError`] if no audition session is active (for `AuditionCurrent`), tracks are
 /// missing, or recipe compilation fails.
-#[allow(clippy::too_many_lines)]
 pub fn preview_bake_cues_service(
     state: &AppState,
     req: &BakeCuesRequestDto,
 ) -> Result<BakeCuesPreviewDto> {
+    let (dto, _) = preview_bake_cues_detailed_with_handles(&state.core_handles(), req)?;
+    Ok(dto)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn preview_bake_cues_detailed_with_handles(
+    state: &DesktopCoreHandles,
+    req: &BakeCuesRequestDto,
+) -> Result<(BakeCuesPreviewDto, BakePreviewReport)> {
     let (outgoing_track_id, incoming_track_id, recipe_dto) = match &req.target {
         BakeCuesTargetDto::AuditionCurrent => {
             let session = state.get_audition_session()?.ok_or_else(|| {
@@ -694,6 +749,7 @@ pub fn preview_bake_cues_service(
         };
 
     let preview_id = Uuid::new_v4().to_string();
+    let report_for_return = report.clone();
     let mut dto_tracks = Vec::with_capacity(report.tracks.len());
     let mut cached_tracks = Vec::with_capacity(report.tracks.len());
     let mut total_over_cap = 0_u32;
@@ -777,7 +833,7 @@ pub fn preview_bake_cues_service(
         "generated CDJ cue bake preview"
     );
 
-    Ok(preview_dto)
+    Ok((preview_dto, report_for_return))
 }
 
 /// Applies user-approved cue resolutions from `preview_bake_cues`, writing resulting cues
@@ -788,6 +844,13 @@ pub fn preview_bake_cues_service(
 /// slot caps or cue invariants, or DB/deck synchronization fails.
 pub fn confirm_bake_cues_service(
     state: &AppState,
+    req: &ConfirmBakeCuesRequestDto,
+) -> Result<BakeCuesResultDto> {
+    confirm_bake_cues_with_handles(&state.core_handles(), req)
+}
+
+pub(crate) fn confirm_bake_cues_with_handles(
+    state: &DesktopCoreHandles,
     req: &ConfirmBakeCuesRequestDto,
 ) -> Result<BakeCuesResultDto> {
     let pending = state.get_bake_preview(&req.preview_id)?.ok_or_else(|| {
@@ -882,6 +945,13 @@ pub fn confirm_bake_cues_service(
 /// # Errors
 /// Returns [`BackendError`] if sending the RT cancel command fails.
 pub fn abort_automation_service(state: &AppState, group_id: Option<u32>) -> Result<u32> {
+    abort_automation_with_handles(&state.core_handles(), group_id)
+}
+
+pub(crate) fn abort_automation_with_handles(
+    state: &DesktopCoreHandles,
+    group_id: Option<u32>,
+) -> Result<u32> {
     let snap = state.telemetry_reader().snapshot();
     let active_group = snap.active_automation_group;
     let active_items = u32::from(snap.active_ramp_count) + u32::from(snap.pending_action_count);
@@ -951,6 +1021,13 @@ pub fn abort_automation_service(state: &AppState, group_id: Option<u32>) -> Resu
 /// # Errors
 /// Returns [`BackendError`] if sending the RT undo command or accessing state mutexes fails.
 pub fn undo_last_automation_service(state: &AppState) -> Result<UndoAutomationResultDto> {
+    undo_last_automation_with_handles(&state.core_handles(), None)
+}
+
+pub(crate) fn undo_last_automation_with_handles(
+    state: &DesktopCoreHandles,
+    playhead_mode_override: Option<UndoPlayheadMode>,
+) -> Result<UndoAutomationResultDto> {
     let (popped, remaining) = state.pop_automation_undo_entry()?;
     let remaining_depth = usize_to_u32(remaining);
 
@@ -962,8 +1039,9 @@ pub fn undo_last_automation_service(state: &AppState) -> Result<UndoAutomationRe
         });
     };
 
+    let playhead_mode = playhead_mode_override.unwrap_or(entry.playhead_mode);
     state.with_audio_handle(|h| {
-        h.undo_last_automation_group(entry.playhead_mode)?;
+        h.undo_last_automation_group(playhead_mode)?;
         Ok(())
     })?;
 
@@ -1233,7 +1311,7 @@ impl TrackPlanContext {
 }
 
 fn load_track_plan_context(
-    state: &AppState,
+    state: &DesktopCoreHandles,
     track_id: i64,
     prefer_deck: Option<DeckId>,
 ) -> Result<TrackPlanContext> {
@@ -1996,19 +2074,19 @@ fn infer_milestone_label(compiled: &CompiledTransition, ramp: &TransitionRamp) -
     }
 }
 
-fn ensure_deck_loaded(state: &AppState, deck: DeckIdDto, track_id: i64) -> Result<()> {
+fn ensure_deck_loaded(state: &DesktopCoreHandles, deck: DeckIdDto, track_id: i64) -> Result<()> {
     let deck_id: DeckId = deck.into();
     if let Some(loaded) = state.get_loaded_deck(deck_id)?
         && loaded.db_track_id == track_id
     {
         return Ok(());
     }
-    let _ = load_deck_service(state, deck, track_id)?;
+    let _ = load_deck_with_handles(state, deck, track_id)?;
     Ok(())
 }
 
 fn restore_deck_entry(
-    state: &AppState,
+    state: &DesktopCoreHandles,
     deck: DeckId,
     entry: Option<crate::state::LoadedDeckEntry>,
 ) -> Result<()> {
@@ -2029,7 +2107,7 @@ fn restore_deck_entry(
 }
 
 fn apply_audition_staging_state(
-    state: &AppState,
+    state: &DesktopCoreHandles,
     ctx_a: &TrackPlanContext,
     ctx_b: &TrackPlanContext,
     recipe: &TransitionRecipeDto,

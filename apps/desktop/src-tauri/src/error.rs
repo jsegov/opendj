@@ -9,6 +9,7 @@ use opendj_decode::DecodeError;
 use opendj_export::ExportError;
 use opendj_formats::FormatError;
 use opendj_planner::PlannerError;
+use opendj_voice::VoiceError;
 use thiserror::Error;
 
 /// Convenience result alias for desktop backend operations.
@@ -56,6 +57,10 @@ pub enum BackendError {
     /// AI Set IDE orchestrator, provider, Keychain, or trace/eval failure.
     #[error("AI error: {0}")]
     Ai(#[from] AiError),
+
+    /// Phase-3 set-prep voice copilot session, DSP, capture, or host bridge failure.
+    #[error("voice copilot error: {0}")]
+    Voice(#[from] VoiceError),
 
     /// Requested entity (track, playlist, cue, beatgrid) does not exist.
     #[error("not found: {0}")]
