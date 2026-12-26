@@ -140,10 +140,11 @@ describe("Phase 3 VoiceCopilotHud, Backquote PTT Guard, Live Toggles, Bake Confi
     });
 
     // 2. Send typed voice turn to bake cues -> emits BakeConfirmationRequired and opens BakeCuesModal cleanly
+    const syntheticVoiceSecret = ["AIza", "Sy", "VoiceSecretShouldRedact99"].join("");
     await user.click(screen.getByTestId("voice-text-turn-toggle"));
     const bakeInput = screen.getByTestId("voice-text-turn-input");
     fireEvent.change(bakeInput, {
-      target: { value: "Save blend and bake cues AIzaSyVoiceSecretShouldRedact99" },
+      target: { value: `Save blend and bake cues ${syntheticVoiceSecret}` },
     });
     await user.click(screen.getByTestId("voice-text-turn-submit"));
 
@@ -195,7 +196,7 @@ describe("Phase 3 VoiceCopilotHud, Backquote PTT Guard, Live Toggles, Bake Confi
     await waitFor(() => {
       const jsonl = screen.getByTestId("exported-jsonl-text").textContent;
       expect(jsonl).toContain('"source":"voice"');
-      expect(jsonl).not.toContain("AIzaSyVoiceSecretShouldRedact99");
+      expect(jsonl).not.toContain(syntheticVoiceSecret);
       expect(jsonl).not.toContain("raw_pcm");
       expect(jsonl).not.toContain("audio/pcm");
     });

@@ -478,7 +478,8 @@ mod tests {
     #[test]
     fn voice_trace_recorder_redacts_secrets_and_strips_raw_pcm() {
         let sink = Arc::new(InMemoryTraceSink::new());
-        let secret = SecretString::from("AIzaSySuperSecretVoiceTestKey999999".to_owned());
+        let raw_secret = "test-fake-gemini-key-voice-trace-001";
+        let secret = SecretString::from(raw_secret.to_owned());
         let redactor = SecretRedactor::new().with_secret(&secret);
         let recorder = VoiceTraceRecorder::new(
             Arc::clone(&sink) as Arc<dyn TraceSink>,
@@ -493,13 +494,13 @@ mod tests {
             &json!({
                 "a": { "bpm": 124.0 },
                 "raw_pcm": "AAAA////BBBBCCCC",
-                "x-goog-api-key": "AIzaSySuperSecretVoiceTestKey999999"
+                "x-goog-api-key": raw_secret
             }),
             VoiceReplyMode::Spoken,
             false,
             false,
         );
-        turn.append_input_transcript("Replay 8 bars using AIzaSySuperSecretVoiceTestKey999999");
+        turn.append_input_transcript(&format!("Replay 8 bars using {raw_secret}"));
         turn.record_tool_call(
             "replay_audition_blend",
             &json!({ "rewind_bars": 8, "inlineData": { "data": "RAWPCMBASE64" } }),
@@ -513,7 +514,7 @@ mod tests {
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].trace_id, trace_id);
         assert_eq!(traces[0].source, AiTraceSource::Voice);
-        assert!(!traces[0].prompt_summary.contains("AIzaSySuperSecret"));
+        assert!(!traces[0].prompt_summary.contains(raw_secret));
 
         let spans = sink.spans();
         assert_eq!(spans.len(), 3); // VoiceTurn + LlmCall + ToolCall
@@ -522,7 +523,7 @@ mod tests {
                 "{} {:?} {:?}",
                 span.attributes_json, span.input_json, span.output_json
             );
-            assert!(!blob.contains("AIzaSySuperSecret"));
+            assert!(!blob.contains(raw_secret));
             assert!(!blob.contains("AAAA////BBBBCCCC"));
             assert!(!blob.contains("RAWPCMBASE64"));
         }

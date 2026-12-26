@@ -383,7 +383,7 @@ mod tests {
     fn validate_rejects_embedded_credentials_in_otlp_endpoint_and_base_url() {
         let bad_urls = [
             "   ",
-            "http://127.0.0.1:4318/v1/traces?key=AIzaSySecret1234567890",
+            "http://127.0.0.1:4318/v1/traces?key=test-fake-otlp-query-key-001",
             "http://127.0.0.1:4318/v1/traces?api_key=sk-secret",
             "http://127.0.0.1:4318/v1/traces?foo=1&token=bearer-secret",
             "https://otlp.example.com/v1/traces?APIKEY=secret",

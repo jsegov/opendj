@@ -856,10 +856,17 @@ async fn cancellation_token_aborts_under_50ms_and_marks_trace_cancelled() -> Tes
 #[allow(clippy::too_many_lines)]
 async fn secret_redaction_strips_all_raw_keys_across_traces_spans_feedback_and_jsonl_export()
 -> TestResult {
-    let raw_gemini_key = "AIzaSySuperSecretGeminiKey998877665544";
+    let raw_gemini_key_owned = ["AIza", "Sy", "SuperSecretGeminiKey998877665544"].concat();
+    let raw_gemini_key = raw_gemini_key_owned.as_str();
     let raw_openai_key = "sk-proj-UltraSecretOpenAiToken1122334455";
     let raw_bearer = "eyJhbGciOiJIUzI1NiJ9.supersecretbearerpayload";
     let custom_secret = "opendj-custom-top-secret-token-42";
+
+    // Also verify unregistered prefix-based redaction catches Google API key pattern directly.
+    assert_eq!(
+        SecretRedactor::new().redact_str(raw_gemini_key),
+        REDACTED_PLACEHOLDER
+    );
 
     let redactor = SecretRedactor::new()
         .with_secret(&SecretString::from(raw_gemini_key.to_owned()))
@@ -1404,7 +1411,7 @@ fn rig_llm_backend_multi_provider_builder_and_missing_key_guards() -> TestResult
     let populated = Arc::new(InMemorySecretStore::new());
     populated.set_api_key(
         AiProviderKind::Gemini,
-        &SecretString::from("AIzaSyFakeUnitTestGeminiKey000001".to_owned()),
+        &SecretString::from("test-fake-gemini-key-unit-001".to_owned()),
     )?;
     populated.set_api_key(
         AiProviderKind::Anthropic,

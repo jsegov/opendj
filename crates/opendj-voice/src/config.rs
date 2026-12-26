@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn validate_rejects_api_keys_in_ws_endpoint() {
         let bad = [
-            "wss://generativelanguage.googleapis.com/ws?key=AIzaSecret1234567890",
+            "wss://generativelanguage.googleapis.com/ws?key=test-fake-ws-query-key-001",
             "ws://127.0.0.1:9000/live?api_key=secret",
             "ws://user:pass@127.0.0.1:9000/live",
             "https://generativelanguage.googleapis.com/not-ws",

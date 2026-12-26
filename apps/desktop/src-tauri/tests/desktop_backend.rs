@@ -3431,7 +3431,7 @@ async fn phase2_ai_settings_keychain_secret_hygiene_traces_feedback_and_eval_exp
     let data_dir = tmp.path().join("data");
     let state = AppState::new_headless(&data_dir)?;
 
-    let raw_secret = "AIzaSySuperSecretTestKey9876543210";
+    let raw_secret = "test-fake-gemini-key-secret-hygiene-001";
 
     // 1. Update AI settings with write-only API key -> verify ZERO leakage into DTO or JSON!
     let settings = update_ai_settings_service(
@@ -3986,7 +3986,7 @@ async fn phase3_voice_engine_rings_init_missing_key_safety_and_stop_restart_recl
             enable_context_cache: None,
             otlp_endpoint: None,
             clear_otlp_endpoint: None,
-            api_key: Some("AIzaSyVoiceRingReclaimTestKey1234567".to_owned()),
+            api_key: Some("test-fake-gemini-key-voice-ring-reclaim-001".to_owned()),
         },
     )?;
 
@@ -4156,7 +4156,7 @@ async fn phase3_voice_host_bridge_end_to_end_ptt_tools_duck_policies_and_reply_t
     let _ = state.render_headless_block(512)?;
     let _ = state.drain_audition_events();
 
-    let api_key = "AIzaSyDesktopVoiceBridgeE2EKey987654321";
+    let api_key = "test-fake-gemini-key-voice-bridge-001";
     let _ = update_ai_settings_service(
         &state,
         &UpdateAiSettingsRequest {
@@ -4674,7 +4674,7 @@ async fn phase3_voice_bake_active_loop_collision_gate_and_v3_trace_parity() -> T
         },
     )?;
 
-    let raw_secret = "AIzaSyVoiceBackendSecretTestKey123456";
+    let raw_secret = "test-fake-gemini-key-voice-backend-001";
     let _ = update_ai_settings_service(
         &state,
         &UpdateAiSettingsRequest {
@@ -4982,7 +4982,7 @@ async fn phase3_voice_host_bridge_loop_sync_tempo_and_recipe_tools() -> TestResu
             enable_context_cache: None,
             otlp_endpoint: None,
             clear_otlp_endpoint: None,
-            api_key: Some("AIzaSyVoiceToolsAllTenKey1234567890".to_owned()),
+            api_key: Some("test-fake-gemini-key-voice-tools-001".to_owned()),
         },
     )?;
 

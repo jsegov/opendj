@@ -87,11 +87,12 @@ test.describe("Phase 2 Set IDE, SVG MacroArcChart, Agent Diff/Cherry-Pick/Revert
     await firstSpan.click();
     await expect(page.locator('[data-testid^="span-payload-"]').first()).toBeVisible();
 
+    const syntheticRedactKey = ["AIza", "Sy", "E2ERedactCheck999999"].join("");
     await page.getByTestId("feedback-thumbs-down").click();
     await page.getByTestId("feedback-tag-vocal_clash").click();
     await page
       .getByTestId("feedback-note-input")
-      .fill("Mid vocal clash check AIzaSyE2ERedactCheck999999");
+      .fill(`Mid vocal clash check ${syntheticRedactKey}`);
     await page.getByTestId("submit-feedback-btn").click();
 
     await expect(page.getByTestId("feedback-history-list")).toContainText("vocal_clash");
@@ -101,7 +102,7 @@ test.describe("Phase 2 Set IDE, SVG MacroArcChart, Agent Diff/Cherry-Pick/Revert
     await expect(page.getByTestId("exported-jsonl-preview")).toBeVisible();
     const exportedJsonl = await page.getByTestId("exported-jsonl-text").innerText();
     expect(exportedJsonl).toContain("opendj.eval_case.v1");
-    expect(exportedJsonl).not.toContain("AIzaSyE2ERedactCheck999999");
+    expect(exportedJsonl).not.toContain(syntheticRedactKey);
     // Validate strictly valid single-line JSONL
     expect(() => JSON.parse(exportedJsonl) as unknown).not.toThrow();
 
@@ -119,7 +120,7 @@ test.describe("Phase 2 Set IDE, SVG MacroArcChart, Agent Diff/Cherry-Pick/Revert
 
     await page.getByTestId("open-ai-settings-btn").click();
     await expect(page.getByTestId("ai-settings-modal")).toBeVisible();
-    const fakeKey = "AIzaSyPlaywrightWriteOnlyKey123456";
+    const fakeKey = "test-fake-gemini-key-playwright-write-only-001";
     await page.getByTestId("ai-api-key-input").fill(fakeKey);
     await page.getByTestId("save-ai-settings-btn").click();
     await expect(page.getByTestId("api-key-status")).toContainText("Configured in Keychain");

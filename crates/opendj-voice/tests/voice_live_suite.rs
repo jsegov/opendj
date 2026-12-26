@@ -634,7 +634,7 @@ async fn t2_ptt_duck_policies_and_hands_free_vad() -> TestResult {
     let handle = VoiceSessionHandle::start(VoiceSessionDeps {
         config: cfg,
         api_key: Some(SecretString::from(
-            "AIzaSyTestKeyT2Voice1234567890".to_owned(),
+            "test-fake-gemini-key-voice-t2-001".to_owned(),
         )),
         secret_store: None,
         host_bridge: Arc::clone(&host) as Arc<dyn opendj_voice::VoiceHostBridge>,
@@ -780,7 +780,7 @@ async fn t3_proactive_idle_close_resumption_and_2s_preconnect_ring() -> TestResu
     let handle = VoiceSessionHandle::start(VoiceSessionDeps {
         config: cfg,
         api_key: Some(SecretString::from(
-            "AIzaSyTestKeyT3IdleClose123456".to_owned(),
+            "test-fake-gemini-key-voice-t3-001".to_owned(),
         )),
         secret_store: None,
         host_bridge: Arc::clone(&host) as Arc<dyn opendj_voice::VoiceHostBridge>,
@@ -867,7 +867,7 @@ async fn t3_proactive_idle_close_resumption_and_2s_preconnect_ring() -> TestResu
 
 #[tokio::test]
 async fn t4_go_away_graceful_reconnect_and_header_only_auth() -> TestResult {
-    let secret_key = "AIzaSyT4HeaderOnlySecretNeverInUrl999";
+    let secret_key = "test-fake-gemini-key-voice-t4-header-001";
     let server = MockGeminiServer::start(MockServerConfig {
         resumption_handle_prefix: "goaway-handle".to_owned(),
         ..MockServerConfig::default()
@@ -1041,7 +1041,7 @@ async fn t5_spoken_vs_silent_visual_live_toggle_zero_reconnect() -> TestResult {
     let handle = VoiceSessionHandle::start(VoiceSessionDeps {
         config: cfg,
         api_key: Some(SecretString::from(
-            "AIzaSyTestKeyT5Toggle123456789".to_owned(),
+            "test-fake-gemini-key-voice-t5-001".to_owned(),
         )),
         secret_store: None,
         host_bridge: Arc::clone(&host) as Arc<dyn opendj_voice::VoiceHostBridge>,
@@ -1221,7 +1221,7 @@ async fn t6_replay_audition_blend_esc_abort_and_cmd_z_undo() -> TestResult {
             ..VoiceConfig::default()
         },
         api_key: Some(SecretString::from(
-            "AIzaSyTestKeyT6Audition123456".to_owned(),
+            "test-fake-gemini-key-voice-t6-001".to_owned(),
         )),
         secret_store: None,
         host_bridge: Arc::clone(&host) as Arc<dyn opendj_voice::VoiceHostBridge>,
@@ -1321,7 +1321,7 @@ async fn t7_save_blend_and_bake_cues_collision_gate() -> TestResult {
             ..VoiceConfig::default()
         },
         api_key: Some(SecretString::from(
-            "AIzaSyTestKeyT7BakeGate123456".to_owned(),
+            "test-fake-gemini-key-voice-t7-001".to_owned(),
         )),
         secret_store: None,
         host_bridge: Arc::clone(&host) as Arc<dyn opendj_voice::VoiceHostBridge>,
@@ -1378,7 +1378,7 @@ async fn t7_save_blend_and_bake_cues_collision_gate() -> TestResult {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn t8_unified_ai_trace_parity_sqlite_v3_and_eval_jsonl() -> TestResult {
-    let secret_key = "AIzaSyVoiceT8StrictNoLeakSecretKey2026";
+    let secret_key = "test-fake-gemini-key-voice-t8-no-leak-001";
     let db = Arc::new(LibraryDb::open_in_memory()?);
     let trace_sink = Arc::new(DbTraceSink::new(Arc::clone(&db)));
     let redactor = SecretRedactor::new();

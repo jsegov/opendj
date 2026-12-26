@@ -1677,24 +1677,25 @@ mod tests {
 
     #[test]
     fn build_ws_request_attaches_x_goog_api_key_header_and_never_url_query() -> Result<()> {
-        let key = SecretString::from("AIzaSyHeaderOnlyVoiceSecret1234567890".to_owned());
+        let raw_key = "test-fake-gemini-key-ws-header-001";
+        let key = SecretString::from(raw_key.to_owned());
         let req = build_ws_request("ws://127.0.0.1:9999/live", &key)?;
         assert_eq!(
             req.headers()
                 .get(GEMINI_API_KEY_HEADER)
                 .and_then(|v| v.to_str().ok()),
-            Some("AIzaSyHeaderOnlyVoiceSecret1234567890")
+            Some(raw_key)
         );
         assert!(req.uri().query().is_none());
-        assert!(!req.uri().to_string().contains("AIzaSyHeaderOnly"));
+        assert!(!req.uri().to_string().contains(raw_key));
         Ok(())
     }
 
     #[test]
     fn build_ws_request_rejects_query_key_url() {
-        let key = SecretString::from("AIzaSyHeaderOnlyVoiceSecret1234567890".to_owned());
+        let key = SecretString::from("test-fake-gemini-key-ws-header-001".to_owned());
         let err = build_ws_request(
-            "wss://generativelanguage.googleapis.com/ws?key=AIzaSyBadQuery",
+            "wss://generativelanguage.googleapis.com/ws?key=test-fake-bad-query-key",
             &key,
         );
         assert!(err.is_err());

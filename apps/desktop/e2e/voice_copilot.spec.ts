@@ -101,10 +101,11 @@ test.describe("Phase 3 Set-Prep Voice Copilot HUD, Backquote PTT Guard, Bake Con
     }
 
     // 6. Dispatch cue-bake turn with active collision -> opens BakeCuesModal via BakeConfirmationRequired
+    const syntheticVoiceKey = ["AIza", "Sy", "E2EVoiceNoLeak123456"].join("");
     await page.getByTestId("voice-text-turn-toggle").click();
     await page
       .getByTestId("voice-text-turn-input")
-      .fill("Save blend and bake cues AIzaSyE2EVoiceNoLeak123456");
+      .fill(`Save blend and bake cues ${syntheticVoiceKey}`);
     await page.getByTestId("voice-text-turn-submit").click();
 
     await expect(page.getByTestId("voice-tool-chip-save_blend_and_bake_cues")).toBeVisible();
@@ -147,7 +148,7 @@ test.describe("Phase 3 Set-Prep Voice Copilot HUD, Backquote PTT Guard, Bake Con
     const exportedJsonl = await page.getByTestId("exported-jsonl-text").innerText();
     expect(exportedJsonl).toContain('"source":"voice"');
     expect(exportedJsonl).toContain("opendj.eval_case.v1");
-    expect(exportedJsonl).not.toContain("AIzaSyE2EVoiceNoLeak123456");
+    expect(exportedJsonl).not.toContain(syntheticVoiceKey);
     expect(exportedJsonl).not.toContain("raw_pcm");
     expect(exportedJsonl).not.toContain("audio/pcm");
     expect(() => JSON.parse(exportedJsonl) as unknown).not.toThrow();

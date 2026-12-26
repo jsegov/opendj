@@ -1776,7 +1776,7 @@ mod tests {
         );
         assert_eq!(
             sanitize_otlp_endpoint_for_log(
-                "http://127.0.0.1:4318/v1/traces?key=AIzaSySuperSecret123456&token=my-tok"
+                "http://127.0.0.1:4318/v1/traces?key=test-fake-otlp-query-key-001&token=my-tok"
             ),
             "http://127.0.0.1:4318/v1/traces"
         );
@@ -1791,9 +1791,10 @@ mod tests {
         assert!(!scrubbed_userinfo.contains("sk-proj-secret"));
         assert!(!scrubbed_userinfo.contains("api_key"));
 
-        let scrubbed_path = sanitize_otlp_endpoint_for_log(
-            "https://otlp.example.com/v1/AIzaSySuperSecretKey1234567890/traces",
-        );
+        let synthetic_google_token = ["AIza", "Sy", "SuperSecretKey1234567890"].concat();
+        let scrubbed_path = sanitize_otlp_endpoint_for_log(&format!(
+            "https://otlp.example.com/v1/{synthetic_google_token}/traces"
+        ));
         assert_eq!(
             scrubbed_path,
             "https://otlp.example.com/v1/[REDACTED]/traces"

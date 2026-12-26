@@ -892,14 +892,14 @@ mod tests {
     fn parse_dotenv_handles_comments_export_and_quotes() {
         let parsed = parse_dotenv_str(
             "# comment\n\
-             GEMINI_API_KEY=\"AIzaTestKey123\"\n\
+             GEMINI_API_KEY=\"test-fake-gemini-dotenv-key-001\"\n\
              export ANTHROPIC_API_KEY='sk-ant-test'\n\
              OPENAI_API_KEY = sk-openai-raw \n\
              EMPTY=\n",
         );
         assert_eq!(
             parsed.get("GEMINI_API_KEY").map(String::as_str),
-            Some("AIzaTestKey123")
+            Some("test-fake-gemini-dotenv-key-001")
         );
         assert_eq!(
             parsed.get("ANTHROPIC_API_KEY").map(String::as_str),
