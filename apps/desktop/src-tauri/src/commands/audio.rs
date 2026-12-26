@@ -22,7 +22,9 @@ use crate::dto::{
     TelemetrySnapshotDto,
 };
 use crate::error::{BackendError, Result};
-use crate::state::{AppState, LoadedDeckEntry, collect_audition_events_for_tick};
+use crate::state::{
+    AppState, DesktopCoreHandles, LoadedDeckEntry, collect_audition_events_for_tick,
+};
 
 /// Default playhead binary telemetry push interval (`8 ms` ≈ `125 Hz`).
 const PLAYHEAD_STREAM_INTERVAL: Duration = Duration::from_millis(8);
@@ -42,7 +44,16 @@ pub fn load_deck_service(
     deck: DeckIdDto,
     track_id: i64,
 ) -> Result<LoadedDeckInfoDto> {
-    let detail = state
+    load_deck_with_handles(&state.core_handles(), deck, track_id)
+}
+
+/// Core shared deck loader used by both [`load_deck_service`] and `DesktopVoiceHostBridge`.
+pub(crate) fn load_deck_with_handles(
+    core: &DesktopCoreHandles,
+    deck: DeckIdDto,
+    track_id: i64,
+) -> Result<LoadedDeckInfoDto> {
+    let detail = core
         .db()
         .get_track_detail(track_id)?
         .ok_or_else(|| BackendError::NotFound(format!("track {track_id} not found")))?;
@@ -75,12 +86,12 @@ pub fn load_deck_service(
         auto_cue_mode: AutoCueMode::default(),
     })?;
 
-    state.with_audio_handle(|handle| {
+    core.with_audio_handle(|handle| {
         handle.load_deck(deck_id, Arc::clone(&data))?;
         Ok(())
     })?;
 
-    state.set_loaded_deck(
+    core.set_loaded_deck(
         deck_id,
         Some(LoadedDeckEntry {
             db_track_id: track_id,

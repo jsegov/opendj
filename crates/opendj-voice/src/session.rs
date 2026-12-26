@@ -3,6 +3,7 @@
 //! pre-connect PCM ring flushing, live `Spoken`/`SilentVisual` toggle, and [`VoiceHudEvent`] stream.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ use crate::config::{
 };
 use crate::dsp::{
     AntiAliasedDownsampler, BandpassEnergyZcrVad, BiquadHpf100Hz, CubicHermiteUpsampler,
-    PreConnectPcmRing, VadEvent, VoiceEchoCanceller, f32_frame_to_pcm16le,
+    PreConnectPcmRing, VadEvent, VoiceEchoCanceller, compute_rms, f32_frame_to_pcm16le,
 };
 use crate::error::{Result, VoiceError};
 use crate::protocol::{
@@ -268,14 +269,18 @@ enum SessionCommand {
     Stop(oneshot::Sender<()>),
 }
 
+/// Reclaimed RT audio engine voice rings returned by [`VoiceSessionHandle::stop_and_reclaim`].
+type ReclaimedAudioRings = (Option<MasterLoopbackReader>, Option<AuxMonitorWriter>);
+
 /// Async handle controlling a live Gemini Live set-prep voice session actor.
 pub struct VoiceSessionHandle {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     state_rx: watch::Receiver<VoiceSessionState>,
     event_tx: broadcast::Sender<VoiceHudEvent>,
     stats: Arc<Mutex<VoiceSessionStats>>,
+    mic_level_bits: Arc<AtomicU32>,
     cancel: CancellationToken,
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<JoinHandle<ReclaimedAudioRings>>>,
 }
 
 impl fmt::Debug for VoiceSessionHandle {
@@ -296,12 +301,25 @@ impl VoiceSessionHandle {
     /// Returns [`VoiceError::MissingApiKey`], [`VoiceError::Protocol`], [`VoiceError::Dsp`], or
     /// [`VoiceError::AudioInput`] if startup invariants fail.
     pub fn start(deps: VoiceSessionDeps) -> Result<Self> {
+        Self::start_with_input_device(deps, None)
+    }
+
+    /// Starts a voice session identically to [`Self::start`], optionally pinning the lazy `cpal`
+    /// microphone stream to a specific host input device name when `audio_source` is `None`.
+    ///
+    /// # Errors
+    /// Returns [`VoiceError::MissingApiKey`], [`VoiceError::Protocol`], [`VoiceError::Dsp`], or
+    /// [`VoiceError::AudioInput`] if startup invariants fail.
+    pub fn start_with_input_device(
+        deps: VoiceSessionDeps,
+        input_device_name: Option<String>,
+    ) -> Result<Self> {
         deps.config.validate()?;
 
         let api_key = resolve_api_key(deps.api_key, deps.secret_store.as_deref())?;
         deps.redactor.register(&api_key);
 
-        let input_owner = build_input_owner(deps.audio_source)?;
+        let input_owner = build_input_owner(deps.audio_source, input_device_name)?;
         let initial_input_sr = input_owner
             .as_ref()
             .map_or(GEMINI_INPUT_SAMPLE_RATE_HZ, VoiceInputOwner::sample_rate_hz);
@@ -337,6 +355,7 @@ impl VoiceSessionHandle {
         let (state_tx, state_rx) = watch::channel(VoiceSessionState::Idle);
         let (event_tx, _) = broadcast::channel(HUD_EVENT_CHANNEL_CAPACITY);
         let stats = Arc::new(Mutex::new(VoiceSessionStats::default()));
+        let mic_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let cancel = CancellationToken::new();
 
         let actor = VoiceSessionActor {
@@ -358,6 +377,7 @@ impl VoiceSessionHandle {
             state_tx,
             event_tx: event_tx.clone(),
             stats: Arc::clone(&stats),
+            mic_level_bits: Arc::clone(&mic_level_bits),
             cancel: cancel.clone(),
             state: VoiceSessionState::Idle,
             ws_stream: None,
@@ -384,6 +404,7 @@ impl VoiceSessionHandle {
             state_rx,
             event_tx,
             stats,
+            mic_level_bits,
             cancel,
             task: Mutex::new(Some(task)),
         })
@@ -465,15 +486,42 @@ impl VoiceSessionHandle {
     /// # Errors
     /// Returns [`VoiceError::Timeout`] if shutdown exceeds the grace timeout.
     pub async fn stop(&self) -> Result<()> {
+        let _ = self.stop_and_reclaim().await?;
+        Ok(())
+    }
+
+    /// Gracefully stops the voice session and reclaims the audio engine's [`MasterLoopbackReader`]
+    /// and [`AuxMonitorWriter`] so subsequent stop -> start cycles preserve AEC3 loopback and
+    /// spoken aux monitor playback without rebuilding the audio engine.
+    ///
+    /// # Errors
+    /// Returns [`VoiceError::Timeout`] if the session actor fails to exit within the grace window.
+    pub async fn stop_and_reclaim(
+        &self,
+    ) -> Result<(Option<MasterLoopbackReader>, Option<AuxMonitorWriter>)> {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(SessionCommand::Stop(tx));
         self.cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
         let handle = self.task.lock().ok().and_then(|mut guard| guard.take());
         if let Some(join) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
+            return match tokio::time::timeout(Duration::from_secs(3), join).await {
+                Ok(Ok(reclaimed)) => Ok(reclaimed),
+                Ok(Err(err)) => Err(VoiceError::Protocol(format!(
+                    "voice session actor join failed: {err}"
+                ))),
+                Err(_) => Err(VoiceError::Timeout(
+                    "voice session stop timed out waiting for actor shutdown".to_owned(),
+                )),
+            };
         }
-        Ok(())
+        Ok((None, None))
+    }
+
+    /// Returns the latest normalized microphone input RMS level (`[0.0, 1.0]`, `0.0` when idle).
+    #[must_use]
+    pub fn mic_level_rms(&self) -> f32 {
+        f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed))
     }
 
     /// Returns the current [`VoiceSessionState`] wait-freely.
@@ -519,13 +567,17 @@ fn resolve_api_key(
     Err(VoiceError::MissingApiKey)
 }
 
-fn build_input_owner(source: Option<Box<dyn VoiceAudioSource>>) -> Result<Option<VoiceInputOwner>> {
+#[allow(clippy::needless_pass_by_value)]
+fn build_input_owner(
+    source: Option<Box<dyn VoiceAudioSource>>,
+    #[allow(unused_variables)] input_device_name: Option<String>,
+) -> Result<Option<VoiceInputOwner>> {
     if let Some(custom_source) = source {
         return Ok(Some(VoiceInputOwner::from_source(custom_source)?));
     }
     #[cfg(feature = "audio-input")]
     {
-        Ok(Some(VoiceInputOwner::new_cpal(None)?))
+        Ok(Some(VoiceInputOwner::new_cpal(input_device_name)?))
     }
     #[cfg(not(feature = "audio-input"))]
     {
@@ -556,6 +608,7 @@ struct VoiceSessionActor {
     state_tx: watch::Sender<VoiceSessionState>,
     event_tx: broadcast::Sender<VoiceHudEvent>,
     stats: Arc<Mutex<VoiceSessionStats>>,
+    mic_level_bits: Arc<AtomicU32>,
     cancel: CancellationToken,
     state: VoiceSessionState,
     ws_stream: Option<WsStream>,
@@ -576,7 +629,7 @@ struct VoiceSessionActor {
 }
 
 impl VoiceSessionActor {
-    async fn run(mut self) {
+    async fn run(mut self) -> ReclaimedAudioRings {
         let mut capture_interval =
             tokio::time::interval(Duration::from_millis(u64::from(VOICE_FRAME_MS)));
         capture_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -611,21 +664,21 @@ impl VoiceSessionActor {
                         Some(SessionCommand::Stop(ack)) => {
                             self.shutdown().await;
                             let _ = ack.send(());
-                            return;
+                            return self.take_reclaimed_rings();
                         }
                         Some(other) => {
                             self.handle_command(other).await;
                         }
                         None => {
                             self.shutdown().await;
-                            return;
+                            return self.take_reclaimed_rings();
                         }
                     }
                 }
 
                 () = self.cancel.cancelled() => {
                     self.shutdown().await;
-                    return;
+                    return self.take_reclaimed_rings();
                 }
 
                 Some(connect_res) = connect_fut => {
@@ -646,6 +699,15 @@ impl VoiceSessionActor {
                 }
             }
         }
+    }
+
+    fn take_reclaimed_rings(&mut self) -> ReclaimedAudioRings {
+        let mut loopback = self.loopback_reader.take();
+        if let Some(ref mut reader) = loopback {
+            reader.set_enabled(false);
+            reader.flush();
+        }
+        (loopback, self.aux_monitor_writer.take())
     }
 
     fn emit(&self, event: VoiceHudEvent) {
@@ -979,6 +1041,8 @@ impl VoiceSessionActor {
         if let Some(loopback) = &mut self.loopback_reader {
             loopback.set_enabled(false);
         }
+        self.mic_level_bits
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     fn initiate_connect(&mut self, from_go_away: bool) {
@@ -1140,6 +1204,9 @@ impl VoiceSessionActor {
             if !self.aec.is_bypassed() {
                 self.aec.process_frame_from_fifo(frame);
             }
+
+            let rms = compute_rms(frame).clamp(0.0, 1.0);
+            self.mic_level_bits.store(rms.to_bits(), Ordering::Relaxed);
 
             match self.config.mode {
                 VoiceMode::Ptt => {

@@ -51,6 +51,7 @@ desktop = [
   "dep:opendj-export",
   "dep:opendj-formats",
   "dep:opendj-planner",
+  "dep:opendj-voice",
   "dep:secrecy",
   "dep:serde",
   "dep:serde_json",
@@ -83,6 +84,7 @@ opendj-decode = { workspace = true, optional = true }
 opendj-export = { workspace = true, optional = true }
 opendj-formats = { workspace = true, optional = true }
 opendj-planner = { workspace = true, optional = true }
+opendj-voice = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -99,5 +101,9 @@ tracing-subscriber = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
+futures = { workspace = true }
 naga = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tokio-tungstenite = { workspace = true }

@@ -662,8 +662,8 @@ impl From<OverrideSourceDto> for OverrideSource {
 // ============================================================================
 
 /// Typed event emitted when real-time audition automation state changes (manual slider Take Over,
-/// natural end-of-blend completion, `Esc` abort, or `Cmd+Z` undo).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Event)]
+/// natural end-of-blend completion, `Esc` abort, `Cmd+Z` undo, or voice/agent session update).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, Event)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuditionStateEvent {
     /// User manually moved a mixer/transport control, preempting only that parameter's ramp.
@@ -693,6 +693,12 @@ pub enum AuditionStateEvent {
         remaining_depth: u32,
         /// Human-readable label of the undone action, if available.
         label: Option<String>,
+    },
+    /// Active audition session was updated externally (e.g., voice copilot rewind, recipe change,
+    /// or scheduled mixer ramps) so WebGL2 ghost curves & HUD stay aligned.
+    SessionUpdated {
+        /// Full updated audition session snapshot.
+        session: Box<AuditionSessionDto>,
     },
 }
 

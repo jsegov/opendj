@@ -5,11 +5,13 @@ pub mod audition;
 pub mod mir;
 pub mod set_ide;
 pub mod traces;
+pub mod voice;
 
 pub use audition::*;
 pub use mir::*;
 pub use set_ide::*;
 pub use traces::*;
+pub use voice::*;
 
 use opendj_audio::{
     DeckId, DeckPlaybackFlags, DeckTelemetry, EngineTelemetrySnapshot, QuantizeResolution,
