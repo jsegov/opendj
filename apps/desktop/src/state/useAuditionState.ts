@@ -36,6 +36,7 @@ export interface AuditionStateHandle {
   readonly selectPreset: (preset: TransitionRecipeDto) => Promise<void>;
   readonly exitAudition: (restoreDecks: boolean) => Promise<void>;
   readonly openBakeModal: (profile?: HardwareTargetProfileDto) => Promise<void>;
+  readonly adoptExternalBakePreview: (externalPreview: BakeCuesPreviewDto) => void;
   readonly changeBakeProfile: (profile: HardwareTargetProfileDto) => Promise<void>;
   readonly confirmBake: (req: ConfirmBakeCuesRequestDto) => Promise<void>;
   readonly closeBakeModal: () => void;
@@ -163,6 +164,14 @@ export function useAuditionState({
             );
             void refreshTelemetryNow();
             break;
+          case "session_updated":
+            setSession(event.session);
+            setPreview((prev) =>
+              prev !== null ? { ...prev, active_recipe: event.session.recipe } : prev,
+            );
+            void onDecksSynchronized(event.session.track_a_id, event.session.track_b_id);
+            void refreshTelemetryNow();
+            break;
         }
       })
       .then((fn) => {
@@ -182,7 +191,7 @@ export function useAuditionState({
         unlisten();
       }
     };
-  }, [client, refreshTelemetryNow, setNotice]);
+  }, [client, onDecksSynchronized, refreshTelemetryNow, setNotice]);
 
   const startAuditionBlend = useCallback(
     async (trackAId: number, trackBId: number, preRollBars = 2): Promise<void> => {
@@ -379,9 +388,21 @@ export function useAuditionState({
     [fetchBakePreview],
   );
 
+  const adoptExternalBakePreview = useCallback((externalPreview: BakeCuesPreviewDto): void => {
+    setBakeProfile(externalPreview.hardware_profile);
+    setBakePreview(externalPreview);
+    setBakeResult(null);
+    setBakeError(null);
+    setBakeLoading(false);
+    setShowBakeModal(true);
+  }, []);
+
   const changeBakeProfile = useCallback(
     async (profile: HardwareTargetProfileDto): Promise<void> => {
       setBakeProfile(profile);
+      if (sessionRef.current === null) {
+        return;
+      }
       await fetchBakePreview(profile);
     },
     [fetchBakePreview],
@@ -469,6 +490,7 @@ export function useAuditionState({
     selectPreset,
     exitAudition,
     openBakeModal,
+    adoptExternalBakePreview,
     changeBakeProfile,
     confirmBake,
     closeBakeModal,

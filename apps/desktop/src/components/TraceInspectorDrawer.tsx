@@ -52,9 +52,23 @@ const SOURCE_FILTERS: readonly {
 }[] = [
   { value: null, label: "All" },
   { value: "set_ide", label: "Set IDE" },
+  { value: "voice", label: "Voice" },
   { value: "pivot", label: "Pivot" },
   { value: "eval", label: "Eval" },
 ];
+
+function sourceLabel(source: AiTraceSourceDto): string {
+  switch (source) {
+    case "set_ide":
+      return "Set IDE";
+    case "voice":
+      return "Voice";
+    case "pivot":
+      return "Pivot";
+    case "eval":
+      return "Eval";
+  }
+}
 
 interface SpanTreeRowsProps {
   readonly nodes: readonly TraceSpanTreeNode[];
@@ -246,6 +260,7 @@ export function TraceInspectorDrawer({
               key={sf.label}
               type="button"
               className={`seg-btn ${sourceFilter === sf.value ? "active" : ""}`}
+              data-testid={`trace-source-filter-${sf.value ?? "all"}`}
               onClick={() => {
                 onChangeSourceFilter(sf.value);
               }}
@@ -287,6 +302,9 @@ export function TraceInspectorDrawer({
                 }}
               >
                 <div className="trace-item-top">
+                  <span className={`trace-source-pill source-${tr.source}`}>
+                    {sourceLabel(tr.source)}
+                  </span>
                   <span className="trace-model mono">{tr.model}</span>
                   <span className={`trace-status status-${tr.status}`}>{tr.status}</span>
                   {tr.latest_rating !== null && (

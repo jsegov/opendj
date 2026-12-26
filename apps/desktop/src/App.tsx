@@ -26,10 +26,13 @@ import { SetIdeWorkspace } from "./components/SetIdeWorkspace";
 import { StackedWaveforms } from "./components/StackedWaveforms";
 import { SyncManagerModal } from "./components/SyncManagerModal";
 import { TransitionRecipePopover } from "./components/TransitionRecipePopover";
+import { VoiceCopilotHud } from "./components/VoiceCopilotHud";
 import { type OpenDjClient, createOpenDjClient } from "./ipc/client";
 import { useSetIdeState } from "./state/useSetIdeState";
 import { useStudioState } from "./state/useStudioState";
+import { useVoiceState } from "./state/useVoiceState";
 import "./styles/setIde.css";
+import "./styles/voiceHud.css";
 import type { KeyNotationMode } from "./utils/music";
 
 interface AppProps {
@@ -68,6 +71,29 @@ export function App({ client: injectedClient }: AppProps) {
     setNotice: setIdeNotice,
     onAuditionStaged: studio.audition.adoptStagedAuditionSession,
   });
+
+  const adoptExternalBakePreview = studio.audition.adoptExternalBakePreview;
+  const refreshSetIdeTraces = setIde.refreshTraces;
+
+  const handleVoiceTurnCompleted = useCallback((): void => {
+    void refreshSetIdeTraces();
+  }, [refreshSetIdeTraces]);
+
+  const voice = useVoiceState({
+    client,
+    activePlanId: setIde.activePlan?.id ?? null,
+    onBakeConfirmationRequired: adoptExternalBakePreview,
+    onTurnCompleted: handleVoiceTurnCompleted,
+    setNotice: setIdeNotice,
+  });
+
+  const geminiConfigured = setIde.aiSettings?.configured_providers.includes("gemini") ?? false;
+  const refreshVoiceStatus = voice.refreshStatus;
+  useEffect(() => {
+    if (geminiConfigured) {
+      void refreshVoiceStatus();
+    }
+  }, [geminiConfigured, refreshVoiceStatus]);
 
   const trackAId = studio.decks.A.detail?.track.id ?? null;
   const trackBId = studio.decks.B.detail?.track.id ?? null;
@@ -536,6 +562,28 @@ export function App({ client: injectedClient }: AppProps) {
           )}
         </div>
       </header>
+
+      <VoiceCopilotHud
+        voice={voice}
+        hasAuditionSession={studio.audition.session !== null}
+        canAbortAutomation={
+          studio.telemetryUi.activeAutomationGroup !== 0 ||
+          studio.audition.session?.status === "playing"
+        }
+        undoAvailable={studio.telemetryUi.undoAvailable}
+        onReplayBlend={() => {
+          void studio.audition.rewindAudition();
+        }}
+        onAbortAutomation={() => {
+          void studio.audition.abortActiveAutomation();
+        }}
+        onUndoAutomation={() => {
+          void studio.audition.undoAutomation();
+        }}
+        onOpenAiSettings={() => {
+          setIde.setShowAiSettings(true);
+        }}
+      />
 
       {(studio.statusMessage !== null || dropNotice !== null) && (
         <div className="status-toast" role="alert" data-testid="status-toast">

@@ -1012,6 +1012,37 @@
   gap: 6px;
 }
 
+.trace-source-pill {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 3px;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.trace-source-pill.source-set_ide {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.trace-source-pill.source-voice {
+  background: rgba(20, 184, 166, 0.2);
+  border: 1px solid rgba(20, 184, 166, 0.45);
+  color: #5eead4;
+}
+
+.trace-source-pill.source-pivot {
+  background: rgba(168, 85, 247, 0.18);
+  color: #e9d5ff;
+}
+
+.trace-source-pill.source-eval {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+}
+
 .trace-model {
   font-size: 10.5px;
   font-weight: 700;
@@ -1146,6 +1177,11 @@
   color: #fde68a;
 }
 
+.span-kind-badge.kind-voice_turn {
+  background: rgba(20, 184, 166, 0.24);
+  color: #5eead4;
+}
+
 .span-name {
   font-size: 10.5px;
   color: var(--text-0);
@@ -1183,6 +1219,10 @@
 
 .span-waterfall-bar.kind-lint_check {
   background: #f59e0b;
+}
+
+.span-waterfall-bar.kind-voice_turn {
+  background: #14b8a6;
 }
 
 .span-latency {

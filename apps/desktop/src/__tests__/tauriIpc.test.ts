@@ -273,4 +273,85 @@ describe("Tauri v2 IPC client (@tauri-apps/api/mocks)", () => {
       "export_trace_eval_case",
     ]);
   });
+
+  it("routes all 9 Phase-3 Voice Copilot commands cleanly over live Tauri IPC", async () => {
+    const called: string[] = [];
+
+    const mockStatus = {
+      running: true,
+      state: "ready",
+      mode: "ptt",
+      duck_policy: "duck_15db",
+      reply_mode: "spoken",
+      model: "gemini-live-1",
+      api_key_configured: true,
+      input_device_name: null,
+      available_input_devices: [],
+      loopback_ready: true,
+      aux_monitor_ready: true,
+      mic_level_rms: 0,
+      stats: {
+        connect_count: 1,
+        go_away_reconnect_count: 0,
+        idle_close_count: 0,
+        audio_frames_sent: 0,
+        preconnect_frames_flushed: 0,
+        aux_frames_written: 0,
+        silent_audio_chunks_dropped: 0,
+        has_resumption_handle: true,
+      },
+      last_error: null,
+    };
+
+    mockIPC((cmd) => {
+      called.push(cmd);
+      switch (cmd) {
+        case "get_voice_status":
+        case "start_voice_session":
+        case "stop_voice_session":
+        case "set_voice_mode":
+        case "set_voice_duck_policy":
+        case "set_voice_reply_mode":
+          return mockStatus;
+        case "voice_ptt_down":
+        case "voice_ptt_up":
+        case "send_voice_text_turn":
+          return null;
+        default:
+          throw new Error(`Unexpected Phase-3 command: ${cmd}`);
+      }
+    });
+
+    const client = createOpenDjClient();
+    expect(client.isNativeTauri).toBe(true);
+
+    expect((await client.getVoiceStatus()).model).toBe("gemini-live-1");
+    await client.startVoiceSession({
+      mode: "ptt",
+      duck_policy: "duck_15db",
+      reply_mode: "spoken",
+      model: null,
+      input_device_name: null,
+      plan_id: null,
+    });
+    await client.voicePttDown();
+    await client.voicePttUp();
+    await client.setVoiceMode({ mode: "hands_free" });
+    await client.setVoiceDuckPolicy({ duck_policy: "off_headphones" });
+    await client.setVoiceReplyMode({ reply_mode: "silent_visual" });
+    await client.sendVoiceTextTurn({ text: "Replay audition blend 4 bars" });
+    await client.stopVoiceSession();
+
+    expect(called).toEqual([
+      "get_voice_status",
+      "start_voice_session",
+      "voice_ptt_down",
+      "voice_ptt_up",
+      "set_voice_mode",
+      "set_voice_duck_policy",
+      "set_voice_reply_mode",
+      "send_voice_text_turn",
+      "stop_voice_session",
+    ]);
+  });
 });

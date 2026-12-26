@@ -10,6 +10,7 @@ import {
   type AuditionStateEvent,
   type AutomationCurveSegmentDto,
   BAR_ONE_CHECK_CONFIDENCE_THRESHOLD,
+  type BakeConflictSummaryDto,
   type BakeCuesPreviewDto,
   type BakeCuesRequestDto,
   type BakeCuesResultDto,
@@ -56,12 +57,17 @@ import {
   type RevertSetRevisionRequest,
   type RunSetIdeTurnRequest,
   type RunSetIdeTurnResultDto,
+  type SendVoiceTextTurnRequest,
   type SetIdeAgentEventDto,
   type SetPlanDetailDto,
   type SetPlanSummaryDto,
+  type SetVoiceDuckPolicyRequest,
+  type SetVoiceModeRequest,
+  type SetVoiceReplyModeRequest,
   type SolveSetArcRequest,
   type StageAuditionRequestDto,
   type StageSetTransitionAuditionRequest,
+  type StartVoiceSessionRequest,
   type StyleProfileSummaryDto,
   type SubmitTraceFeedbackRequest,
   type ToggleSetSlotPinRequest,
@@ -82,6 +88,8 @@ import {
   type UpdateAiSettingsRequest,
   type VocalClassDto,
   type VocalSpanDto,
+  type VoiceHudEventDto,
+  type VoiceStatusDto,
   type VolumeInfoDto,
 } from "../bindings";
 import {
@@ -110,6 +118,7 @@ import {
 } from "./binary";
 import type { FileDropEvent, OpenDjClient } from "./client";
 import { PreviewSetIdeEngine } from "./previewSetIde";
+import { PreviewVoiceEngine } from "./previewVoice";
 
 const ARTISTS = [
   "Amelie Lens",
@@ -704,6 +713,7 @@ export class PreviewBackendAdapter implements OpenDjClient {
   private auditionListeners = new Set<(event: AuditionStateEvent) => void>();
   private analysisCancelled = false;
   private readonly setIde: PreviewSetIdeEngine;
+  private readonly voice: PreviewVoiceEngine;
 
   constructor() {
     this.seedLibrary();
@@ -724,6 +734,203 @@ export class PreviewBackendAdapter implements OpenDjClient {
             this.mirMap.set(t.id, { ...existing, has_clap_embedding: true });
           }
         }
+      },
+    });
+    this.voice = new PreviewVoiceEngine({
+      getActiveAuditionSession: () => this.auditionSession,
+      getActiveVoiceModel: () => this.setIde.getAiSettings().voice_model,
+      setMonitorDuckDb: (duckDb) => {
+        this.masterMonitorDuckDb = Math.max(-60, Math.min(0, duckDb));
+      },
+      pausePlayingDecksForVoice: () => {
+        const paused: DeckIdDto[] = [];
+        for (const deckId of ["A", "B"] as const) {
+          if (this.decks[deckId].playing) {
+            this.decks[deckId].playing = false;
+            paused.push(deckId);
+          }
+        }
+        return paused;
+      },
+      resumeDecksFromVoice: (decks) => {
+        for (const deckId of decks) {
+          if (this.decks[deckId].trackId !== null) {
+            this.decks[deckId].playing = true;
+          }
+        }
+      },
+      applyVoiceMixerRamp: async (commandText) => {
+        const lower = commandText.toLowerCase();
+        const groupId = this.nextAutomationGroupId++;
+        this.undoStack.push({
+          groupId,
+          label: "Voice mixer ramp",
+          snapshot: {
+            deckA: cloneDeckState(this.decks.A),
+            deckB: cloneDeckState(this.decks.B),
+            crossfader: this.crossfader,
+            masterGainDb: this.masterGainDb,
+          },
+          prevSession: this.auditionSession,
+        });
+        if (this.undoStack.length > 32) {
+          this.undoStack.shift();
+        }
+        this.automationSequence += 1;
+
+        if (lower.includes("filter")) {
+          this.decks.A.filterPosition = 0.45;
+          this.decks.B.filterPosition = -0.25;
+          if (this.auditionSession !== null) {
+            const updated = await this.updateAuditionRecipe({
+              ...this.auditionSession.recipe,
+              filter_sweep_a: 0.45,
+              filter_sweep_b: -0.25,
+            });
+            this.emitAuditionEvent({ kind: "session_updated", session: updated });
+          }
+          return {
+            summary: "Scheduled Deck A HPF washout (+0.45) & Deck B LPF reveal (-0.25)",
+            args: { deck_a_filter: 0.45, deck_b_filter: -0.25, bars: 8 },
+          };
+        }
+
+        this.decks.A.eqLow = -12;
+        this.decks.A.eqLowKill = false;
+        this.decks.B.eqLow = 0;
+        this.decks.B.eqLowKill = false;
+        if (this.auditionSession !== null) {
+          const updated = await this.updateAuditionRecipe({
+            ...this.auditionSession.recipe,
+            bass_swap_offset_bars: this.auditionSession.recipe.bass_swap_offset_bars ?? 8,
+          });
+          this.emitAuditionEvent({ kind: "session_updated", session: updated });
+        }
+        return {
+          summary: "Scheduled 8-bar bass EQ swap ramp (Deck A low -12 dB → Deck B 0 dB)",
+          args: { deck_a_eq_low_db: -12, deck_b_eq_low_db: 0, bars: 8 },
+        };
+      },
+      replayAuditionForVoice: async (preRollBars) => {
+        if (this.auditionSession !== null) {
+          const session = await this.rewindAuditionBlend(preRollBars);
+          this.emitAuditionEvent({ kind: "session_updated", session });
+          return {
+            session,
+            summary: `Rewound active audition blend ${String(preRollBars)} bars and re-armed curves`,
+          };
+        }
+        const trackAId = this.decks.A.trackId ?? this.tracks[0]?.id ?? 1;
+        const trackBId = this.decks.B.trackId ?? this.tracks[1]?.id ?? 2;
+        const preview = await this.computeTransitionPreview({
+          track_a_id: trackAId,
+          track_b_id: trackBId,
+          target_bpm: null,
+          style_profile_id: null,
+          recipe_override: null,
+        });
+        await this.stageAuditionBlend({
+          track_a_id: trackAId,
+          track_b_id: trackBId,
+          recipe: preview.active_recipe,
+          pre_roll_bars: preRollBars,
+          style_profile_id: preview.style_profile_id,
+        });
+        const session = await this.playAuditionBlend();
+        this.emitAuditionEvent({ kind: "session_updated", session });
+        return {
+          session,
+          summary: `Staged & replayed audition blend (${String(preRollBars)}-bar pre-roll)`,
+        };
+      },
+      previewBakeCuesForVoice: async () => {
+        let preview: BakeCuesPreviewDto;
+        if (this.auditionSession !== null) {
+          preview = await this.previewBakeCues({
+            target: { kind: "audition_current" },
+            hardware_profile: "cdj3000",
+          });
+        } else {
+          const trackAId = this.decks.A.trackId ?? this.tracks[0]?.id ?? 1;
+          const trackBId = this.decks.B.trackId ?? this.tracks[1]?.id ?? 2;
+          const trPreview = await this.computeTransitionPreview({
+            track_a_id: trackAId,
+            track_b_id: trackBId,
+            target_bpm: null,
+            style_profile_id: null,
+            recipe_override: null,
+          });
+          preview = await this.previewBakeCues({
+            target: {
+              kind: "transition_pair",
+              track_a_id: trackAId,
+              track_b_id: trackBId,
+              recipe: trPreview.active_recipe,
+            },
+            hardware_profile: "cdj3000",
+          });
+        }
+
+        const conflicts: BakeConflictSummaryDto[] = [];
+        for (const trackPlan of preview.tracks) {
+          for (const item of trackPlan.items) {
+            if (item.status.kind === "ready") {
+              continue;
+            }
+            conflicts.push({
+              track_label: `${trackPlan.artist} — ${trackPlan.title}`,
+              proposed_cue_comment: item.cue.comment,
+              conflict_kind: item.status.kind,
+              existing_in_time_ms:
+                "existing_in_time_ms" in item.status ? item.status.existing_in_time_ms : null,
+              existing_comment:
+                "existing_comment" in item.status ? item.status.existing_comment : null,
+              slot_index: "slot_index" in item.status ? item.status.slot_index : null,
+            });
+          }
+        }
+        return { preview, conflicts };
+      },
+      abortAutomation: (groupId) => this.abortAutomation(groupId),
+      undoLastAutomation: () => this.undoLastAutomation(),
+      suggestNextTracksForVoice: () => {
+        const anchorTrackId = this.decks.A.trackId ?? this.tracks[0]?.id ?? 1;
+        const proposals = this.setIde.proposeVibePivot({
+          track_id: anchorTrackId,
+          track_uuid: null,
+          active_bpm: null,
+          current_key_lock: true,
+          style_profile_id: null,
+          played_track_uuids: null,
+          top_n_per_lane: 3,
+          allow_key_lock_off: true,
+        });
+        const maintain = proposals.lanes.find((l) => l.lane === "maintain")?.candidates ?? [];
+        const suggestions = maintain
+          .slice(0, 3)
+          .map((c) => `${c.artist} — ${c.title} (${c.key_camelot ?? "?"})`);
+        return {
+          suggestions,
+          summary:
+            suggestions.length > 0
+              ? `Top next tracks: ${suggestions.join(" · ")}`
+              : "No harmonic candidates matched the active tempo window.",
+        };
+      },
+      getTelemetryContextSummary: () => ({
+        deck_a_track_id: this.decks.A.trackId,
+        deck_a_bpm: Number(
+          ((this.decks.A.originalBpmX100 * this.decks.A.playbackRate) / 100).toFixed(2),
+        ),
+        deck_b_track_id: this.decks.B.trackId,
+        deck_b_bpm: Number(
+          ((this.decks.B.originalBpmX100 * this.decks.B.playbackRate) / 100).toFixed(2),
+        ),
+        audition_active: this.auditionSession !== null,
+        crossfader: this.crossfader,
+      }),
+      recordVoiceTrace: (detail) => {
+        this.setIde.recordExternalTrace(detail);
       },
     });
   }
@@ -3731,6 +3938,47 @@ export class PreviewBackendAdapter implements OpenDjClient {
 
   onEmbeddingProgress(handler: (event: EmbeddingProgressEventDto) => void): Promise<() => void> {
     return Promise.resolve(this.setIde.onEmbeddingProgress(handler));
+  }
+
+  // Phase-3 Set-Prep Voice Copilot
+  getVoiceStatus(): Promise<VoiceStatusDto> {
+    return Promise.resolve(this.voice.getVoiceStatus());
+  }
+
+  startVoiceSession(request: StartVoiceSessionRequest): Promise<VoiceStatusDto> {
+    return this.voice.startVoiceSession(request);
+  }
+
+  stopVoiceSession(): Promise<VoiceStatusDto> {
+    return this.voice.stopVoiceSession();
+  }
+
+  voicePttDown(): Promise<void> {
+    return this.voice.voicePttDown();
+  }
+
+  voicePttUp(): Promise<void> {
+    return this.voice.voicePttUp();
+  }
+
+  setVoiceMode(request: SetVoiceModeRequest): Promise<VoiceStatusDto> {
+    return this.voice.setVoiceMode(request);
+  }
+
+  setVoiceDuckPolicy(request: SetVoiceDuckPolicyRequest): Promise<VoiceStatusDto> {
+    return this.voice.setVoiceDuckPolicy(request);
+  }
+
+  setVoiceReplyMode(request: SetVoiceReplyModeRequest): Promise<VoiceStatusDto> {
+    return this.voice.setVoiceReplyMode(request);
+  }
+
+  sendVoiceTextTurn(request: SendVoiceTextTurnRequest): Promise<void> {
+    return this.voice.sendVoiceTextTurn(request);
+  }
+
+  onVoiceHudEvent(handler: (event: VoiceHudEventDto) => void): Promise<() => void> {
+    return Promise.resolve(this.voice.onVoiceHudEvent(handler));
   }
 }
 
