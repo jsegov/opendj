@@ -777,6 +777,337 @@ async runUsbExport(request: ExportRequestDto, onProgress: TAURI_CHANNEL<ExportPr
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Returns all 6 built-in `opendj-planner` [`StyleProfileSummaryDto`] entries.
+ * 
+ * # Errors
+ * Never fails in practice; returns `Result` for uniform Tauri command ergonomics.
+ */
+async listStyleProfiles() : Promise<Result<StyleProfileSummaryDto[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_style_profiles") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Lists all persisted Set IDE plans ordered by most recently updated first.
+ * 
+ * # Errors
+ * Returns an error string if querying SQLite fails.
+ */
+async listSetPlans() : Promise<Result<SetPlanSummaryDto[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_set_plans") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Loads full hydrated Set IDE plan detail (slots, transitions, revisions, and messages).
+ * 
+ * # Errors
+ * Returns an error string if `plan_id` does not exist or loading fails.
+ */
+async getSetPlanDetail(planId: string) : Promise<Result<SetPlanDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_set_plan_detail", { planId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Creates a new Set IDE plan with an initial validated [`ArcSpec`] revision.
+ * 
+ * # Errors
+ * Returns an error string if inputs are invalid or persistence fails.
+ */
+async createSetPlan(request: CreateSetPlanRequest) : Promise<Result<SetPlanDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("create_set_plan", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Deletes a Set IDE plan and all cascaded revisions, track references, and chat messages.
+ * 
+ * # Errors
+ * Returns an error string if deletion fails.
+ */
+async deleteSetPlan(planId: string) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_set_plan", { planId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Runs the deterministic Rayon Beam/DP set-arc solver (`opendj_planner::solve_set_arc`) backed
+ * by live Stage-2 CLAP embeddings and commits a new solver revision in SQLite.
+ * 
+ * # Errors
+ * Returns an error string if the plan is missing, catalog is empty, or solving fails.
+ */
+async solveSetArcPlan(request: SolveSetArcRequest) : Promise<Result<SetPlanDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("solve_set_arc_plan", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Runs one conversational Set IDE AI agent turn (`rig-core` + `OpenDjTraceHook` -> SQLite `V3`
+ * traces), emitting live [`SetIdeAgentEventDto`] stream events and storing any reviewable diff
+ * proposal for Accept / Cherry-Pick.
+ * 
+ * # Errors
+ * Returns an error string if the turn is cancelled, API key is missing, or execution fails.
+ */
+async runSetIdeTurn(request: RunSetIdeTurnRequest) : Promise<Result<RunSetIdeTurnResultDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("run_set_ide_turn", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Cancels an active Set IDE agent turn (or all running turns when `turn_id` is omitted) in
+ * `<50 ms`.
+ * 
+ * # Errors
+ * Returns an error string if the cancellation registry lock fails.
+ */
+async cancelSetIdeTurn(request: CancelSetIdeTurnRequest) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_set_ide_turn", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Accepts an entire pending Set IDE agent proposal or cherry-picks specific RFC 6902 operations,
+ * enforcing pinned-slot immutability and persisting a new revision with exact `inverse_patch`.
+ * 
+ * # Errors
+ * Returns an error string if the proposal is missing, touches a pinned slot, or commit fails.
+ */
+async applySetProposal(request: ApplySetProposalRequest) : Promise<Result<SetPlanDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("apply_set_proposal", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Reverts a Set IDE plan's active revision to a historical revision number.
+ * 
+ * # Errors
+ * Returns an error string if the plan or revision does not exist.
+ */
+async revertSetPlanRevision(request: RevertSetRevisionRequest) : Promise<Result<SetPlanDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("revert_set_plan_revision", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Pins or unpins a 0-indexed slot in a Set IDE plan so agent patches cannot mutate pinned tracks.
+ * 
+ * # Errors
+ * Returns an error string if the plan is missing or `slot_index` is out of range.
+ */
+async toggleSetSlotPin(request: ToggleSetSlotPinRequest) : Promise<Result<SetPlanDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("toggle_set_slot_pin", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Runs the instant `<20 ms` 5-lane Vibe-Pivot next-track explorer backed by Dual-Mode BPM/Key
+ * scoring and live `MultiScopeEmbeddingIndex` `outro(A) <-> intro(B)` cosine vectors.
+ * 
+ * # Errors
+ * Returns an error string if the reference track is missing or scoring fails.
+ */
+async proposeVibePivot(request: PivotExploreRequest) : Promise<Result<PivotProposalsDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("propose_vibe_pivot", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Runs the `1..=3`-hop A* + Yen's k-shortest bridge pathfinder between two library tracks.
+ * 
+ * # Errors
+ * Returns an error string if either track is missing or inputs are invalid.
+ */
+async findSetBridges(request: FindBridgeRequest) : Promise<Result<BridgePathsDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("find_set_bridges", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Loads a planned set transition's outgoing and incoming tracks onto Decks A & B and stages the
+ * Phase-1 Audition Blend sandbox.
+ * 
+ * # Errors
+ * Returns an error string if the transition or tracks are missing or audio staging fails.
+ */
+async stageSetTransitionAudition(request: StageSetTransitionAuditionRequest) : Promise<Result<AuditionSessionDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("stage_set_transition_audition", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Returns non-secret AI settings and configured provider status (NEVER exposes raw API keys).
+ * 
+ * # Errors
+ * Returns an error string if reading settings or Keychain presence fails.
+ */
+async getAiSettings() : Promise<Result<AiSettingsStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_ai_settings") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Persists non-secret AI settings and optionally saves a write-only API key in Keychain.
+ * 
+ * # Errors
+ * Returns an error string if validation, Keychain storage, or config persistence fails.
+ */
+async updateAiSettings(request: UpdateAiSettingsRequest) : Promise<Result<AiSettingsStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_ai_settings", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Removes a stored provider API key from the OS Keychain / `SecretStore`.
+ * 
+ * # Errors
+ * Returns an error string if Keychain deletion fails.
+ */
+async deleteAiApiKey(provider: AiProviderKindDto) : Promise<Result<AiSettingsStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_ai_api_key", { provider }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Returns Stage-2 `LAION-CLAP` embedding model installation and background extraction status.
+ * 
+ * # Errors
+ * Returns an error string if querying SQLite fails.
+ */
+async getEmbeddingStatus() : Promise<Result<EmbeddingStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_embedding_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Triggers background crate-prioritized Stage-2 `LAION-CLAP` embedding backfill, degrading
+ * gracefully when model weights are not installed on disk.
+ * 
+ * # Errors
+ * Returns an error string if querying SQLite or spawning the background worker fails.
+ */
+async triggerEmbeddingBackfill(priorityPlaylistId: number | null) : Promise<Result<EmbeddingStatusDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("trigger_embedding_backfill", { priorityPlaylistId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Lists persisted SQLite `V3` AI traces matching optional filters, ordered newest first.
+ * 
+ * # Errors
+ * Returns an error string if querying SQLite fails.
+ */
+async listAiTraces(request: ListAiTracesRequest) : Promise<Result<AiTraceSummaryDto[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_ai_traces", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Fetches a full AI trace waterfall (`trace` + chronologically ordered `spans` + `feedback`).
+ * 
+ * # Errors
+ * Returns an error string if `trace_id` does not exist or querying fails.
+ */
+async getAiTraceDetail(traceId: string) : Promise<Result<AiTraceDetailDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_ai_trace_detail", { traceId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Submits user `👍/👎` triage feedback (`-1` or `1`, tags, and note) for a persisted AI trace.
+ * 
+ * # Errors
+ * Returns an error string if arguments are invalid, `trace_id` is missing, or persistence fails.
+ */
+async submitTraceFeedback(request: SubmitTraceFeedbackRequest) : Promise<Result<AiTraceFeedbackDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("submit_trace_feedback", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Exports a persisted AI trace + feedback + anonymized catalog snapshot as a redacted JSONL eval
+ * case line (optionally saving to disk).
+ * 
+ * # Errors
+ * Returns an error string if `trace_id` is missing, `save_to_path` is unsafe, or export fails.
+ */
+async exportTraceEvalCase(request: ExportTraceEvalCaseRequest) : Promise<Result<ExportTraceEvalCaseResultDto, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_trace_eval_case", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -785,10 +1116,14 @@ async runUsbExport(request: ExportRequestDto, onProgress: TAURI_CHANNEL<ExportPr
 
 export const events = __makeEvents__<{
 analysisProgressEvent: AnalysisProgressEvent,
-auditionStateEvent: AuditionStateEvent
+auditionStateEvent: AuditionStateEvent,
+embeddingProgressEventDto: EmbeddingProgressEventDto,
+setIdeAgentEventDto: SetIdeAgentEventDto
 }>({
 analysisProgressEvent: "analysis-progress-event",
-auditionStateEvent: "audition-state-event"
+auditionStateEvent: "audition-state-event",
+embeddingProgressEventDto: "embedding-progress-event-dto",
+setIdeAgentEventDto: "set-ide-agent-event-dto"
 })
 
 /** user-defined constants **/
@@ -797,6 +1132,415 @@ auditionStateEvent: "audition-state-event"
 
 /** user-defined types **/
 
+/**
+ * Structured user triage tag stored in `ai_trace_feedback.tags_json` and JSONL eval cases.
+ */
+export type AiFeedbackTagDto = 
+/**
+ * Selected tracks or sonic direction did not match the requested vibe (`"wrong_vibe"`).
+ */
+"wrong_vibe" | 
+/**
+ * Proposed transition overlapped competing vocals (`"vocal_clash"`).
+ */
+"vocal_clash" | 
+/**
+ * Proposed bridge path sounded abrupt or unnatural (`"bad_bridge"`).
+ */
+"bad_bridge" | 
+/**
+ * Agent violated an explicit user constraint or pinned slot (`"ignored_constraint"`).
+ */
+"ignored_constraint" | 
+/**
+ * Proposed transition recipe or blend point worked exceptionally well (`"great_transition"`).
+ */
+"great_transition" | 
+/**
+ * Set energy arc and macro pacing felt strong (`"good_pacing"`).
+ */
+"good_pacing" | 
+/**
+ * Uncategorized or custom feedback accompanied by a freeform note (`"other"`).
+ */
+"other"
+/**
+ * Configured AI/LLM provider backend identifier matching `ai_traces.provider` and macOS
+ * Keychain account names (`"api_key:<provider>"`).
+ */
+export type AiProviderKindDto = 
+/**
+ * Google Gemini Developer API (BYOK default).
+ */
+"gemini" | 
+/**
+ * Anthropic Messages API.
+ */
+"anthropic" | 
+/**
+ * `OpenAI` Responses / Chat Completions API.
+ */
+"openai" | 
+/**
+ * Local `OpenAI`-compatible server (Ollama, MLX, llama.cpp).
+ */
+"local_openai_compat" | 
+/**
+ * Deterministic zero-network scripted mock provider for tests and offline evals.
+ */
+"mock"
+/**
+ * Non-secret AI provider configuration and Keychain presence status returned by
+ * `get_ai_settings`, `update_ai_settings`, and `delete_ai_api_key`.
+ * 
+ * **Security Invariant:** NEVER exposes raw API keys over IPC or in JSON.
+ */
+export type AiSettingsStatusDto = { 
+/**
+ * Active LLM provider backend (`gemini` default).
+ */
+provider: AiProviderKindDto; 
+/**
+ * Primary model for the root Set IDE orchestrator (e.g., `"gemini-4-neon"`).
+ */
+primary_model: string; 
+/**
+ * Thinking effort level for the primary orchestrator (`medium` default on Gemini 4 Neon).
+ */
+primary_thinking_level: AiThinkingLevelDto; 
+/**
+ * Fast model for bounded parallel subagent fan-out (e.g., `"gemini-helium"`).
+ */
+fast_model: string; 
+/**
+ * Thinking effort level for fast parallel subagents (`low` default on Gemini Helium).
+ */
+fast_thinking_level: AiThinkingLevelDto; 
+/**
+ * Voice model reserved for Phase 3 Gemini Live set-prep sessions (`"gemini-live-1"`).
+ */
+voice_model: string; 
+/**
+ * Optional custom API base URL (e.g., local Ollama/MLX endpoint).
+ */
+base_url: string | null; 
+/**
+ * Whether Gemini explicit context caching (`cachedContents`) is enabled.
+ */
+enable_context_cache: boolean; 
+/**
+ * Optional opt-in OpenTelemetry OTLP/HTTP trace endpoint.
+ */
+otlp_endpoint: string | null; 
+/**
+ * Providers that currently have a non-empty API key stored in Keychain / `SecretStore`.
+ */
+configured_providers: AiProviderKindDto[] }
+/**
+ * Structural span category within an AI trace (`ai_trace_spans.span_kind`).
+ */
+export type AiSpanKindDto = 
+/**
+ * Root or multi-step orchestrator turn (`"agent_turn"`).
+ */
+"agent_turn" | 
+/**
+ * Individual LLM completion or streaming inference request (`"llm_call"`).
+ */
+"llm_call" | 
+/**
+ * Function/tool invocation dispatched by the agent (`"tool_call"`).
+ */
+"tool_call" | 
+/**
+ * Bounded parallel fan-out subagent execution (`"subagent"`).
+ */
+"subagent" | 
+/**
+ * Voice copilot PTT / hands-free turn (`"voice_turn"`).
+ */
+"voice_turn" | 
+/**
+ * Deterministic Rust `opendj-planner` lint pass (`"lint_check"`).
+ */
+"lint_check"
+/**
+ * Terminal outcome status of an individual trace span (`ai_trace_spans.status`).
+ */
+export type AiSpanStatusDto = 
+/**
+ * Span succeeded (`"ok"`).
+ */
+"ok" | 
+/**
+ * Span failed with an error (`"error"`).
+ */
+"error" | 
+/**
+ * Span was cancelled prior to completion (`"cancelled"`).
+ */
+"cancelled" | 
+/**
+ * Span was intentionally skipped by policy or hook (`"skipped"`).
+ */
+"skipped"
+/**
+ * Configurable reasoning / thinking effort tier applied via Rig `GenerationOptions::reasoning`
+ * (e.g., Gemini `thinkingConfig.thinkingLevel`).
+ */
+export type AiThinkingLevelDto = 
+/**
+ * Defer to the model's built-in default thinking level.
+ */
+"default" | 
+/**
+ * Minimal reasoning (fast Helium/Flash-Lite tier; not supported on Gemini 4 Neon).
+ */
+"minimal" | 
+/**
+ * Low reasoning effort (fast interactive turns & parallel fan-out).
+ */
+"low" | 
+/**
+ * Medium reasoning effort (balanced default for Gemini 4 Neon).
+ */
+"medium" | 
+/**
+ * High reasoning effort for deeper multi-step set engineering.
+ */
+"high" | 
+/**
+ * Extra-high reasoning effort.
+ */
+"xhigh"
+/**
+ * Complete trace waterfall inspection payload returned by `get_ai_trace_detail`.
+ */
+export type AiTraceDetailDto = { 
+/**
+ * Top-level trace metadata and summary counters.
+ */
+trace: AiTraceSummaryDto; 
+/**
+ * Chronologically ordered spans (`started_at ASC, span_id ASC`).
+ */
+spans: AiTraceSpanDto[]; 
+/**
+ * User triage feedback entries ordered newest first.
+ */
+feedback: AiTraceFeedbackDto[] }
+/**
+ * Persisted user `👍/👎` triage feedback row for an AI trace.
+ */
+export type AiTraceFeedbackDto = { 
+/**
+ * Autoincrement SQLite row ID (`ai_trace_feedback.id`).
+ */
+id: number; 
+/**
+ * Owning trace identifier.
+ */
+trace_id: string; 
+/**
+ * Binary thumbs rating (`-1` = thumbs down, `1` = thumbs up).
+ */
+rating: number; 
+/**
+ * Structured triage tags.
+ */
+tags: AiFeedbackTagDto[]; 
+/**
+ * Redacted freeform user note.
+ */
+note: string; 
+/**
+ * Creation timestamp (Unix seconds).
+ */
+created_at: number }
+/**
+ * Top-level product surface that initiated an AI trace (`ai_traces.source`).
+ */
+export type AiTraceSourceDto = 
+/**
+ * Set IDE conversational planning agent (`"set_ide"`).
+ */
+"set_ide" | 
+/**
+ * Set-prep Gemini Live voice copilot (`"voice"`).
+ */
+"voice" | 
+/**
+ * Instant Maintain / Vibe-Pivot rationale generation (`"pivot"`).
+ */
+"pivot" | 
+/**
+ * Offline evaluation harness replay (`"eval"`).
+ */
+"eval"
+/**
+ * Persisted child span row inside [`AiTraceDetailDto`] for waterfall inspection.
+ */
+export type AiTraceSpanDto = { 
+/**
+ * Unique span identifier.
+ */
+span_id: string; 
+/**
+ * Owning trace identifier.
+ */
+trace_id: string; 
+/**
+ * Optional parent span identifier linking tool calls and bounded `JoinSet` fan-out subagents.
+ */
+parent_span_id: string | null; 
+/**
+ * Structural span kind (`agent_turn`, `llm_call`, `tool_call`, `subagent`, `voice_turn`, `lint_check`).
+ */
+span_kind: AiSpanKindDto; 
+/**
+ * Operation name (e.g., `"solve_set_arc"`, `"critic:pacing"`, `"gemini-2.5-pro"`).
+ */
+name: string; 
+/**
+ * Terminal span status.
+ */
+status: AiSpanStatusDto; 
+/**
+ * Serialized `gen_ai.*` attributes JSON object.
+ */
+attributes_json: string; 
+/**
+ * Optional redacted input payload JSON.
+ */
+input_json: string | null; 
+/**
+ * Optional redacted output payload JSON.
+ */
+output_json: string | null; 
+/**
+ * Prompt/input tokens attributed to this span.
+ */
+input_tokens: number; 
+/**
+ * Completion/output tokens attributed to this span.
+ */
+output_tokens: number; 
+/**
+ * Span latency in milliseconds.
+ */
+latency_ms: number; 
+/**
+ * Span start timestamp (Unix milliseconds).
+ */
+started_at: number; 
+/**
+ * Span end timestamp (Unix milliseconds).
+ */
+ended_at: number }
+/**
+ * Terminal outcome status of a persisted AI trace (`ai_traces.status`).
+ */
+export type AiTraceStatusDto = 
+/**
+ * Trace completed without terminal failure (`"ok"`).
+ */
+"ok" | 
+/**
+ * Trace ended with a provider, tool, or internal error (`"error"`).
+ */
+"error" | 
+/**
+ * Trace was aborted by the user or timeout cancellation (`"cancelled"`).
+ */
+"cancelled"
+/**
+ * Summary row for a persisted SQLite `V3` AI trace returned by `list_ai_traces`.
+ */
+export type AiTraceSummaryDto = { 
+/**
+ * Unique trace identifier (`UUIDv4` or 128-bit `OTel` hex).
+ */
+trace_id: string; 
+/**
+ * Product surface that originated the trace.
+ */
+source: AiTraceSourceDto; 
+/**
+ * Optional owning `set_plans.id`.
+ */
+plan_id: string | null; 
+/**
+ * Optional conversation turn identifier.
+ */
+turn_id: string | null; 
+/**
+ * LLM provider backend kind.
+ */
+provider: AiProviderKindDto; 
+/**
+ * Model identifier (e.g., `"gemini-2.5-pro"`).
+ */
+model: string; 
+/**
+ * Terminal trace outcome status.
+ */
+status: AiTraceStatusDto; 
+/**
+ * Redacted short prompt summary.
+ */
+prompt_summary: string; 
+/**
+ * SHA-256 hex digest of active `StyleProfile` + library/set snapshot.
+ */
+context_hash: string; 
+/**
+ * Total prompt/input tokens.
+ */
+input_tokens: number; 
+/**
+ * Total completion/output tokens.
+ */
+output_tokens: number; 
+/**
+ * Prompt tokens served from provider context cache.
+ */
+cached_tokens: number; 
+/**
+ * End-to-end wall-clock latency in milliseconds.
+ */
+latency_ms: number; 
+/**
+ * Blocking lint error count before the agent turn / auto-repair pass.
+ */
+lint_errors_before: number; 
+/**
+ * Blocking lint error count after the agent turn / auto-repair pass.
+ */
+lint_errors_after: number; 
+/**
+ * Optional redacted terminal error message.
+ */
+error_message: string | null; 
+/**
+ * Trace start timestamp (Unix milliseconds).
+ */
+started_at: number; 
+/**
+ * Trace completion timestamp (Unix milliseconds).
+ */
+ended_at: number; 
+/**
+ * Count of persisted child spans belonging to this trace.
+ */
+span_count: number; 
+/**
+ * Count of user `👍/👎` feedback rows recorded against this trace.
+ */
+feedback_count: number; 
+/**
+ * Most recent user rating (`1` = thumbs up, `-1` = thumbs down, or `null`).
+ */
+latest_rating: number | null }
 /**
  * Typed background analysis progress event emitted while `import_folder` runs.
  */
@@ -829,6 +1573,86 @@ current_file: string | null;
  * Optional diagnostic message on completion/failure.
  */
 message: string | null }
+/**
+ * Request payload for full acceptance or per-operation cherry-picking via `apply_set_proposal`.
+ */
+export type ApplySetProposalRequest = { 
+/**
+ * Target `set_plans.id`.
+ */
+plan_id: string; 
+/**
+ * Proposal UUID returned in [`PendingSetProposalDto::proposal_id`].
+ */
+proposal_id: string; 
+/**
+ * Optional 0-based indices into `patch_ops_json` to cherry-pick (`null` accepts all ops).
+ */
+selected_op_indices: number[] | null }
+/**
+ * Macro specification for one act inside a set plan's [`SetPlanDetailDto`].
+ */
+export type ArcActSpecDto = { 
+/**
+ * Human-readable act name (e.g., `"Act 1: Warm-Up & Deep Grooves"`).
+ */
+name: string; 
+/**
+ * Relative share of the set assigned to this act (`> 0.0`).
+ */
+fraction: number; 
+/**
+ * Target energy (`1..=100`) at the start of this act.
+ */
+target_energy_start: number; 
+/**
+ * Target energy (`1..=100`) at the end of this act.
+ */
+target_energy_end: number; 
+/**
+ * Target minimum BPM contour for this act.
+ */
+target_bpm_min: number; 
+/**
+ * Target maximum BPM contour for this act.
+ */
+target_bpm_max: number; 
+/**
+ * Optional per-act `StyleProfile` override ID.
+ */
+style_profile_id: string | null; 
+/**
+ * Optional vibe/subgenre tags guiding candidate affinity.
+ */
+vibe_tags: string[]; 
+/**
+ * Optional natural-language vibe prompt.
+ */
+vibe_prompt: string | null }
+/**
+ * Macro energy contour shape for a [`StyleProfileSummaryDto`].
+ */
+export type ArcShapeDto = 
+/**
+ * Multi-peak undulating waves with breathers (marathon club sets).
+ */
+"rolling_waves" | 
+/**
+ * Fast climb into a sustained high-energy festival plateau.
+ */
+"front_loaded_plateau" | 
+/**
+ * Gradual warm-up ascending into a late-set peak.
+ */
+"slow_build_peak" | 
+/**
+ * Sustained high-energy rolling groove plateau (e.g., `DnB` / Techno).
+ */
+"roller_plateau" | 
+/**
+ * Multi-act tempo and genre exploration with explicit resets.
+ */
+"genre_journey"
 /**
  * Snapshot of the active Audition Blend sandbox session returned by `stage_audition_blend`,
  * `play_audition_blend`, `rewind_audition_blend`, and `update_audition_recipe`.
@@ -1295,6 +2119,152 @@ export type BeatGridEditOp =
  */
 { op: "set_bpm"; bpm: number }
 /**
+ * Hydrated intermediate bridge track hop inside [`BridgePathDto`].
+ * 
+ * Carries BOTH `track_id: Option<i64>` and `track_uuid: String`.
+ */
+export type BridgeHopDto = { 
+/**
+ * Local SQLite `tracks.id`, if present in library.
+ */
+track_id: number | null; 
+/**
+ * Portable `UUIDv4` track identifier.
+ */
+track_uuid: string; 
+/**
+ * Track title.
+ */
+title: string; 
+/**
+ * Primary artist.
+ */
+artist: string; 
+/**
+ * Native track BPM.
+ */
+bpm: number; 
+/**
+ * Native musical key in Camelot notation.
+ */
+key_camelot: string | null; 
+/**
+ * Calibrated overall energy (`1..=100`).
+ */
+energy_overall: number; 
+/**
+ * Coarse vocal classification.
+ */
+vocal_class: VocalClassDto; 
+/**
+ * Incoming edge dual-mode compatibility score into this hop (`0.0..=1.0`).
+ */
+edge_compat_score: number; 
+/**
+ * Optional `outro(prev) <-> intro(hop)` CLAP similarity.
+ */
+edge_semantic_similarity: number | null; 
+/**
+ * Concise DJ badge for the incoming edge into this hop.
+ */
+edge_summary_badge: string }
+/**
+ * Ranked `1..=3`-hop musical bridge path returned inside [`BridgePathsDto`].
+ */
+export type BridgePathDto = { 
+/**
+ * Ordered intermediate bridge hops (`1..=3` tracks, excluding start & destination).
+ */
+hops: BridgeHopDto[]; 
+/**
+ * Total accumulated A* path cost (lower is smoother).
+ */
+total_cost: number; 
+/**
+ * Mean edge dual-mode compatibility score across all edges (`0.0..=1.0`).
+ */
+mean_compat_score: number; 
+/**
+ * Human-readable BPM & Camelot journey summary.
+ */
+summary: string }
+/**
+ * Complete bridge pathfinder result returned by `find_set_bridges`.
+ */
+export type BridgePathsDto = { 
+/**
+ * Starting track SQLite ID, if present.
+ */
+from_track_id: number | null; 
+/**
+ * Starting track portable `UUIDv4`.
+ */
+from_track_uuid: string; 
+/**
+ * Destination track SQLite ID, if present.
+ */
+to_track_id: number | null; 
+/**
+ * Destination track portable `UUIDv4`.
+ */
+to_track_uuid: string; 
+/**
+ * Active `StyleProfile` identifier.
+ */
+style_profile_id: string; 
+/**
+ * Ranked bridge paths (empty when `no_feasible_reason` is set).
+ */
+paths: BridgePathDto[]; 
+/**
+ * Honest explanation when no strictly feasible `1..=3`-hop bridge exists under `style`.
+ */
+no_feasible_reason: string | null }
+/**
+ * Request payload for `<50 ms` cancellation via `cancel_set_ide_turn`.
+ */
+export type CancelSetIdeTurnRequest = { 
+/**
+ * Optional specific `turn_id` to cancel (`null` cancels all currently running turns).
+ */
+turn_id: string | null }
+/**
+ * Batch of structured Rung-0 clarifying interview cards.
+ */
+export type ClarifyingQuestionBatchDto = { 
+/**
+ * Brief framing message shown above the interview cards.
+ */
+intro_message: string; 
+/**
+ * Ordered question cards.
+ */
+questions: ClarifyingQuestionDto[] }
+/**
+ * Single structured Rung-0 clarifying question card emitted by `ask_clarifying_questions`.
+ */
+export type ClarifyingQuestionDto = { 
+/**
+ * Stable question identifier (e.g., `"duration"`, `"vibe_arc"`, `"seed_tracks"`).
+ */
+id: string; 
+/**
+ * Concise DJ-facing prompt.
+ */
+prompt: string; 
+/**
+ * Quick-select option chips rendered in `ClarifyingInterviewCard`.
+ */
+options: string[]; 
+/**
+ * Whether the DJ may type a custom free-text response.
+ */
+allow_custom: boolean; 
+/**
+ * Whether an answer is required before proceeding.
+ */
+required: boolean }
+/**
  * Request payload for `confirm_bake_cues`.
  */
 export type ConfirmBakeCuesRequestDto = { 
@@ -1306,6 +2276,30 @@ preview_id: string;
  * User resolution choices per track.
  */
 resolutions: TrackBakeResolutionDto[] }
+/**
+ * Request payload for `create_set_plan`.
+ */
+export type CreateSetPlanRequest = { 
+/**
+ * Display title for the set plan.
+ */
+title: string; 
+/**
+ * Initial creative prompt describing the desired set.
+ */
+prompt: string; 
+/**
+ * Optional built-in `StyleProfile` ID (defaults to `"house_marathon"`).
+ */
+style_profile_id: string | null; 
+/**
+ * Target duration in minutes or exact track count.
+ */
+length_target: SetLengthTargetDto; 
+/**
+ * Optional custom act contour overriding the style profile's generated default acts.
+ */
+acts: ArcActSpecDto[] | null }
 /**
  * Hardware cue category whose slot budget was exceeded.
  */
@@ -1687,6 +2681,95 @@ active_automation_group: number;
  */
 next_scheduled_frame: number | null }
 /**
+ * Live progress event emitted by background Stage-2 `LAION-CLAP` embedding backfill.
+ */
+export type EmbeddingProgressEventDto = { 
+/**
+ * Current lifecycle status of the embedding backfill job.
+ */
+status: EmbeddingRunStatusDto; 
+/**
+ * Canonical CLAP model identifier (`"laion_clap_music_v1"`).
+ */
+model_id: string; 
+/**
+ * Number of embedded tracks so far.
+ */
+embedded_tracks: number; 
+/**
+ * Total tracks in the library.
+ */
+total_tracks: number; 
+/**
+ * Optional title of the track currently being embedded.
+ */
+current_track_title: string | null; 
+/**
+ * Optional prioritized playlist ID.
+ */
+priority_playlist_id: number | null; 
+/**
+ * Optional human-readable status or error note.
+ */
+message: string | null }
+/**
+ * Background Stage-2 `LAION-CLAP` embedding job status emitted in [`EmbeddingProgressEventDto`].
+ */
+export type EmbeddingRunStatusDto = 
+/**
+ * No background embedding job is running.
+ */
+"idle" | 
+/**
+ * Background Stage-2 CLAP extraction is actively running.
+ */
+"running" | 
+/**
+ * Background Stage-2 CLAP extraction completed cleanly.
+ */
+"completed" | 
+/**
+ * Required ONNX model weights (`models/manifest.json`) are not installed on disk.
+ */
+"models_not_installed" | 
+/**
+ * Background Stage-2 CLAP extraction encountered an error.
+ */
+"failed"
+/**
+ * Stage-2 `LAION-CLAP` embedding index and background coordinator status returned by
+ * `get_embedding_status` and `trigger_embedding_backfill`.
+ */
+export type EmbeddingStatusDto = { 
+/**
+ * Canonical CLAP model identifier (`"laion_clap_music_v1"`).
+ */
+model_id: string; 
+/**
+ * `true` when `models/manifest.json` and verified ONNX weights exist on disk.
+ */
+models_installed: boolean; 
+/**
+ * Number of tracks currently indexed in RAM / SQLite for `model_id` (`Track` scope).
+ */
+embedded_tracks: number; 
+/**
+ * Total tracks in the library database.
+ */
+total_tracks: number; 
+/**
+ * `true` while background Stage-2 CLAP extraction is running.
+ */
+running: boolean; 
+/**
+ * Optional playlist ID prioritized ahead of the rest of the library.
+ */
+priority_playlist_id: number | null; 
+/**
+ * Optional last error encountered during model verification or background embedding.
+ */
+last_error: string | null }
+/**
  * Export pipeline phase reported over `ExportProgressEvent`.
  */
 export type ExportPhaseDto = 
@@ -1919,6 +3002,34 @@ reconcile_summary: ReconcileSummaryDto | null;
  */
 warnings: ExportWarningDto[] }
 /**
+ * Request payload for 1-click JSONL eval case export via `export_trace_eval_case`.
+ */
+export type ExportTraceEvalCaseRequest = { 
+/**
+ * Target `ai_traces.trace_id` to export.
+ */
+trace_id: string; 
+/**
+ * Optional local file path where the redacted JSONL line should also be saved/appended.
+ */
+save_to_path: string | null }
+/**
+ * Result returned by `export_trace_eval_case`.
+ */
+export type ExportTraceEvalCaseResultDto = { 
+/**
+ * Exported trace identifier.
+ */
+trace_id: string; 
+/**
+ * Self-contained redacted JSONL line ready for clipboard copy or `opendj_eval` replay.
+ */
+jsonl_line: string; 
+/**
+ * Canonical filesystem path written when `save_to_path` was supplied.
+ */
+saved_path: string | null }
+/**
  * Non-fatal USB export warning displayed in Sync Manager preview and completion summaries.
  */
 export type ExportWarningDto = 
@@ -1938,6 +3049,54 @@ export type ExportWarningDto =
  * Artwork decode/resize failed; track exported without artwork.
  */
 { kind: "artwork_decode_failed"; track_id: string; detail: string }
+/**
+ * Request payload for `find_set_bridges`.
+ */
+export type FindBridgeRequest = { 
+/**
+ * Starting outgoing track SQLite ID (provide `from_track_id` or `from_track_uuid`).
+ */
+from_track_id: number | null; 
+/**
+ * Starting outgoing track portable `UUIDv4`.
+ */
+from_track_uuid: string | null; 
+/**
+ * Destination incoming track SQLite ID (provide `to_track_id` or `to_track_uuid`).
+ */
+to_track_id: number | null; 
+/**
+ * Destination incoming track portable `UUIDv4`.
+ */
+to_track_uuid: string | null; 
+/**
+ * Optional effective starting BPM override.
+ */
+from_bpm: number | null; 
+/**
+ * Optional target ending BPM override.
+ */
+to_bpm: number | null; 
+/**
+ * Maximum intermediate bridge hops (`1..=3`, defaults to `2`).
+ */
+max_hops: number | null; 
+/**
+ * Maximum ranked bridge paths returned (`1..=5`, defaults to `5`).
+ */
+k: number | null; 
+/**
+ * Optional built-in `StyleProfile` ID (defaults to `"house_marathon"`).
+ */
+style_profile_id: string | null; 
+/**
+ * Optional track UUIDs excluded from appearing as intermediate hops.
+ */
+excluded_track_uuids: string[] | null; 
+/**
+ * Optional Key Lock OFF override.
+ */
+allow_key_lock_off: boolean | null }
 /**
  * Target flash storage write concurrency profile.
  */
@@ -2151,6 +3310,34 @@ export type LintSeverityDto =
  */
 "error"
 /**
+ * Filter & pagination payload for `list_ai_traces`.
+ */
+export type ListAiTracesRequest = { 
+/**
+ * Optional product surface filter (`set_ide`, `voice`, `pivot`, `eval`).
+ */
+source: AiTraceSourceDto | null; 
+/**
+ * Optional owning `set_plans.id` filter.
+ */
+plan_id: string | null; 
+/**
+ * Optional LLM provider filter.
+ */
+provider: AiProviderKindDto | null; 
+/**
+ * Optional terminal trace status filter.
+ */
+status: AiTraceStatusDto | null; 
+/**
+ * Optional page limit (defaults to `50` when omitted).
+ */
+limit: number | null; 
+/**
+ * Optional row offset.
+ */
+offset: number | null }
+/**
  * Summary returned by `load_deck` once the track PCM is decoded into RAM and handed to the audio thread.
  */
 export type LoadedDeckInfoDto = { 
@@ -2271,6 +3458,43 @@ export type OverrideSourceDto =
  */
 "voice_copilot"
 /**
+ * Reviewable pin-guarded RFC 6902 diff proposal emitted by the Set IDE agent for Accept All or
+ * per-operation cherry-picking.
+ */
+export type PendingSetProposalDto = { 
+/**
+ * Unique proposal UUID passed back to `apply_set_proposal`.
+ */
+proposal_id: string; 
+/**
+ * Concise DJ-friendly summary of the proposed edits.
+ */
+summary: string; 
+/**
+ * Individual RFC 6902 JSON Patch operation strings (1:1 aligned with `op_descriptions`).
+ */
+patch_ops_json: string[]; 
+/**
+ * Human-readable descriptions aligned 1:1 with `patch_ops_json`.
+ */
+op_descriptions: string[]; 
+/**
+ * Hydrated preview of the [`SetPlanDetailDto`] resulting from full acceptance.
+ */
+resulting_plan: SetPlanDetailDto; 
+/**
+ * Blocking lint error count before applying this proposal.
+ */
+lint_errors_before: number; 
+/**
+ * Blocking lint error count after applying this proposal (and any auto-repairs).
+ */
+lint_errors_after: number; 
+/**
+ * Summaries of deterministic lint auto-repairs automatically folded into this proposal.
+ */
+auto_repairs_applied: string[] }
+/**
  * Canonical 7-variant structural phrase label shared across DB, planner, and WebGL2 overlays.
  */
 export type PhraseLabelDto = 
@@ -2302,6 +3526,264 @@ export type PhraseLabelDto =
  * Closing mix-out or stripped-down outro section.
  */
 "outro"
+/**
+ * Anchor pinning a specific track UUID to an exact 0-indexed slot position.
+ */
+export type PinnedSlotSpecDto = { 
+/**
+ * Zero-based fixed slot index.
+ */
+slot_index: number; 
+/**
+ * Portable `UUIDv4` track identifier.
+ */
+track_uuid: string }
+/**
+ * Hydrated next-track suggestion within one [`PivotLaneResultDto`].
+ * 
+ * Carries BOTH `track_id: Option<i64>` and `track_uuid: String`.
+ */
+export type PivotCandidateDto = { 
+/**
+ * Local SQLite `tracks.id` (for instant deck load / audition).
+ */
+track_id: number | null; 
+/**
+ * Portable `UUIDv4` track identifier.
+ */
+track_uuid: string; 
+/**
+ * Track title.
+ */
+title: string; 
+/**
+ * Primary artist.
+ */
+artist: string; 
+/**
+ * Native track BPM.
+ */
+bpm: number; 
+/**
+ * Native musical key in Camelot notation (e.g., `"8A"`).
+ */
+key_camelot: string | null; 
+/**
+ * Overall calibrated track energy (`1..=100`).
+ */
+energy_overall: number; 
+/**
+ * Coarse track-level vocal classification.
+ */
+vocal_class: VocalClassDto; 
+/**
+ * Optional functional DJ set role.
+ */
+functional_role: FunctionalRoleDto | null; 
+/**
+ * Optional primary subgenre.
+ */
+subgenre_primary: string | null; 
+/**
+ * Lane this candidate was scored for.
+ */
+lane: PivotLaneDto; 
+/**
+ * Final blended ranking score in `[0.0, 1.0]`.
+ */
+total_score: number; 
+/**
+ * Underlying dual-mode BPM/Key/harmonic compatibility score in `[0.0, 1.0]`.
+ */
+compat_score: number; 
+/**
+ * Optional asymmetric `outro(current) <-> intro(candidate)` CLAP cosine similarity.
+ */
+outro_intro_similarity: number | null; 
+/**
+ * Lane-specific MIR acoustic fit score in `[0.0, 1.0]`.
+ */
+lane_fit_score: number; 
+/**
+ * Key Lock ON compatibility breakdown.
+ */
+compat_key_lock_on: ModeCompatDto; 
+/**
+ * Key Lock OFF compatibility breakdown (when enabled by style profile).
+ */
+compat_key_lock_off: ModeCompatDto | null; 
+/**
+ * `true` if Key Lock ON is recommended over Key Lock OFF.
+ */
+recommended_key_lock: boolean; 
+/**
+ * Concise deterministic DJ reason tags explaining why this track fits the lane.
+ */
+reason_tags: string[] }
+/**
+ * Request payload for `propose_vibe_pivot`.
+ */
+export type PivotExploreRequest = { 
+/**
+ * Outgoing track SQLite row ID (`tracks.id`) — supply either `track_id` or `track_uuid`.
+ */
+track_id: number | null; 
+/**
+ * Outgoing track portable `UUIDv4` — supply either `track_id` or `track_uuid`.
+ */
+track_uuid: string | null; 
+/**
+ * Optional active playback BPM on the outgoing deck (defaults to track's native BPM).
+ */
+active_bpm: number | null; 
+/**
+ * Whether Key Lock (Master Tempo) is active on the outgoing deck (defaults to `true`).
+ */
+current_key_lock: boolean | null; 
+/**
+ * Optional built-in `StyleProfile` ID (defaults to `"house_marathon"`).
+ */
+style_profile_id: string | null; 
+/**
+ * Track UUIDs already played in the session/set (excluded from all 5 lanes).
+ */
+played_track_uuids: string[] | null; 
+/**
+ * Maximum ranked candidates returned per lane (defaults to `5`).
+ */
+top_n_per_lane: number | null; 
+/**
+ * Optional override for incoming Key Lock OFF evaluation.
+ */
+allow_key_lock_off: boolean | null }
+/**
+ * Canonical 5-lane Vibe-Pivot musical direction.
+ */
+export type PivotLaneDto = 
+/**
+ * Stay locked in the current vibe, subgenre, energy, and BPM groove.
+ */
+"maintain" | 
+/**
+ * Shift warmer, soulful, vocal-rich, or softer in percussion brightness.
+ */
+"pivot_soulful_deep" | 
+/**
+ * Shift darker, harder-hitting kick, denser bass, and driving percussion.
+ */
+"pivot_techno_peak" | 
+/**
+ * Lift floor energy by `+8..+20` into a peak weapon or high-impact drop.
+ */
+"energy_lift" | 
+/**
+ * Drop energy by `-10..-25` into a clean breakdown breather reset.
+ */
+"breather_reset"
+/**
+ * Top ranked next-track candidates for one [`PivotLaneDto`].
+ */
+export type PivotLaneResultDto = { 
+/**
+ * Canonical lane enum variant.
+ */
+lane: PivotLaneDto; 
+/**
+ * Human-readable DJ lane heading.
+ */
+label: string; 
+/**
+ * Candidates sorted descending by `total_score`.
+ */
+candidates: PivotCandidateDto[] }
+/**
+ * Complete 5-lane Vibe-Pivot response returned by `propose_vibe_pivot`.
+ */
+export type PivotProposalsDto = { 
+/**
+ * Outgoing track SQLite row ID, if resident in library.
+ */
+current_track_id: number | null; 
+/**
+ * Outgoing track portable `UUIDv4`.
+ */
+current_track_uuid: string; 
+/**
+ * Active playback BPM used for scoring.
+ */
+active_bpm: number; 
+/**
+ * Effective sounding Camelot key of the outgoing deck (`"?"` if unknown).
+ */
+effective_camelot: string; 
+/**
+ * Active `StyleProfile` identifier.
+ */
+style_profile_id: string; 
+/**
+ * All 5 parallel lanes in canonical display order.
+ */
+lanes: PivotLaneResultDto[]; 
+/**
+ * Wall-clock planner execution latency in microseconds.
+ */
+elapsed_us: number }
+/**
+ * Hydrated planned transition edge linking `from_slot -> to_slot` inside [`SetPlanDetailDto`].
+ */
+export type PlannedTransitionDto = { 
+/**
+ * Outgoing 0-based slot index.
+ */
+from_slot: number; 
+/**
+ * Incoming 0-based slot index (`from_slot + 1`).
+ */
+to_slot: number; 
+/**
+ * Outgoing SQLite `tracks.id`, if present in library.
+ */
+from_track_id: number | null; 
+/**
+ * Outgoing portable `UUIDv4` track identifier.
+ */
+from_track_uuid: string; 
+/**
+ * Incoming SQLite `tracks.id`, if present in library.
+ */
+to_track_id: number | null; 
+/**
+ * Incoming portable `UUIDv4` track identifier.
+ */
+to_track_uuid: string; 
+/**
+ * Parameterized DJ transition recipe ready for Audition Blend & CDJ cue baking.
+ */
+recipe: TransitionRecipeDto; 
+/**
+ * Count of blocking lint errors (`E001`–`E005`).
+ */
+lint_errors: number; 
+/**
+ * Count of lint warnings (`W006`–`W007`).
+ */
+lint_warnings: number; 
+/**
+ * Count of informational lint diagnostics.
+ */
+lint_infos: number; 
+/**
+ * Deterministic transition lint diagnostics for this edge.
+ */
+diagnostics: TransitionLintDto[]; 
+/**
+ * Dual-mode compatibility score in `[0.0, 1.0]`.
+ */
+compat_score: number; 
+/**
+ * Concise musical rationale explaining the blend choice.
+ */
+rationale: string }
 /**
  * Recursive folder or playlist tree node returned by `list_playlists`.
  */
@@ -2515,6 +3997,536 @@ preserved_tracks: number;
  */
 existing_playlists: number }
 /**
+ * Request payload for 1-click revision rollback via `revert_set_plan_revision`.
+ */
+export type RevertSetRevisionRequest = { 
+/**
+ * Target `set_plans.id`.
+ */
+plan_id: string; 
+/**
+ * Existing 1-based revision number to restore as `active_revision`.
+ */
+target_revision: number }
+/**
+ * Request payload for `run_set_ide_turn`.
+ */
+export type RunSetIdeTurnRequest = { 
+/**
+ * Optional bound `set_plans.id` whose active revision and chat history are loaded.
+ */
+plan_id: string | null; 
+/**
+ * Optional client-chosen turn ID (auto-generated `UUIDv4` when omitted, used for cancellation).
+ */
+turn_id: string | null; 
+/**
+ * User / DJ creative prompt for this turn.
+ */
+prompt: string; 
+/**
+ * Optional `StyleProfile` hint.
+ */
+style_profile_id: string | null; 
+/**
+ * Optional override for maximum Rig multi-turn tool iterations.
+ */
+max_turns: number | null }
+/**
+ * Completed outcome returned by `run_set_ide_turn`.
+ */
+export type RunSetIdeTurnResultDto = { 
+/**
+ * Persisted SQLite `V3` `ai_traces.trace_id`.
+ */
+trace_id: string; 
+/**
+ * Turn identifier recorded in `set_plan_messages.turn_id`.
+ */
+turn_id: string; 
+/**
+ * Terminal trace status (`ok`, `error`, `cancelled`).
+ */
+status: AiTraceStatusDto; 
+/**
+ * Redacted final assistant response text.
+ */
+assistant_text: string; 
+/**
+ * Optional structured Rung-0 clarifying interview cards emitted by the agent.
+ */
+clarifying_questions: ClarifyingQuestionBatchDto | null; 
+/**
+ * Optional reviewable pin-guarded diff proposal stored for Accept / Cherry-Pick.
+ */
+proposal: PendingSetProposalDto | null; 
+/**
+ * Optional hydrated working plan snapshot after the turn.
+ */
+plan: SetPlanDetailDto | null; 
+/**
+ * Total prompt/input tokens consumed.
+ */
+input_tokens: number; 
+/**
+ * Total completion/output tokens generated.
+ */
+output_tokens: number; 
+/**
+ * Prompt tokens served from provider context cache.
+ */
+cached_tokens: number; 
+/**
+ * Wall-clock turn latency in milliseconds.
+ */
+latency_ms: number }
+/**
+ * Live streaming event emitted during `run_set_ide_turn` for `AgentDiffDrawer`,
+ * `ClarifyingInterviewCard`, and live tool/subagent waterfall chips.
+ */
+export type SetIdeAgentEventDto = 
+/**
+ * Root Set IDE agent turn started.
+ */
+{ kind: "turn_started"; trace_id: string; turn_id: string; plan_id: string | null; provider: AiProviderKindDto; model: string } | 
+/**
+ * Streamed reasoning/thinking text fragment (redacted).
+ */
+{ kind: "reasoning_delta"; trace_id: string; turn: number; delta: string } | 
+/**
+ * Streamed assistant text fragment (redacted).
+ */
+{ kind: "text_delta"; trace_id: string; turn: number; delta: string } | 
+/**
+ * Tool execution dispatched by Rig.
+ */
+{ kind: "tool_call_started"; trace_id: string; span_id: string; tool_name: string; args_summary: string } | 
+/**
+ * Tool execution finished.
+ */
+{ kind: "tool_call_finished"; trace_id: string; span_id: string; tool_name: string; ok: boolean; latency_ms: number; output_preview: string } | 
+/**
+ * Bounded parallel `JoinSet` subagent started under `parent_span_id`.
+ */
+{ kind: "subagent_started"; trace_id: string; span_id: string; parent_span_id: string; name: string; model: string } | 
+/**
+ * Bounded parallel `JoinSet` subagent finished, failed, or timed out.
+ */
+{ kind: "subagent_finished"; trace_id: string; span_id: string; parent_span_id: string; name: string; status: AiSpanStatusDto; latency_ms: number } | 
+/**
+ * Agent emitted Rung-0 structured clarifying interview cards.
+ */
+{ kind: "clarifying_questions"; trace_id: string; batch: ClarifyingQuestionBatchDto } | 
+/**
+ * Agent produced a reviewable pin-guarded net diff proposal.
+ */
+{ kind: "proposal_ready"; trace_id: string; proposal: PendingSetProposalDto } | 
+/**
+ * Root turn settled cleanly.
+ */
+{ kind: "turn_completed"; trace_id: string; turn_id: string; final_text: string; input_tokens: number; output_tokens: number; cached_tokens: number; latency_ms: number } | 
+/**
+ * Root turn was cancelled via `cancel_set_ide_turn`.
+ */
+{ kind: "turn_cancelled"; trace_id: string; turn_id: string; latency_ms: number } | 
+/**
+ * Root turn terminated with an error.
+ */
+{ kind: "turn_failed"; trace_id: string; turn_id: string; error: string; latency_ms: number }
+/**
+ * Dynamic target length for a DJ set plan (`DurationMinutes` or exact `TrackCount`).
+ */
+export type SetLengthTargetDto = 
+/**
+ * Target wall-clock duration in minutes (e.g., `30`, `60`, `120`, `240`, `480`).
+ */
+{ kind: "duration_minutes"; minutes: number } | 
+/**
+ * Exact target number of track slots (`>= 1`).
+ */
+{ kind: "track_count"; tracks: number }
+/**
+ * Author provenance for a persisted `set_plan_revisions` row.
+ */
+export type SetPlanAuthorDto = 
+/**
+ * Direct manual edit by the DJ.
+ */
+"user" | 
+/**
+ * AI Set IDE coding agent proposal accepted by the DJ.
+ */
+"agent" | 
+/**
+ * Deterministic Rust set-arc solver.
+ */
+"solver" | 
+/**
+ * Set-prep voice copilot tool action.
+ */
+"voice"
+/**
+ * Full hydrated Set IDE plan detail returned by `get_set_plan_detail`, `create_set_plan`,
+ * `solve_set_arc_plan`, `apply_set_proposal`, `revert_set_plan_revision`, and
+ * `toggle_set_slot_pin`.
+ */
+export type SetPlanDetailDto = { 
+/**
+ * Portable `UUIDv4` plan identifier (`set_plans.id`).
+ */
+id: string; 
+/**
+ * Display title.
+ */
+title: string; 
+/**
+ * Creative prompt.
+ */
+prompt: string; 
+/**
+ * Root `StyleProfile` identifier.
+ */
+style_profile_id: string; 
+/**
+ * Dynamic length target (`duration_minutes` or `track_count`).
+ */
+length_target: SetLengthTargetDto; 
+/**
+ * Active revision number (`>= 1` once initialized).
+ */
+active_revision: number; 
+/**
+ * Ordered act specifications defining the macro BPM & energy contour.
+ */
+acts: ArcActSpecDto[]; 
+/**
+ * Ordered 0-indexed hydrated slots.
+ */
+slots: SetSlotDto[]; 
+/**
+ * Ordered hydrated transition edges (`slots.len().saturating_sub(1)`).
+ */
+transitions: PlannedTransitionDto[]; 
+/**
+ * Total estimated wall-clock set duration in seconds.
+ */
+total_duration_sec: number; 
+/**
+ * Total blocking lint errors across all transitions.
+ */
+lint_errors: number; 
+/**
+ * Total lint warnings across all transitions.
+ */
+lint_warnings: number; 
+/**
+ * Minimum slots before the same artist may reappear.
+ */
+artist_cooldown_slots: number; 
+/**
+ * Whether Key Lock OFF semitone-snapped repitching is permitted.
+ */
+allow_key_lock_off: boolean; 
+/**
+ * Maximum fractional BPM stretch allowed (e.g., `0.065`).
+ */
+max_bpm_drift_pct: number; 
+/**
+ * Persisted revision history ordered newest first.
+ */
+revisions: SetPlanRevisionSummaryDto[]; 
+/**
+ * Persisted conversation messages ordered chronologically.
+ */
+messages: SetPlanMessageDto[]; 
+/**
+ * Creation timestamp (Unix seconds).
+ */
+created_at: number; 
+/**
+ * Last updated timestamp (Unix seconds).
+ */
+updated_at: number }
+/**
+ * Persisted chat/tool conversation turn item stored in `set_plan_messages`.
+ */
+export type SetPlanMessageDto = { 
+/**
+ * Autoincrement SQLite row ID.
+ */
+id: number; 
+/**
+ * Owning `set_plans.id`.
+ */
+plan_id: string; 
+/**
+ * Turn grouping identifier linking user, tool, and assistant messages.
+ */
+turn_id: string; 
+/**
+ * Message role (`user`, `assistant`, `tool`).
+ */
+role: SetPlanMessageRoleDto; 
+/**
+ * Redacted message content JSON payload.
+ */
+content_json: string; 
+/**
+ * Concise plain-text preview extracted for immediate chat rendering.
+ */
+text_preview: string; 
+/**
+ * `true` when provider metadata carries a Gemini `thoughtSignature`.
+ */
+has_thought_signature: boolean; 
+/**
+ * Unix timestamp (seconds) when appended.
+ */
+created_at: number }
+/**
+ * Conversation role stored in `set_plan_messages`.
+ */
+export type SetPlanMessageRoleDto = 
+/**
+ * User / DJ message.
+ */
+"user" | 
+/**
+ * Assistant response message.
+ */
+"assistant" | 
+/**
+ * Tool execution output message.
+ */
+"tool"
+/**
+ * Summary row for a persisted `set_plan_revisions` snapshot.
+ */
+export type SetPlanRevisionSummaryDto = { 
+/**
+ * Monotonic 1-based revision number within the plan.
+ */
+revision_num: number; 
+/**
+ * Optional parent revision number.
+ */
+parent_revision: number | null; 
+/**
+ * Author provenance (`user`, `agent`, `solver`, `voice`).
+ */
+author: SetPlanAuthorDto; 
+/**
+ * Human-readable revision summary.
+ */
+summary: string; 
+/**
+ * Blocking lint error count on this revision.
+ */
+lint_errors: number; 
+/**
+ * Lint warning count on this revision.
+ */
+lint_warnings: number; 
+/**
+ * Whether a forward RFC 6902 patch was recorded on this revision.
+ */
+has_patch: boolean; 
+/**
+ * Whether an inverse RFC 6902 rollback patch was recorded on this revision.
+ */
+has_inverse_patch: boolean; 
+/**
+ * Unix timestamp (seconds) when committed.
+ */
+created_at: number }
+/**
+ * Lightweight set plan list item returned by `list_set_plans`.
+ */
+export type SetPlanSummaryDto = { 
+/**
+ * Portable `UUIDv4` plan identifier (`set_plans.id`).
+ */
+id: string; 
+/**
+ * Display title.
+ */
+title: string; 
+/**
+ * Initial DJ creative prompt.
+ */
+prompt: string; 
+/**
+ * Active `StyleProfile` identifier.
+ */
+style_profile_id: string; 
+/**
+ * Optional target duration in seconds.
+ */
+target_duration_sec: number | null; 
+/**
+ * Optional target track count.
+ */
+target_track_count: number | null; 
+/**
+ * Currently active revision number (`0` if empty/unsolved).
+ */
+active_revision: number; 
+/**
+ * Number of slots in the active revision (`0` if empty).
+ */
+slot_count: number; 
+/**
+ * Estimated wall-clock set duration in seconds.
+ */
+total_duration_sec: number; 
+/**
+ * Blocking lint error count in the active revision.
+ */
+lint_errors: number; 
+/**
+ * Lint warning count in the active revision.
+ */
+lint_warnings: number; 
+/**
+ * Creation timestamp (Unix seconds).
+ */
+created_at: number; 
+/**
+ * Last updated timestamp (Unix seconds).
+ */
+updated_at: number }
+/**
+ * Hydrated 0-indexed slot inside a [`SetPlanDetailDto`].
+ * 
+ * Carries BOTH `track_id: Option<i64>` (SQLite row ID for Decks/Audition) AND
+ * `track_uuid: String` (portable `UUIDv4` for `SetPlan` JSON & LLM tools).
+ */
+export type SetSlotDto = { 
+/**
+ * Zero-based contiguous slot position.
+ */
+slot_index: number; 
+/**
+ * Local SQLite `tracks.id` (for loading onto Decks / Audition Blend), if present in library.
+ */
+track_id: number | null; 
+/**
+ * Portable `UUIDv4` track identifier.
+ */
+track_uuid: string; 
+/**
+ * Track title (hydrated from `opendj.db`).
+ */
+title: string; 
+/**
+ * Primary artist (hydrated from `opendj.db`).
+ */
+artist: string; 
+/**
+ * Optional genre tag.
+ */
+genre: string | null; 
+/**
+ * Optional MIR primary subgenre.
+ */
+subgenre_primary: string | null; 
+/**
+ * Native track BPM.
+ */
+original_bpm: number | null; 
+/**
+ * Native track key in Camelot notation (e.g., `"8A"`).
+ */
+key_camelot: string | null; 
+/**
+ * Overall calibrated track energy (`1..=100`).
+ */
+energy_overall: number; 
+/**
+ * Track-level coarse vocal classification.
+ */
+vocal_class: VocalClassDto; 
+/**
+ * Track duration in milliseconds.
+ */
+duration_ms: number; 
+/**
+ * Zero-based act index referencing `acts`.
+ */
+act_index: number; 
+/**
+ * When `true`, RFC 6902 patch guards hard-block agent mutations on this slot.
+ */
+pinned: boolean; 
+/**
+ * Planned playback BPM for this slot.
+ */
+target_bpm: number; 
+/**
+ * `true` for Key Lock ON, `false` for Key Lock OFF semitone-snapped repitch.
+ */
+key_lock: boolean; 
+/**
+ * Effective sounding key in Camelot notation (e.g., `"8A"`, `"5B"`, or `"?"`).
+ */
+effective_camelot: string; 
+/**
+ * Zero-based mix-in starting bar inside this track.
+ */
+entry_bar: number; 
+/**
+ * Zero-based mix-out bar inside this track.
+ */
+exit_bar: number; 
+/**
+ * Estimated net wall-clock contribution of this slot in seconds.
+ */
+estimated_play_sec: number; 
+/**
+ * Optional DJ or AI performance note.
+ */
+notes: string }
+/**
+ * Request payload for deterministic `solve_set_arc_plan`.
+ */
+export type SolveSetArcRequest = { 
+/**
+ * Target `set_plans.id` to solve and commit a new solver revision for.
+ */
+plan_id: string; 
+/**
+ * Optional `StyleProfile` override ID.
+ */
+style_profile_id: string | null; 
+/**
+ * Optional length target override (`DurationMinutes` or `TrackCount`).
+ */
+length_target: SetLengthTargetDto | null; 
+/**
+ * Optional act contour override.
+ */
+acts: ArcActSpecDto[] | null; 
+/**
+ * Optional seed track UUIDs encouraged in the solved set.
+ */
+seed_track_uuids: string[] | null; 
+/**
+ * Optional explicit pinned slots (defaults to preserving currently pinned slots).
+ */
+pinned_slots: PinnedSlotSpecDto[] | null; 
+/**
+ * Optional artist cooldown slot override.
+ */
+artist_cooldown_slots: number | null; 
+/**
+ * Optional Key Lock OFF permission override.
+ */
+allow_key_lock_off: boolean | null; 
+/**
+ * Optional max fractional BPM drift override (e.g., `0.065`).
+ */
+max_bpm_drift_pct: number | null }
+/**
  * Sort direction (`"asc"` or `"desc"`).
  */
 export type SortDirectionDto = 
@@ -2562,6 +4574,103 @@ pre_roll_bars: number;
  * Optional built-in style profile ID (defaults to `"house_marathon"`).
  */
 style_profile_id: string | null }
+/**
+ * Request payload for `stage_set_transition_audition` (loads a planned set transition onto
+ * Deck A/B and stages the Phase-1 Audition Blend sandbox).
+ */
+export type StageSetTransitionAuditionRequest = { 
+/**
+ * Target `set_plans.id`.
+ */
+plan_id: string; 
+/**
+ * Zero-based outgoing slot index (`from_slot`; incoming slot is `from_slot + 1`).
+ */
+from_slot: number; 
+/**
+ * Optional pre-roll lead-in bars before `mix_out_bar_a` (defaults to `4`).
+ */
+pre_roll_bars: number | null }
+/**
+ * Summary of one built-in `opendj-planner` [`StyleProfile`] returned by `list_style_profiles`.
+ */
+export type StyleProfileSummaryDto = { 
+/**
+ * Canonical profile identifier (e.g., `"house_marathon"`, `"tech_house_club"`).
+ */
+id: string; 
+/**
+ * Human-readable display name.
+ */
+display_name: string; 
+/**
+ * Fundamental phrase hypermeter unit in 4/4 bars (`4`, `8`, or `16`).
+ */
+phrase_unit_bars: number; 
+/**
+ * Default transition overlap length in 4/4 bars.
+ */
+default_overlap_bars: number; 
+/**
+ * Typical minimum BPM for this style.
+ */
+bpm_min: number; 
+/**
+ * Typical maximum BPM for this style.
+ */
+bpm_max: number; 
+/**
+ * Target minimum tracks per hour.
+ */
+target_tracks_per_hour_min: number; 
+/**
+ * Target maximum tracks per hour.
+ */
+target_tracks_per_hour_max: number; 
+/**
+ * Default macro energy arc shape.
+ */
+default_arc_shape: ArcShapeDto; 
+/**
+ * Default minimum slots before the same artist may reappear.
+ */
+artist_cooldown_slots: number; 
+/**
+ * Whether Key Lock OFF semitone-snapped repitching is enabled by default.
+ */
+allow_key_lock_off_snap: boolean; 
+/**
+ * Maximum fractional BPM stretch allowed under Key Lock ON (e.g., `0.065` = `±6.5%`).
+ */
+max_beatmatch_pct: number; 
+/**
+ * Mechanical transition modes allowed by this style.
+ */
+allowed_modes: TransitionModeDto[]; 
+/**
+ * Preferred transition archetypes ordered by affinity.
+ */
+preferred_archetypes: TransitionArchetypeDto[] }
+/**
+ * Request payload for recording user `👍/👎` triage feedback via `submit_trace_feedback`.
+ */
+export type SubmitTraceFeedbackRequest = { 
+/**
+ * Target `ai_traces.trace_id`.
+ */
+trace_id: string; 
+/**
+ * Binary thumbs rating (`-1` = thumbs down, `1` = thumbs up).
+ */
+rating: number; 
+/**
+ * Structured triage tags.
+ */
+tags: AiFeedbackTagDto[]; 
+/**
+ * Optional freeform triage note (redacted before persistence).
+ */
+note: string }
 /**
  * Complete dual-deck + master telemetry snapshot returned by `get_telemetry_snapshot`.
  */
@@ -2638,6 +4747,22 @@ undo_available: boolean;
  * Monotonic automation state-change counter (trigger/complete/cancel/take-over/undo).
  */
 automation_sequence: number }
+/**
+ * Request payload for pinning or unpinning a 0-indexed slot via `toggle_set_slot_pin`.
+ */
+export type ToggleSetSlotPinRequest = { 
+/**
+ * Target `set_plans.id`.
+ */
+plan_id: string; 
+/**
+ * Zero-based slot index to toggle.
+ */
+slot_index: number; 
+/**
+ * Desired pin state (`true` = immutable to agent patches, `false` = editable).
+ */
+pinned: boolean }
 /**
  * Per-track list of user cue bake resolutions inside [`ConfirmBakeCuesRequestDto`].
  */
@@ -3469,6 +5594,61 @@ label: string | null;
  * Remaining undo stack depth (`0..=32`).
  */
 remaining_depth: number }
+/**
+ * Write-only AI settings update payload accepted by `update_ai_settings`.
+ * 
+ * When `api_key` is provided, it is written solely to the OS Keychain / `SecretStore` and NEVER
+ * persisted to `ai_settings.json`, logged, or echoed back in [`AiSettingsStatusDto`].
+ */
+export type UpdateAiSettingsRequest = { 
+/**
+ * Active LLM provider backend.
+ */
+provider: AiProviderKindDto; 
+/**
+ * Optional updated primary model identifier.
+ */
+primary_model: string | null; 
+/**
+ * Optional updated primary model thinking level.
+ */
+primary_thinking_level: AiThinkingLevelDto | null; 
+/**
+ * Optional updated fast subagent model identifier.
+ */
+fast_model: string | null; 
+/**
+ * Optional updated fast subagent thinking level.
+ */
+fast_thinking_level: AiThinkingLevelDto | null; 
+/**
+ * Optional updated voice model identifier.
+ */
+voice_model: string | null; 
+/**
+ * Optional custom base URL (trimmed; rejected if containing embedded credential params).
+ */
+base_url: string | null; 
+/**
+ * When `true`, clears `base_url` back to `None`.
+ */
+clear_base_url: boolean | null; 
+/**
+ * Optional Gemini explicit context caching toggle.
+ */
+enable_context_cache: boolean | null; 
+/**
+ * Optional opt-in OpenTelemetry OTLP/HTTP endpoint.
+ */
+otlp_endpoint: string | null; 
+/**
+ * When `true`, clears `otlp_endpoint` back to `None`.
+ */
+clear_otlp_endpoint: boolean | null; 
+/**
+ * Write-only API key stored exclusively in Keychain / `SecretStore` for `provider`.
+ */
+api_key: string | null }
 /**
  * Coarse vocal presence classification (`"instrumental"`, `"chops"`, `"lead"`).
  */

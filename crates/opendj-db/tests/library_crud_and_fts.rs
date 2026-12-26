@@ -87,7 +87,7 @@ fn migrations_are_idempotent_verify_wal_pragmas_and_reject_newer_versions() -> T
     {
         let db = LibraryDb::open(&db_path)?;
         assert_eq!(db.schema_version()?, CURRENT_SCHEMA_VERSION);
-        assert_eq!(db.applied_migrations()?.len(), 2);
+        assert_eq!(db.applied_migrations()?.len(), 3);
         assert_eq!(db.count_tracks()?, 1);
     }
 

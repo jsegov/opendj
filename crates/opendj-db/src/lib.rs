@@ -9,7 +9,9 @@ mod mir_reader;
 mod mir_writer;
 pub mod reader;
 pub mod schema;
+pub mod traces;
 pub mod types;
+pub mod vector;
 pub mod writer;
 
 use std::collections::HashMap;
@@ -41,7 +43,11 @@ pub use crate::migrations::{
 pub use crate::reader::{DbReader, build_safe_fts5_query};
 pub use crate::schema::{
     CONNECTION_PRAGMAS_SQL, CURRENT_SCHEMA_VERSION, PragmaStatus, V1_INITIAL_SCHEMA,
-    V2_MIR_AND_SET_PLANS_SCHEMA, configure_connection, read_pragma_status,
+    V2_MIR_AND_SET_PLANS_SCHEMA, V3_AI_TRACES_SCHEMA, configure_connection, read_pragma_status,
+};
+pub use crate::traces::{
+    AiTraceDetail, AiTraceFeedbackRecord, AiTraceFilter, AiTraceSpanRecord, AiTraceSummary,
+    FinishAiTraceUpdate, NewAiTrace, NewAiTraceFeedback, NewAiTraceSpan,
 };
 pub use crate::types::{
     AppendSetPlanMessageInput, ArtworkInput, ArtworkRecord, BackfillTrackRef,
@@ -54,6 +60,11 @@ pub use crate::types::{
     TrackDetail, TrackEmbeddingInput, TrackEmbeddingRecord, TrackMirBundle, TrackPage, TrackQuery,
     TrackRecord, TrackSelector, TrackSortColumn, TrackUpsert, WriterConfig, WriterMetrics,
     f32_to_x100, x100_to_f32,
+};
+pub use crate::vector::{
+    EmbeddingIndex, EmbeddingRowInput, MultiScopeEmbeddingIndex, SimilarityHit,
+    decode_embedding_bytes_into, decode_f16_le, decode_f16_le_into, encode_f16_le, encode_f32_le,
+    encode_i8, f16_to_f32, f16_to_f32_lut, f32_to_f16,
 };
 pub use crate::writer::DbWriterHandle;
 
@@ -592,6 +603,38 @@ impl LibraryDb {
     }
 
     // -------------------------------------------------------------------------
+    // V3 AI Traces, Spans, and Eval Feedback Reads
+    // -------------------------------------------------------------------------
+
+    /// Lists persisted AI traces matching `filter`, ordered newest first.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_ai_traces(&self, filter: &AiTraceFilter) -> Result<Vec<AiTraceSummary>> {
+        self.readers
+            .with_conn(|c| reader::list_ai_traces(c, filter))
+    }
+
+    /// Fetches a single AI trace along with its chronologically ordered spans and newest-first
+    /// feedback list.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn get_ai_trace_detail(&self, trace_id: &str) -> Result<Option<AiTraceDetail>> {
+        self.readers
+            .with_conn(|c| reader::get_ai_trace_detail(c, trace_id))
+    }
+
+    /// Lists all user triage feedback rows recorded against `trace_id`, newest first.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on query or decode failure.
+    pub fn list_ai_trace_feedback(&self, trace_id: &str) -> Result<Vec<AiTraceFeedbackRecord>> {
+        self.readers
+            .with_conn(|c| reader::list_ai_trace_feedback(c, trace_id))
+    }
+
+    // -------------------------------------------------------------------------
     // Serialized write mutations (delegated to dedicated writer thread)
     // -------------------------------------------------------------------------
 
@@ -884,6 +927,60 @@ impl LibraryDb {
     pub fn delete_set_plan_messages(&self, plan_id: impl Into<String>) -> Result<usize> {
         self.writer.delete_set_plan_messages(plan_id)
     }
+
+    // -------------------------------------------------------------------------
+    // V3 AI Traces, Spans, and Eval Feedback Write Mutations
+    // -------------------------------------------------------------------------
+
+    /// Atomically persists an AI trace header and all of its spans in a single `SQLite`
+    /// transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn record_ai_trace(&self, trace: NewAiTrace, spans: Vec<NewAiTraceSpan>) -> Result<()> {
+        self.writer.record_ai_trace(trace, spans)
+    }
+
+    /// Inserts a top-level `ai_traces` row for incremental streaming persistence.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn insert_ai_trace(&self, trace: NewAiTrace) -> Result<()> {
+        self.writer.insert_ai_trace(trace)
+    }
+
+    /// Appends one or more spans into `ai_trace_spans` atomically, returning the count inserted.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or foreign-key/database error.
+    pub fn append_ai_trace_spans(&self, spans: Vec<NewAiTraceSpan>) -> Result<usize> {
+        self.writer.append_ai_trace_spans(spans)
+    }
+
+    /// Finalizes a streaming `ai_traces` row with terminal status, token counts, lint counts,
+    /// latency, and `ended_at`, returning `true` if the row existed.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or database error.
+    pub fn finish_ai_trace(&self, update: FinishAiTraceUpdate) -> Result<bool> {
+        self.writer.finish_ai_trace(update)
+    }
+
+    /// Deletes an AI trace by `trace_id` (cascading spans and feedback rows).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database error.
+    pub fn delete_ai_trace(&self, trace_id: impl Into<String>) -> Result<bool> {
+        self.writer.delete_ai_trace(trace_id)
+    }
+
+    /// Records a user `👍/👎` triage feedback entry (`rating in {-1, 1}`) and returns its row ID.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on validation or foreign-key/database error.
+    pub fn insert_ai_trace_feedback(&self, feedback: NewAiTraceFeedback) -> Result<i64> {
+        self.writer.insert_ai_trace_feedback(feedback)
+    }
 }
 
 #[cfg(test)]
@@ -912,11 +1009,13 @@ mod tests {
 
         assert_eq!(db.schema_version()?, CURRENT_SCHEMA_VERSION);
         let migrations = db.applied_migrations()?;
-        assert_eq!(migrations.len(), 2);
+        assert_eq!(migrations.len(), 3);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[0].name, "initial_schema");
         assert_eq!(migrations[1].version, 2);
         assert_eq!(migrations[1].name, "mir_phrases_embeddings_set_plans");
+        assert_eq!(migrations[2].version, 3);
+        assert_eq!(migrations[2].name, "ai_traces_and_feedback");
         Ok(())
     }
 

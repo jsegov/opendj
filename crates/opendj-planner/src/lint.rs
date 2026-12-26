@@ -1189,11 +1189,30 @@ fn check_anchor_phrase_alignment(
     let unit_beats = unit_bars.saturating_mul(4).max(4);
     let nearest_boundary = if track.phrases.is_empty() {
         ((start_beat + unit_beats / 2) / unit_beats) * unit_beats
-    } else {
+    } else if track.beat_grid.is_some() {
+        // When a BeatGrid is explicitly supplied, match exact phrase beat indices if aligned,
+        // otherwise snap to bar-aligned `start_bar * 4` so bar-indexed `TransitionRecipe`
+        // repairs (`outgoing_beat / 4`) converge in a single step.
         track
             .phrases
             .iter()
-            .map(|p| p.start_beat)
+            .map(|p| {
+                if p.start_beat == start_beat {
+                    p.start_beat
+                } else {
+                    p.start_bar.saturating_mul(4)
+                }
+            })
+            .min_by_key(|&b| b.abs_diff(start_beat))
+            .unwrap_or(0)
+    } else {
+        // Bar-space linting (`TransitionRecipe` compiles anchors as `start_bar * 4`): align
+        // against `phrase.start_bar * 4` so real rekordbox tracks with pickup beats
+        // (`phrase.start_beat % 4 != 0`) don't trigger false misalignment repair loops.
+        track
+            .phrases
+            .iter()
+            .map(|p| p.start_bar.saturating_mul(4))
             .min_by_key(|&b| b.abs_diff(start_beat))
             .unwrap_or(0)
     };

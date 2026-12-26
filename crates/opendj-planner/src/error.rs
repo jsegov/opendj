@@ -48,6 +48,44 @@ pub enum PlannerError {
     #[error("invalid cue bake request: {0}")]
     InvalidBakeRequest(String),
 
+    /// Attempted to mutate, replace, move, copy, or delete a pinned set-plan slot.
+    #[error("pinned slot {slot_index} is immutable and cannot be modified")]
+    PinnedSlotImmutable {
+        /// Zero-based index of the protected pinned slot.
+        slot_index: u32,
+    },
+
+    /// Arc specification violated a structural or numeric invariant.
+    #[error("invalid arc specification: {0}")]
+    InvalidArcSpec(String),
+
+    /// Set plan violated a structural invariant (slot numbering or transition linkage).
+    #[error("invalid set plan: {0}")]
+    InvalidSetPlan(String),
+
+    /// RFC 6902 patch request or cherry-pick selection is invalid.
+    #[error("invalid set plan patch: {0}")]
+    InvalidPatch(String),
+
+    /// Underlying RFC 6902 JSON patch application error.
+    #[error("JSON patch error: {0}")]
+    Patch(#[from] json_patch::PatchError),
+
+    /// Planner catalog lookup or precondition error.
+    #[error("planner catalog error: {0}")]
+    CatalogError(String),
+
+    /// No musically valid transition path exists between the requested tracks.
+    #[error("no feasible bridge path: {reason}")]
+    NoFeasiblePath {
+        /// Actionable musical explanation of why no valid bridge exists.
+        reason: String,
+    },
+
+    /// Set-arc beam/DP solver could not produce a valid set plan.
+    #[error("set-arc solver failed: {0}")]
+    SolverFailed(String),
+
     /// Unrecognized planner enum wire value during string parsing.
     #[error("invalid {kind} value: '{value}'")]
     InvalidEnumValue {

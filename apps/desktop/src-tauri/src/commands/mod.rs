@@ -8,6 +8,10 @@
 //! - [`mir`]: Phase-1 MIR acoustic detail, compressed `PVDI` vocal spans, and 1-click "Set Bar 1"
 //! - [`audition`]: Dual-mode transition preview, Audition Blend sandbox, CDJ cue bake, and
 //!   automation abort/undo
+//! - [`set_ide`]: Phase-2 Set IDE plans, Beam/DP arc solver, `rig-core` agent turns, pin-guarded
+//!   RFC 6902 proposals, Vibe-Pivot, bridge pathfinder, Keychain AI settings, and Stage-2 CLAP
+//! - [`traces`]: Phase-2 SQLite `V3` AI trace inspection, `👍/👎` triage feedback, and JSONL eval
+//!   case export
 
 pub mod audio;
 pub mod audition;
@@ -15,4 +19,6 @@ pub mod cues;
 pub mod export;
 pub mod library;
 pub mod mir;
+pub mod set_ide;
+pub mod traces;
 pub mod waveforms;

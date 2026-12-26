@@ -49,19 +49,24 @@ pub fn get_track_mir_service(state: &AppState, track_id: i64) -> Result<TrackMir
         .map(|pvdi| compress_pvdi_vocal_spans(&pvdi))
         .unwrap_or_default();
 
+    let has_clap_embedding = state.has_clap_embedding_for_track(track_id);
     let Some(bundle) = state.db().get_track_mir_and_phrases(track_id)? else {
         let mut dto = TrackMirDetailDto::unanalyzed(track_id);
         dto.vocal_spans = vocal_spans;
+        dto.has_clap_embedding = has_clap_embedding;
         tracing::debug!(
             track_id,
             has_mir = false,
+            has_clap_embedding,
             vocal_spans = dto.vocal_spans.len(),
             "loaded unanalyzed track MIR placeholder"
         );
         return Ok(dto);
     };
 
-    let dto = TrackMirDetailDto::from_persisted(track_id, bundle.mir, bundle.phrases, vocal_spans);
+    let mut dto =
+        TrackMirDetailDto::from_persisted(track_id, bundle.mir, bundle.phrases, vocal_spans);
+    dto.has_clap_embedding = has_clap_embedding;
     tracing::debug!(
         track_id,
         has_mir = true,

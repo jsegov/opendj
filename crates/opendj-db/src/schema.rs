@@ -6,18 +6,21 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 /// Latest schema migration version implemented by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Connection PRAGMAs applied to every `opendj.db` connection.
 ///
 /// `busy_timeout` is configured first so concurrent connections waiting on a brief WAL
 /// initialization or checkpoint retry cleanly instead of immediately failing with `SQLITE_BUSY`.
+/// `mmap_size = 268435456` (256 MiB) accelerates sequential vector hydration across 4 KB pages
+/// with zero schema bloat.
 pub const CONNECTION_PRAGMAS_SQL: &str = "\
 PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA cache_size = -65536;
 PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;
 PRAGMA foreign_keys = ON;
 ";
 
@@ -417,4 +420,63 @@ CREATE TABLE set_plan_messages (
 );
 
 CREATE INDEX idx_set_plan_messages_plan ON set_plan_messages(plan_id, id ASC);
+";
+
+/// Schema migration (`v3`): purely additive Rig-native AI observability traces (`ai_traces`),
+/// hierarchical agent/LLM/tool/subagent/voice/lint spans (`ai_trace_spans`), and user triage
+/// feedback (`ai_trace_feedback`) for in-app Trace Inspector & JSONL eval case export.
+pub const V3_AI_TRACES_SCHEMA: &str = r"
+CREATE TABLE ai_traces (
+    trace_id            TEXT    PRIMARY KEY NOT NULL,
+    source              TEXT    NOT NULL CHECK (source IN ('set_ide','voice','pivot','eval')),
+    plan_id             TEXT    REFERENCES set_plans(id) ON DELETE SET NULL,
+    turn_id             TEXT,
+    provider            TEXT    NOT NULL,
+    model               TEXT    NOT NULL,
+    status              TEXT    NOT NULL CHECK (status IN ('ok','error','cancelled')),
+    prompt_summary      TEXT    NOT NULL DEFAULT '',
+    context_hash        TEXT    NOT NULL DEFAULT '',
+    input_tokens        INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens       INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    cached_tokens       INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
+    latency_ms          INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+    lint_errors_before  INTEGER NOT NULL DEFAULT 0 CHECK (lint_errors_before >= 0),
+    lint_errors_after   INTEGER NOT NULL DEFAULT 0 CHECK (lint_errors_after >= 0),
+    error_message       TEXT,
+    started_at          INTEGER NOT NULL,
+    ended_at            INTEGER NOT NULL
+);
+
+CREATE INDEX idx_ai_traces_plan_time ON ai_traces(plan_id, started_at DESC);
+CREATE INDEX idx_ai_traces_source    ON ai_traces(source, started_at DESC);
+
+CREATE TABLE ai_trace_spans (
+    span_id             TEXT    PRIMARY KEY NOT NULL,
+    trace_id            TEXT    NOT NULL REFERENCES ai_traces(trace_id) ON DELETE CASCADE,
+    parent_span_id      TEXT,
+    span_kind           TEXT    NOT NULL CHECK (span_kind IN ('agent_turn','llm_call','tool_call','subagent','voice_turn','lint_check')),
+    name                TEXT    NOT NULL,
+    status              TEXT    NOT NULL CHECK (status IN ('ok','error','cancelled','skipped')),
+    attributes_json     TEXT    NOT NULL DEFAULT '{}',
+    input_json          TEXT,
+    output_json         TEXT,
+    input_tokens        INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens       INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    latency_ms          INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+    started_at          INTEGER NOT NULL,
+    ended_at            INTEGER NOT NULL
+);
+
+CREATE INDEX idx_ai_trace_spans_trace ON ai_trace_spans(trace_id, started_at ASC);
+
+CREATE TABLE ai_trace_feedback (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id            TEXT    NOT NULL REFERENCES ai_traces(trace_id) ON DELETE CASCADE,
+    rating              INTEGER NOT NULL CHECK (rating IN (-1, 1)),
+    tags_json           TEXT    NOT NULL DEFAULT '[]',
+    note                TEXT    NOT NULL DEFAULT '',
+    created_at          INTEGER NOT NULL
+);
+
+CREATE INDEX idx_ai_trace_feedback_trace ON ai_trace_feedback(trace_id, created_at DESC);
 ";

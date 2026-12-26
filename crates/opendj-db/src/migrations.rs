@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{CURRENT_SCHEMA_VERSION, V1_INITIAL_SCHEMA, V2_MIR_AND_SET_PLANS_SCHEMA};
+use crate::schema::{
+    CURRENT_SCHEMA_VERSION, V1_INITIAL_SCHEMA, V2_MIR_AND_SET_PLANS_SCHEMA, V3_AI_TRACES_SCHEMA,
+};
 use crate::types::now_unix_secs;
 use crate::{DbError, Result};
 
@@ -42,6 +44,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "mir_phrases_embeddings_set_plans",
         sql: V2_MIR_AND_SET_PLANS_SCHEMA,
+    },
+    Migration {
+        version: 3,
+        name: "ai_traces_and_feedback",
+        sql: V3_AI_TRACES_SCHEMA,
     },
 ];
 

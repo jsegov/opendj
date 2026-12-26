@@ -27,6 +27,11 @@ apps/desktop/src-tauri/gen/schemas/
 ._*
 Thumbs.db
 
+# Local environment & API keys (never commit!)
+.env
+.env.*
+!.env.example
+
 # Local test & export artifacts
 *.dmg
 *.img

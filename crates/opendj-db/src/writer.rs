@@ -20,6 +20,10 @@ use crate::mir_writer::{
     create_set_plan_tx, replace_track_phrases_tx, revert_set_plan_revision_tx,
     upsert_track_embeddings_tx, upsert_track_mir_tx,
 };
+use crate::traces::{
+    FinishAiTraceUpdate, NewAiTrace, NewAiTraceFeedback, NewAiTraceSpan, append_ai_trace_spans_tx,
+    finish_ai_trace_tx, insert_ai_trace_feedback_tx, insert_ai_trace_tx, record_ai_trace_tx,
+};
 use crate::types::{
     AppendSetPlanMessageInput, ArtworkInput, CommitSetRevisionInput, CreateSetPlanInput,
     ImportSummary, SetPlanMessageRecord, SetPlanRecord, SetPlanRevisionRecord, TrackAnalysisUpdate,
@@ -306,6 +310,31 @@ enum WriteCommand {
     DeleteSetPlanMessages {
         plan_id: String,
         reply: SyncSender<Result<usize>>,
+    },
+    RecordAiTrace {
+        trace: Box<NewAiTrace>,
+        spans: Vec<NewAiTraceSpan>,
+        reply: SyncSender<Result<()>>,
+    },
+    InsertAiTrace {
+        trace: Box<NewAiTrace>,
+        reply: SyncSender<Result<()>>,
+    },
+    AppendAiTraceSpans {
+        spans: Vec<NewAiTraceSpan>,
+        reply: SyncSender<Result<usize>>,
+    },
+    FinishAiTrace {
+        update: Box<FinishAiTraceUpdate>,
+        reply: SyncSender<Result<bool>>,
+    },
+    DeleteAiTrace {
+        trace_id: String,
+        reply: SyncSender<Result<bool>>,
+    },
+    InsertAiTraceFeedback {
+        feedback: Box<NewAiTraceFeedback>,
+        reply: SyncSender<Result<i64>>,
     },
 }
 
@@ -892,6 +921,88 @@ impl DbWriterHandle {
         self.call_sync(|reply| WriteCommand::DeleteSetPlanMessages { plan_id, reply })
     }
 
+    /// Atomically persists an AI trace header and all of its spans in a single `Immediate`
+    /// `SQLite` transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation fails, any span's `trace_id` mismatches `trace.trace_id`,
+    /// or `SQLite` persistence fails.
+    pub fn record_ai_trace(&self, trace: NewAiTrace, spans: Vec<NewAiTraceSpan>) -> Result<()> {
+        trace.validate()?;
+        for span in &spans {
+            span.validate()?;
+            if span.trace_id != trace.trace_id {
+                return Err(DbError::InvalidArgument(format!(
+                    "span '{}' trace_id '{}' does not match parent trace_id '{}'",
+                    span.span_id, span.trace_id, trace.trace_id
+                )));
+            }
+        }
+        self.call_sync(|reply| WriteCommand::RecordAiTrace {
+            trace: Box::new(trace),
+            spans,
+            reply,
+        })
+    }
+
+    /// Inserts a new top-level `ai_traces` row for incremental streaming persistence.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation or persistence fails.
+    pub fn insert_ai_trace(&self, trace: NewAiTrace) -> Result<()> {
+        trace.validate()?;
+        self.call_sync(|reply| WriteCommand::InsertAiTrace {
+            trace: Box::new(trace),
+            reply,
+        })
+    }
+
+    /// Appends one or more spans into `ai_trace_spans` inside a single `Immediate` transaction,
+    /// returning the number of spans inserted.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation or foreign-key/persistence checks fail.
+    pub fn append_ai_trace_spans(&self, spans: Vec<NewAiTraceSpan>) -> Result<usize> {
+        for span in &spans {
+            span.validate()?;
+        }
+        self.call_sync(|reply| WriteCommand::AppendAiTraceSpans { spans, reply })
+    }
+
+    /// Updates terminal status, token counts, lint counts, latency, and `ended_at` on an existing
+    /// `ai_traces` row, returning `true` if the row existed.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation or persistence fails.
+    pub fn finish_ai_trace(&self, update: FinishAiTraceUpdate) -> Result<bool> {
+        update.validate()?;
+        self.call_sync(|reply| WriteCommand::FinishAiTrace {
+            update: Box::new(update),
+            reply,
+        })
+    }
+
+    /// Deletes an AI trace by `trace_id` (cascading `ai_trace_spans` and `ai_trace_feedback`).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database error.
+    pub fn delete_ai_trace(&self, trace_id: impl Into<String>) -> Result<bool> {
+        let trace_id = trace_id.into();
+        self.call_sync(|reply| WriteCommand::DeleteAiTrace { trace_id, reply })
+    }
+
+    /// Inserts a user `👍/👎` triage feedback entry into `ai_trace_feedback` and returns its row ID.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if validation (`rating in {-1, 1}`) or foreign-key checks fail.
+    pub fn insert_ai_trace_feedback(&self, feedback: NewAiTraceFeedback) -> Result<i64> {
+        feedback.validate()?;
+        self.call_sync(|reply| WriteCommand::InsertAiTraceFeedback {
+            feedback: Box::new(feedback),
+            reply,
+        })
+    }
+
     fn clone_sender(&self) -> Result<SyncSender<WriteCommand>> {
         let guard =
             self.guard.tx.lock().map_err(|_| {
@@ -1123,6 +1234,12 @@ fn execute_sync_cmd(
             });
             let _ = reply.send(res);
         }
+        other => execute_domain_sync_cmd(conn, other, metrics),
+    }
+}
+
+fn execute_domain_sync_cmd(conn: &mut Connection, cmd: WriteCommand, metrics: &WriterMetricsInner) {
+    match cmd {
         cmd @ (WriteCommand::UpsertTrackMir { .. }
         | WriteCommand::ApplyBarOneReanchor { .. }
         | WriteCommand::UpsertTrackEmbeddingsSync { .. }
@@ -1133,6 +1250,14 @@ fn execute_sync_cmd(
         | WriteCommand::AppendSetPlanMessage { .. }
         | WriteCommand::DeleteSetPlanMessages { .. }) => {
             execute_mir_and_set_plan_cmd(conn, cmd, metrics);
+        }
+        cmd @ (WriteCommand::RecordAiTrace { .. }
+        | WriteCommand::InsertAiTrace { .. }
+        | WriteCommand::AppendAiTraceSpans { .. }
+        | WriteCommand::FinishAiTrace { .. }
+        | WriteCommand::DeleteAiTrace { .. }
+        | WriteCommand::InsertAiTraceFeedback { .. }) => {
+            execute_ai_trace_sync_cmd(conn, cmd, metrics);
         }
         playlist_cmd => execute_playlist_sync_cmd(conn, playlist_cmd, metrics),
     }
@@ -1219,6 +1344,56 @@ fn execute_mir_and_set_plan_cmd(
                     params![plan_id],
                 )?;
                 Ok(rows)
+            });
+            let _ = reply.send(res);
+        }
+        _ => {}
+    }
+}
+
+fn execute_ai_trace_sync_cmd(
+    conn: &mut Connection,
+    cmd: WriteCommand,
+    metrics: &WriterMetricsInner,
+) {
+    match cmd {
+        WriteCommand::RecordAiTrace {
+            trace,
+            spans,
+            reply,
+        } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| {
+                record_ai_trace_tx(tx, &trace, &spans)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::InsertAiTrace { trace, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| insert_ai_trace_tx(tx, &trace));
+            let _ = reply.send(res);
+        }
+        WriteCommand::AppendAiTraceSpans { spans, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| {
+                append_ai_trace_spans_tx(tx, &spans)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::FinishAiTrace { update, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| finish_ai_trace_tx(tx, &update));
+            let _ = reply.send(res);
+        }
+        WriteCommand::DeleteAiTrace { trace_id, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, _now| {
+                let rows = tx.execute(
+                    "DELETE FROM ai_traces WHERE trace_id = ?1",
+                    params![trace_id],
+                )?;
+                Ok(rows > 0)
+            });
+            let _ = reply.send(res);
+        }
+        WriteCommand::InsertAiTraceFeedback { feedback, reply } => {
+            let res = run_sync_tx(conn, metrics, |tx, now| {
+                insert_ai_trace_feedback_tx(tx, &feedback, now)
             });
             let _ = reply.send(res);
         }

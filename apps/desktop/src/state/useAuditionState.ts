@@ -29,6 +29,7 @@ export interface AuditionStateHandle {
     trackBId: number,
     preRollBars?: number,
   ) => Promise<void>;
+  readonly adoptStagedAuditionSession: (staged: AuditionSessionDto) => Promise<void>;
   readonly togglePlayAudition: (telemetry: TelemetryFrame) => Promise<void>;
   readonly rewindAudition: (preRollBars?: number) => Promise<void>;
   readonly updateRecipe: (recipe: TransitionRecipeDto) => Promise<void>;
@@ -207,6 +208,30 @@ export function useAuditionState({
         await refreshTelemetryNow();
       } catch (err: unknown) {
         reportError("Audition Blend staging failed", err);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, onDecksSynchronized, refreshTelemetryNow, reportError],
+  );
+
+  const adoptStagedAuditionSession = useCallback(
+    async (staged: AuditionSessionDto): Promise<void> => {
+      setBusy(true);
+      try {
+        const nextPreview = await client.computeTransitionPreview({
+          track_a_id: staged.track_a_id,
+          track_b_id: staged.track_b_id,
+          target_bpm: staged.recipe.target_bpm,
+          style_profile_id: staged.style_profile_id,
+          recipe_override: staged.recipe,
+        });
+        setPreview(nextPreview);
+        setSession(staged);
+        await onDecksSynchronized(staged.track_a_id, staged.track_b_id);
+        await refreshTelemetryNow();
+      } catch (err: unknown) {
+        reportError("Audition Blend adoption failed", err);
       } finally {
         setBusy(false);
       }
@@ -437,6 +462,7 @@ export function useAuditionState({
     bakeLoading,
     bakeError,
     startAuditionBlend,
+    adoptStagedAuditionSession,
     togglePlayAudition,
     rewindAudition,
     updateRecipe,

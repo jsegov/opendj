@@ -1316,7 +1316,7 @@ fn load_track_plan_context(
     })
 }
 
-fn resolve_style_profile(id: Option<&str>) -> Result<StyleProfile> {
+pub(crate) fn resolve_style_profile(id: Option<&str>) -> Result<StyleProfile> {
     let key = id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1422,7 +1422,11 @@ fn compile_and_lint_recipe(
     Ok((compiled, compat_on, compat_off, diagnostics))
 }
 
-fn mode_eval_to_dto(eval: &ModeEval, track_a_bpm: f64, style: &StyleProfile) -> ModeCompatDto {
+pub(crate) fn mode_eval_to_dto(
+    eval: &ModeEval,
+    track_a_bpm: f64,
+    style: &StyleProfile,
+) -> ModeCompatDto {
     let (key_lock_enabled, semitone_shift, detune_cents, in_dead_zone) = match eval.pitch_mode {
         PitchMode::KeyLockOn => (true, 0_i8, 0.0_f32, false),
         PitchMode::KeyLockOff {
@@ -1706,7 +1710,7 @@ fn recipe_dto_to_planner(dto: &TransitionRecipeDto, track_a_bpm: f32) -> Result<
     Ok(recipe)
 }
 
-fn planner_recipe_to_dto(
+pub(crate) fn planner_recipe_to_dto(
     recipe: &TransitionRecipe,
     compiled: &CompiledTransition,
     key_lock_b: bool,
@@ -1798,7 +1802,7 @@ fn extract_slider_summaries(ramps: &[TransitionRamp]) -> (f32, f32, f32) {
     (eq_mid_scoop_b_db, filter_sweep_a, filter_sweep_b)
 }
 
-fn lint_diag_to_dto(
+pub(crate) fn lint_diag_to_dto(
     diag: LintDiagnostic,
     planner_recipe: &TransitionRecipe,
     recipe_dto: &TransitionRecipeDto,

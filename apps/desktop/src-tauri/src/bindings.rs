@@ -14,8 +14,10 @@ use crate::binary::{
     ODJW_FLAG_PWAV, ODJW_FLAG_PWV3, ODJW_FLAG_PWV4, ODJW_FLAG_PWV5, ODJW_FLAG_PWV6, ODJW_FLAG_PWV7,
     ODJW_HEADER_BYTES, ODJW_VERSION,
 };
-use crate::commands::{audio, audition, cues, export, library, mir, waveforms};
-use crate::dto::{AnalysisProgressEvent, AuditionStateEvent};
+use crate::commands::{audio, audition, cues, export, library, mir, set_ide, traces, waveforms};
+use crate::dto::{
+    AnalysisProgressEvent, AuditionStateEvent, EmbeddingProgressEventDto, SetIdeAgentEventDto,
+};
 use crate::error::{BackendError, Result};
 
 /// File header prepended to generated `apps/desktop/src/bindings.ts` so Biome and `ESLint` ignore
@@ -94,8 +96,38 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             export::list_mounted_volumes,
             export::preview_usb_export,
             export::run_usb_export,
+            // Phase 2 Set IDE, Dynamic Solver, Agent Turns, Vibe-Pivot, Bridges, Keychain & CLAP
+            set_ide::list_style_profiles,
+            set_ide::list_set_plans,
+            set_ide::get_set_plan_detail,
+            set_ide::create_set_plan,
+            set_ide::delete_set_plan,
+            set_ide::solve_set_arc_plan,
+            set_ide::run_set_ide_turn,
+            set_ide::cancel_set_ide_turn,
+            set_ide::apply_set_proposal,
+            set_ide::revert_set_plan_revision,
+            set_ide::toggle_set_slot_pin,
+            set_ide::propose_vibe_pivot,
+            set_ide::find_set_bridges,
+            set_ide::stage_set_transition_audition,
+            set_ide::get_ai_settings,
+            set_ide::update_ai_settings,
+            set_ide::delete_ai_api_key,
+            set_ide::get_embedding_status,
+            set_ide::trigger_embedding_backfill,
+            // Phase 2 AI Trace Inspector, Feedback & JSONL Eval Case Export
+            traces::list_ai_traces,
+            traces::get_ai_trace_detail,
+            traces::submit_trace_feedback,
+            traces::export_trace_eval_case,
         ])
-        .events(collect_events![AnalysisProgressEvent, AuditionStateEvent])
+        .events(collect_events![
+            AnalysisProgressEvent,
+            AuditionStateEvent,
+            SetIdeAgentEventDto,
+            EmbeddingProgressEventDto
+        ])
 }
 
 /// Renders deterministic TypeScript IPC bindings (`apps/desktop/src/bindings.ts`) and writes them

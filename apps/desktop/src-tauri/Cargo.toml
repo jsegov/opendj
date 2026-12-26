@@ -37,8 +37,12 @@ default = ["desktop"]
 # Enables embedded `frontendDist` (`tauri://localhost`) for standalone/release desktop builds
 # (`cargo build --release -p opendj-desktop --features custom-protocol` or `tauri build`).
 custom-protocol = ["desktop", "tauri/custom-protocol"]
+# Optional OpenTelemetry OTLP/HTTP trace exporter pass-through (`opendj-ai/otel`).
+otel = ["opendj-ai?/otel"]
 desktop = [
+  "dep:json-patch",
   "dep:libc",
+  "dep:opendj-ai",
   "dep:opendj-analyzer",
   "dep:opendj-audio",
   "dep:opendj-core",
@@ -47,6 +51,7 @@ desktop = [
   "dep:opendj-export",
   "dep:opendj-formats",
   "dep:opendj-planner",
+  "dep:secrecy",
   "dep:serde",
   "dep:serde_json",
   "dep:specta",
@@ -56,6 +61,8 @@ desktop = [
   "dep:tauri-plugin-dialog",
   "dep:tauri-specta",
   "dep:thiserror",
+  "dep:tokio",
+  "dep:tokio-util",
   "dep:tracing",
   "dep:tracing-subscriber",
   "dep:uuid",
@@ -65,7 +72,9 @@ desktop = [
 tauri-build = { workspace = true, optional = true }
 
 [dependencies]
+json-patch = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+opendj-ai = { workspace = true, optional = true }
 opendj-analyzer = { workspace = true, optional = true }
 opendj-audio = { workspace = true, optional = true }
 opendj-core = { workspace = true, optional = true }
@@ -74,6 +83,7 @@ opendj-decode = { workspace = true, optional = true }
 opendj-export = { workspace = true, optional = true }
 opendj-formats = { workspace = true, optional = true }
 opendj-planner = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 specta = { workspace = true, optional = true }
@@ -82,6 +92,8 @@ tauri = { workspace = true, optional = true }
 tauri-plugin-dialog = { workspace = true, optional = true }
 tauri-specta = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
