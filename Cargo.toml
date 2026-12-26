@@ -10,6 +10,7 @@ members = [
   "crates/opendj-export",
   "crates/opendj-planner",
   "crates/opendj-ai",
+  "crates/opendj-voice",
   "apps/cli",
   "apps/desktop/src-tauri",
 ]
@@ -31,8 +32,10 @@ opendj-audio = { path = "crates/opendj-audio", version = "0.1.0" }
 opendj-export = { path = "crates/opendj-export", version = "0.1.0" }
 opendj-planner = { path = "crates/opendj-planner", version = "0.1.0" }
 opendj-ai = { path = "crates/opendj-ai", version = "0.1.0" }
+opendj-voice = { path = "crates/opendj-voice", version = "0.1.0" }
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 assert_no_alloc = { version = "1.1", default-features = false }
+base64 = "0.22"
 bytes = "1.12"
 cc = "1.14"
 clap = { version = "4.6", features = ["derive"] }
@@ -92,6 +95,7 @@ secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+sonora-aec3 = "0.3"
 specta = { version = "=2.0.0-rc.22", features = ["derive", "serde"] }
 specta-typescript = "0.0.9"
 tauri = { version = "2", features = [] }
@@ -106,6 +110,7 @@ tokio = { version = "1", features = [
   "sync",
   "time",
 ] }
+tokio-tungstenite = "0.29"
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", default-features = false }

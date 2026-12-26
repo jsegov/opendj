@@ -334,3 +334,99 @@ fn rt_track_hot_swap_and_unload_never_deallocate_on_audio_thread() -> Result<(),
 
     Ok(())
 }
+
+#[test]
+fn rt_voice_loopback_and_aux_monitor_streaming_zero_alloc() -> Result<(), Box<dyn Error>> {
+    let sr = 48_000_u32;
+    let (mut handle, mut renderer) = create_engine(EngineConfig {
+        output_sample_rate_hz: sr,
+        max_block_frames: 512,
+        command_queue_capacity: 256,
+        retire_queue_capacity: 64,
+        loopback_capacity_frames: 16_384,
+        aux_monitor_capacity_frames: 192_000,
+    })?;
+    let telemetry_reader = handle.telemetry_reader();
+    let mut loopback = handle
+        .take_loopback_reader()
+        .ok_or("expected loopback reader when loopback_capacity_frames = 16_384")?;
+    loopback.set_enabled(true);
+    let mut aux_writer = handle
+        .take_aux_monitor_writer()
+        .ok_or("expected aux monitor writer when aux_monitor_capacity_frames = 192_000")?;
+    assert_eq!(aux_writer.capacity_frames(), 192_000);
+
+    let track_a = make_sine_track(sr, 48_000 * 4, 220.0, 12_400, Vec::new())?;
+    let track_b = make_sine_track(sr, 48_000 * 4, 330.0, 12_400, Vec::new())?;
+    handle.load_deck(DeckId::A, track_a)?;
+    handle.load_deck(DeckId::B, track_b)?;
+    handle.play(DeckId::A)?;
+    handle.play(DeckId::B)?;
+
+    // Pre-allocate all control-thread & render buffers outside `assert_no_alloc`.
+    let mut render_buf = vec![0.0_f32; 512 * 2];
+    let mut loopback_mono = vec![0.0_f32; 1_024];
+    let mut aux_chunk = vec![0.0_f32; 960];
+    #[allow(clippy::cast_precision_loss)]
+    for (i, sample) in aux_chunk.iter_mut().enumerate() {
+        *sample = (TAU * 880.0 * (i as f32) / (sr as f32)).sin() * 0.25;
+    }
+
+    // Engage PTT monitor ducking (-15 dB over 50 ms) under VOICE_DUCK_GROUP_ID while pumping
+    // spoken voice replies into the 192,000-frame aux monitor ring and draining the 16,384-frame
+    // stereo master loopback ring for AEC3 reference capture.
+    handle.schedule_ramp(
+        VOICE_DUCK_GROUP_ID,
+        AutomatableParam::MasterMonitorDuckDb,
+        None,
+        -15.0,
+        TriggerWhen::Immediate,
+        RampDuration::Millis(50.0),
+        RampCurve::SCurve,
+    )?;
+
+    let mut total_loopback_frames = 0_usize;
+    let mut saw_aux_energy = false;
+    for block_idx in 0_usize..64 {
+        if !(30..40).contains(&block_idx) {
+            let _ = aux_writer.push_mono(&aux_chunk);
+        }
+        if block_idx == 30 {
+            // Simulate voice barge-in clickless aux monitor flush.
+            handle.flush_aux_monitor()?;
+        }
+        if block_idx == 45 {
+            // Smoothly restore monitor ducking (200 ms) after PTT-up.
+            handle.schedule_ramp(
+                VOICE_DUCK_GROUP_ID,
+                AutomatableParam::MasterMonitorDuckDb,
+                None,
+                0.0,
+                TriggerWhen::Immediate,
+                RampDuration::Millis(200.0),
+                RampCurve::SCurve,
+            )?;
+        }
+
+        assert_no_alloc(|| {
+            renderer.render_block(&mut render_buf);
+            let _bin_v2 = telemetry_reader.binary_frame_v2();
+        });
+
+        let drained = loopback.read_mono_into(&mut loopback_mono);
+        total_loopback_frames += drained;
+        if render_buf.iter().any(|s| s.abs() > 1e-4) {
+            saw_aux_energy = true;
+        }
+        assert!(render_buf.iter().all(|s| s.is_finite()));
+    }
+
+    assert!(saw_aux_energy, "expected non-zero rendered output");
+    assert!(
+        total_loopback_frames >= 32 * 512,
+        "expected loopback ring to stream audio frames, got {total_loopback_frames}"
+    );
+    assert_eq!(loopback.dropped_frames(), 0);
+
+    Ok(())
+}
